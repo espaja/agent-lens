@@ -94,14 +94,14 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
               <div className="tp-inspector-block-head">
                 <span className="tp-inspector-label">{t("sessions.inspector.localPath")}</span>
                 <button type="button" className="tp-keycap is-subtle" style={{ minHeight: "var(--control-h-sm)", padding: "0 var(--space-2)" }} onClick={() => handleCopyText(`path:${current.id}`, current.path!)} aria-label={t("sessions.inspector.copyLocalPathAria")}>
-                  {copiedKey === `path:${current.id}` ? <><Check size={12} color="var(--tp-green)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("common.action.copyPath")}</span></>}
+                  {copiedKey === `path:${current.id}` ? <><Check size={12} color="var(--status-ready-ink)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("common.action.copyPath")}</span></>}
                 </button>
               </div>
               <div className="tp-popover-code">{current.path}</div>
             </div>
           )}
           {current.scope && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.scope")}</span><p className="tp-popover-meta">{current.scope}</p></div>}
-          {current.suggestedAction && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.suggestedAction")}</span><div className="tp-popover-code" style={{ borderColor: "var(--tp-orange)" }}>{current.suggestedAction}</div></div>}
+          {current.suggestedAction && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.suggestedAction")}</span><div className="tp-popover-code" style={{ borderColor: "var(--status-blocked-border)" }}>{current.suggestedAction}</div></div>}
 
           {current.relatedItems && current.relatedItems.length > 0 && (
             <div className="tp-inspector-block">
@@ -143,7 +143,7 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
                 <span className="tp-inspector-label">{current.bodyLabel || t("sessions.inspector.sourcePreview")}{previewMeta ? ` · ${previewMeta}` : ""}</span>
                 {previewText && (
                   <button type="button" className="tp-keycap is-subtle" style={{ minHeight: "var(--control-h-sm)", padding: "0 var(--space-2)" }} onClick={() => handleCopyText(`content:${current.id}`, previewText)} aria-label={t("sessions.inspector.copyContentAria")}>
-                    {copiedKey === `content:${current.id}` ? <><Check size={12} color="var(--tp-green)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("sessions.inspector.copy")}</span></>}
+                    {copiedKey === `content:${current.id}` ? <><Check size={12} color="var(--status-ready-ink)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("sessions.inspector.copy")}</span></>}
                   </button>
                 )}
               </div>

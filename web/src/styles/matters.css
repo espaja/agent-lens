@@ -238,9 +238,12 @@
 }
 
 .mt-search:focus {
-  outline: none;
   background: var(--surface-card);
-  border-color: var(--border-subtle);
+  border-color: var(--border-strong);
+}
+
+.mt-search:focus:not(:focus-visible) {
+  outline: none;
 }
 
 /* Inline Import Card & Notice Strip */
@@ -371,7 +374,7 @@
   width: 6px;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: var(--action-mono-bg);
+  background: var(--status-blocked-solid);
 }
 
 .mt-dot-row-title {
@@ -971,8 +974,8 @@
 }
 
 .mt-step-node.is-attention {
-  background: var(--action-mono-bg);
-  color: var(--action-mono-ink);
+  background: var(--status-blocked-solid);
+  color: var(--status-blocked-on-solid);
 }
 
 .mt-step-node.is-danger {
