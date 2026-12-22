@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { fetchGatePolicy, getCachedGatePolicy } from "../../api/bountyClient";
 import { t, useLocale } from "../../i18n/locale";
@@ -20,7 +20,20 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const { copiedKey, handleCopyText } = useClipboardCopy();
+
+  useEffect(() => {
+    if (open) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      window.setTimeout(() => closeBtnRef.current?.focus({ preventScroll: true }), 20);
+      return;
+    }
+    const op = openerRef.current;
+    openerRef.current = null;
+    if (op?.isConnected) op.focus({ preventScroll: true });
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +64,7 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
 
   return (
     <div className="tp-sheet-backdrop bh-drawer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="gate-policy-drawer" data-open="true" className="tp-sheet bh-drawer bh-policy-drawer" aria-label={t("bounty.policy.title")}>
+      <aside role="dialog" aria-modal="true" data-slot="gate-policy-drawer" data-open="true" className="tp-sheet bh-drawer bh-policy-drawer" aria-label={t("bounty.policy.title")}>
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
             <h2 className="tp-sheet-title bh-policy-head-title"><ShieldCheck size={16} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.policy.title")}</span></h2>
@@ -59,7 +72,7 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
           </div>
           <div className="tp-sheet-actions">
             <button type="button" className="tp-keycap bh-icon-keycap" onClick={() => setReloadTick((n) => n + 1)} disabled={loading} aria-label={t("common.action.refresh")} title={t("common.action.refresh")}><RefreshCw size={13} className={loading ? "is-spinning" : ""} aria-hidden="true" /></button>
-            <button type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
+            <button ref={closeBtnRef} type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
           </div>
         </div>
         <div className="tp-sheet-body">

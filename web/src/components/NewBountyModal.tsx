@@ -48,10 +48,12 @@ export function NewBountyModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const prevOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setLaunchMode(initialLaunchMode);
       if (draftIntent?.mode) setMode(draftIntent.mode);
       if (draftIntent?.repoPath) setRepoPath(draftIntent.repoPath);
@@ -62,6 +64,10 @@ export function NewBountyModal({
       }
       setErrorMsg(null);
       window.setTimeout(() => objectiveRef.current?.focus(), 20);
+    } else if (!open && prevOpenRef.current) {
+      const op = openerRef.current;
+      openerRef.current = null;
+      if (op?.isConnected) op.focus({ preventScroll: true });
     }
     prevOpenRef.current = open;
   }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);

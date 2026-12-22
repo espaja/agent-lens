@@ -275,19 +275,45 @@
   gap: var(--space-6);
 }
 
+.guide-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.guide-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.guide-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.guide-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .guide-h1 {
   margin: 0;
   font-size: var(--text-display);
 }
 
 .guide-h2 {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   font-size: var(--text-title);
 }
 
 .guide-h3 {
-  margin: var(--space-2) 0 var(--space-1);
+  margin: var(--space-1) 0 0;
   font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .guide-p,
@@ -295,6 +321,7 @@
   margin: 0;
   font-size: var(--text-body);
   color: var(--text-secondary);
+  line-height: var(--leading-relaxed);
 }
 
 .guide-diag-grid {
@@ -304,9 +331,66 @@
 }
 
 .guide-diag-card {
-  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
+  background: var(--surface-card);
   border: 1px solid var(--border-hairline);
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.diag-pill.is-error {
+  color: var(--status-danger-ink);
+  background: var(--status-danger-soft);
+  border-color: var(--status-danger-border);
+}
+
+.diag-pill.is-timeout {
+  color: var(--status-blocked-ink);
+  background: var(--status-blocked-soft);
+  border-color: var(--status-blocked-border);
+}
+
+.diag-pill.is-permission {
+  color: var(--status-info-ink);
+  background: var(--status-info-soft);
+  border-color: var(--status-info-border);
+}
+
+.diag-pill.is-benign {
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border-color: var(--border-subtle);
+}
+
+.guide-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: 500;
 }
 
 .guide-table {

@@ -67,6 +67,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
 
   const repoOptions = useMemo<BountyRepoOption[]>(() => repos.length > 0 ? repos
@@ -75,9 +76,17 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
+    const justClosed = !open && wasOpenRef.current;
     wasOpenRef.current = open;
+    if (justClosed) {
+      const op = openerRef.current;
+      openerRef.current = null;
+      if (op?.isConnected) op.focus({ preventScroll: true });
+      return;
+    }
     if (!open) return;
     if (justOpened) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setErrorMsg(null);
       setSelectedRepoPath(defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || ""));
       return;

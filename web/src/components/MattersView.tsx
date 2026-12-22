@@ -1588,15 +1588,21 @@ export function MattersView({
     const { focusItems, decisionItems, handoffItems, attentionCount, pinnedCount, decisionsCount } =
       briefingGroups;
     const leadSentence =
-      attentionCount > 0
-        ? t(
-            "matters.briefing.leadAttention",
-            { attention: attentionCount, pinned: pinnedCount, decisions: decisionsCount },
-            locale,
-          )
-        : pinnedCount > 0 || decisionsCount > 0
-          ? t("matters.briefing.leadCalm", { pinned: pinnedCount, decisions: decisionsCount }, locale)
-          : t("matters.briefing.leadMinimal", undefined, locale);
+      locale === "en"
+        ? attentionCount > 0
+          ? `${attentionCount} ${attentionCount === 1 ? "item needs" : "items need"} a quick check, alongside ${pinnedCount} ${pinnedCount === 1 ? "focus track" : "focus tracks"} and ${decisionsCount} ${decisionsCount === 1 ? "pending decision" : "pending decisions"}.`
+          : pinnedCount > 0 || decisionsCount > 0
+            ? `No urgent blockers right now. Here are your ${pinnedCount} ${pinnedCount === 1 ? "focus track" : "focus tracks"} and ${decisionsCount} ${decisionsCount === 1 ? "quick decision" : "quick decisions"} to clear.`
+            : t("matters.briefing.leadMinimal", undefined, locale)
+        : attentionCount > 0
+          ? t(
+              "matters.briefing.leadAttention",
+              { attention: attentionCount, pinned: pinnedCount, decisions: decisionsCount },
+              locale,
+            )
+          : pinnedCount > 0 || decisionsCount > 0
+            ? t("matters.briefing.leadCalm", { pinned: pinnedCount, decisions: decisionsCount }, locale)
+            : t("matters.briefing.leadMinimal", undefined, locale);
 
     return (
       <div className="mt-detail-canvas" data-slot="matters-briefing">

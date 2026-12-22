@@ -59,6 +59,8 @@ export function BountyLogDrawer({
   const reqSeqRef = useRef(0);
   const prevActiveIdRef = useRef<string | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Partial<Record<DrawerTab, HTMLButtonElement | null>>>({});
   const { copiedKey, handleCopyText } = useClipboardCopy();
 
   const activeId = selectedId || bounties[0]?.id || null;
@@ -71,7 +73,11 @@ export function BountyLogDrawer({
   const activeUpdatedAt = activeBounty?.updatedAt ?? "";
 
   useEffect(() => {
-    if (open) { openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; return; }
+    if (open) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      window.setTimeout(() => closeBtnRef.current?.focus({ preventScroll: true }), 20);
+      return;
+    }
     const op = openerRef.current; openerRef.current = null;
     if (op?.isConnected) op.focus({ preventScroll: true });
   }, [open]);
@@ -235,7 +241,7 @@ export function BountyLogDrawer({
 
   return (
     <div className="tp-sheet-backdrop bh-drawer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="bounty-drawer" data-open="true" className="tp-sheet bh-drawer" aria-label={t("bounty.drawer.aria")}>
+      <aside role="dialog" aria-modal="true" data-slot="bounty-drawer" data-open="true" className="tp-sheet bh-drawer" aria-label={t("bounty.drawer.aria")}>
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
             <h2 className="tp-sheet-title">{t("bounty.drawer.title")}</h2>
@@ -248,7 +254,7 @@ export function BountyLogDrawer({
               </button>
             )}
             {activeId && <button type="button" className="tp-keycap bh-icon-keycap" onClick={() => setReloadTick((n) => n + 1)} disabled={loading} aria-label={t("bounty.drawer.reloadTip")} title={t("bounty.drawer.reloadTip")}><RefreshCw size={13} className={loading ? "is-spinning" : ""} aria-hidden="true" /></button>}
-            <button type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
+            <button ref={closeBtnRef} type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
           </div>
         </div>
 
@@ -259,8 +265,34 @@ export function BountyLogDrawer({
             </select>
           )}
           <div className="tp-well bh-drawer-tabs" role="tablist" aria-label={t("bounty.drawer.tabsAria")}>
-            {([["overview", "bounty.drawer.tabOverview"], ["diff", "bounty.drawer.tabDiff"], ["logs", "bounty.drawer.tabLogs"], ["transcript", "bounty.drawer.tabTranscript"]] as const).map(([k, lk]) => (
-              <button key={k} type="button" role="tab" data-drawer-tab={k} aria-selected={tab === k} className={`bh-tab-btn${tab === k ? " is-active" : ""}`} onClick={() => setTab(k)}>{t(lk)}</button>
+            {([["overview", "bounty.drawer.tabOverview"], ["diff", "bounty.drawer.tabDiff"], ["logs", "bounty.drawer.tabLogs"], ["transcript", "bounty.drawer.tabTranscript"]] as const).map(([k, lk], idx, list) => (
+              <button
+                key={k}
+                ref={(el) => { tabRefs.current[k] = el; }}
+                type="button"
+                role="tab"
+                data-drawer-tab={k}
+                aria-selected={tab === k}
+                tabIndex={tab === k ? 0 : -1}
+                className={`bh-tab-btn${tab === k ? " is-active" : ""}`}
+                onClick={() => setTab(k)}
+                onKeyDown={(e) => {
+                  const nextIdx =
+                    e.key === "ArrowRight" ? (idx + 1) % list.length
+                    : e.key === "ArrowLeft" ? (idx - 1 + list.length) % list.length
+                    : e.key === "Home" ? 0
+                    : e.key === "End" ? list.length - 1
+                    : -1;
+                  if (nextIdx >= 0) {
+                    e.preventDefault();
+                    const nextKey = list[nextIdx][0];
+                    setTab(nextKey);
+                    tabRefs.current[nextKey]?.focus();
+                  }
+                }}
+              >
+                {t(lk)}
+              </button>
             ))}
           </div>
         </div>
