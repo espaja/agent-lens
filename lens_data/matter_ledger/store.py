@@ -25,7 +25,8 @@ VALID_VISIBILITIES = ("normal", "local_only")
 PROPOSED_SINK_SECONDS = 48 * 3600
 DEFAULT_SESSION_TTL_SECONDS = 12 * 3600
 MAX_ACTIVE_PINNED_MATTERS = 4
-_SCHEMA_USER_VERSION = 5
+_SCHEMA_USER_VERSION = 6
+_BATCH_IN_CHUNK_SIZE = 500
 
 
 def extract_iso_date_token(text: Optional[str]) -> Optional[str]:
@@ -716,6 +717,7 @@ CREATE INDEX IF NOT EXISTS idx_matters_status_pin ON matters(status_gate, is_pin
 CREATE INDEX IF NOT EXISTS idx_matters_scope_status ON matters(scope_hint, status_gate);
 CREATE INDEX IF NOT EXISTS idx_matters_category ON matters(category, project_group);
 CREATE INDEX IF NOT EXISTS idx_traces_matter_id ON traces(matter_id, id);
+CREATE INDEX IF NOT EXISTS idx_traces_matter_order ON traces(matter_id, COALESCE(occurred_at, created_at), id);
 CREATE INDEX IF NOT EXISTS idx_traces_unassigned ON traces(created_at) WHERE matter_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_session_bindings_expires ON session_bindings(expires_at);
 
@@ -837,12 +839,22 @@ def _ensure_or_migrate_schema(con: sqlite3.Connection, *, existed: bool) -> bool
     """Bootstrap new DB or migrate older databases losslessly. Returns True if newly created."""
     if existed:
         uv_row = con.execute("PRAGMA user_version;").fetchone()
-        if uv_row and int(uv_row[0]) >= _SCHEMA_USER_VERSION:
+        current_uv = int(uv_row[0]) if uv_row else 0
+        if current_uv >= _SCHEMA_USER_VERSION:
             return False
         tbl_row = con.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('matters', 'traces', 'session_bindings')"
         ).fetchone()
         if tbl_row and int(tbl_row[0]) == 3:
+            if current_uv >= 5:
+                con.executescript(
+                    "BEGIN;\n"
+                    "CREATE INDEX IF NOT EXISTS idx_traces_matter_order "
+                    "ON traces(matter_id, COALESCE(occurred_at, created_at), id);\n"
+                    f"PRAGMA user_version = {_SCHEMA_USER_VERSION};\n"
+                    "COMMIT;\n"
+                )
+                return False
             m_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(matters);").fetchall()}
             t_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(traces);").fetchall()}
             alter_stmts: List[str] = ["BEGIN;"]
@@ -867,6 +879,9 @@ def _ensure_or_migrate_schema(con: sqlite3.Connection, *, existed: bool) -> bool
             if "occurred_at" not in t_cols:
                 alter_stmts.append("ALTER TABLE traces ADD COLUMN occurred_at INTEGER;")
             alter_stmts.append("CREATE INDEX IF NOT EXISTS idx_matters_category ON matters(category, project_group);")
+            alter_stmts.append(
+                "CREATE INDEX IF NOT EXISTS idx_traces_matter_order ON traces(matter_id, COALESCE(occurred_at, created_at), id);"
+            )
             alter_stmts.append(_TRIGGERS_AND_VIEW_SQL)
             # Losslessly backfill resume_point & category from imported legacy context traces
             alter_stmts.append(
@@ -1516,6 +1531,26 @@ class SqliteLedgerStore:
             ).fetchall()
             return [_row_to_trace(r) for r in rows]
 
+    def list_traces_by_matters(self, matter_ids: Sequence[str]) -> Dict[str, List[TraceRecord]]:
+        unique_ids = list(dict.fromkeys(mid for mid in matter_ids if mid))
+        if not unique_ids:
+            return {}
+        grouped: Dict[str, List[TraceRecord]] = {mid: [] for mid in unique_ids}
+        with self._connect() as con:
+            for idx in range(0, len(unique_ids), _BATCH_IN_CHUNK_SIZE):
+                chunk = unique_ids[idx : idx + _BATCH_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT {_TRACE_COLS} FROM traces WHERE matter_id IN ({placeholders}) "
+                    "ORDER BY matter_id ASC, COALESCE(occurred_at, created_at) ASC, id ASC",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    tr = _row_to_trace(row)
+                    if tr.matter_id is not None:
+                        grouped[tr.matter_id].append(tr)
+        return grouped
+
     def count_unassigned_traces(self) -> int:
         with self._connect() as con:
             row = con.execute("SELECT COUNT(*) FROM traces WHERE matter_id IS NULL").fetchone()
@@ -1692,6 +1727,25 @@ class SqliteLedgerStore:
         with self._connect() as con:
             return {(slot, source): (en, zh) for slot, source, en, zh in con.execute(
                 "SELECT slot,original,en,zh FROM matter_copy WHERE matter_id=?", (matter_id,))}
+
+    def read_copies_by_matters(
+        self, matter_ids: Sequence[str]
+    ) -> Dict[str, Dict[Tuple[str, str], Tuple[str, str]]]:
+        unique_ids = list(dict.fromkeys(mid for mid in matter_ids if mid))
+        if not unique_ids:
+            return {}
+        grouped: Dict[str, Dict[Tuple[str, str], Tuple[str, str]]] = {mid: {} for mid in unique_ids}
+        with self._connect() as con:
+            for idx in range(0, len(unique_ids), _BATCH_IN_CHUNK_SIZE):
+                chunk = unique_ids[idx : idx + _BATCH_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT matter_id, slot, original, en, zh FROM matter_copy WHERE matter_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for matter_id, slot, source, en, zh in rows:
+                    grouped[str(matter_id)][(str(slot), str(source))] = (str(en), str(zh))
+        return grouped
 
     def query_profile(
         self,
