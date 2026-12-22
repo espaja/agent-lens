@@ -32,6 +32,7 @@ import { ManagePatchbay } from "./manage/ManagePatchbay";
 import { SkillInstallWizard } from "./manage/SkillInstallWizard";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
+import { ModalSurface } from "./common/ModalSurface";
 
 export interface ManageViewProps {
   active: boolean;
@@ -252,15 +253,12 @@ export function ManageView({
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         if (panelKeyHandlerRef.current?.onSave?.()) e.preventDefault();
-      } else if (e.key === "Escape" && !e.defaultPrevented) {
+      } else if (e.key === "Escape" && !e.defaultPrevented && modalMode === "none") {
         if (panelKeyHandlerRef.current?.onEscape?.()) {
           e.preventDefault();
           return;
         }
-        if (modalMode !== "none") {
-          e.preventDefault();
-          setModalMode("none");
-        } else if (expandedKey !== null) {
+        if (expandedKey !== null) {
           e.preventDefault();
           setExpandedKey(null);
         }
@@ -421,22 +419,19 @@ export function ManageView({
         />
       </div>
 
-      {modalMode !== "none" && (
-        <div
-          className="wb-modal-backdrop"
-          onClick={handleCloseModal}
-          role="presentation"
-        >
-          <div
-            className="wb-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={modalTitle}
-            data-slot="config-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="manage-inspector-top">
-              <span className="manage-inspector-kicker">{modalTitle}</span>
+      <ModalSurface
+        open={modalMode !== "none"}
+        onClose={handleCloseModal}
+        escapeDisabled={!active || escapeSuppressed}
+        onBeforeEscape={() => Boolean(panelKeyHandlerRef.current?.onEscape?.())}
+        contentKey={modalMode}
+        backdropClassName="wb-modal-backdrop"
+        className="wb-modal-dialog"
+        ariaLabelledBy="wb-config-modal-title"
+        surfaceProps={{ "data-slot": "config-modal" }}
+      >
+        <div className="manage-inspector-top">
+          <span id="wb-config-modal-title" className="manage-inspector-kicker">{modalTitle}</span>
               <div className="wb-expand-actions">
                 {modalMode === "bundle" && (
                   <button
@@ -540,9 +535,7 @@ export function ManageView({
                 </>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </ModalSurface>
     </div>
   );
 }

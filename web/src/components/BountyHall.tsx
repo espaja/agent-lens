@@ -210,7 +210,13 @@ export function BountyHall({
       }
 
       if (inEditable || modalOpen || bundleOpen || policyOpen || drawerOpen) return;
-      if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey && !entryLocked) {
+      if (
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        (e.key.toLowerCase() === "n" || e.code === "KeyN") &&
+        !entryLocked
+      ) {
         e.preventDefault();
         setModalLaunchMode("background");
         setModalOpen(true);

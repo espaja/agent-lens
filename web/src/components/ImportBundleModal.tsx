@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Copy, FileUp, Layers, Pl
 import { importBountyBundle, preflightBountyBundle } from "../api/bountyClient";
 import { t, useLocale, type Locale } from "../i18n/locale";
 import type { BountyRepoOption, BundleImportResponse, BundlePreflightResponse, BundlePreflightTask } from "../types/bounty";
+import { ModalSurface } from "./common/ModalSurface";
 
 export interface ImportBundleModalProps {
   open: boolean; entryLocked: boolean; mockState?: string | null; repos?: BountyRepoOption[]; defaultRepoPath?: string;
@@ -85,14 +86,6 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     setSelectedRepoPath((prev) => (prev && repoOptions.some((r) => r.repoPath === prev)) ? prev : (defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || "")));
   }, [open, defaultRepoPath, repoOptions]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-  useEffect(() => { if (open && !report) textareaRef.current?.focus(); }, [open, report]);
-
   const runPreflight = async (rawText?: string) => {
     const text = (rawText ?? content).trim();
     if (!text) { setErrorMsg(tx("bounty.bundle.emptyError")); return; }
@@ -144,9 +137,17 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     : launchCounts.launch > 0 ? tx("bounty.bundle.launchBtn", { launch: launchCounts.launch }) : tx("bounty.bundle.stageDeferredBtn", { defer: launchCounts.defer });
 
   return (
-    <div className="tp-modal-backdrop bh-modal-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="bh-import-bundle-title" data-modal="import-bundle" className="tp-module bh-modal bh-bundle-modal">
-        <div className="bh-modal-head">
+    <ModalSurface
+      open={open}
+      onClose={onClose}
+      initialFocusRef={textareaRef}
+      contentKey={report ? "preflight" : "edit"}
+      backdropClassName="tp-modal-backdrop bh-modal-backdrop"
+      className="tp-module bh-modal bh-bundle-modal"
+      ariaLabelledBy="bh-import-bundle-title"
+      surfaceProps={{ "data-modal": "import-bundle" }}
+    >
+      <div className="bh-modal-head">
           <div className="bh-modal-title-group">
             <h2 id="bh-import-bundle-title" className="bh-modal-title">{tx("bounty.bundle.title")}</h2>
             <p className="bh-modal-sub">{tx(report ? "bounty.bundle.preflightSub" : "bounty.bundle.sub")}</p>
@@ -261,7 +262,6 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
             </>
           )}
         </div>
-      </div>
-    </div>
+    </ModalSurface>
   );
 }

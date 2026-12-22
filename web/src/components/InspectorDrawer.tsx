@@ -4,6 +4,7 @@ import { fetchFilePreview, getCachedFilePreview, isAbsoluteLocalPath } from "../
 import { t } from "../i18n/locale";
 import type { InspectorPayload, ManageIntent, PreviewResponse } from "../types/lens";
 import { originClassName } from "../utils/inspectorBuilders";
+import { ModalSurface } from "./common/ModalSurface";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
 
 function useIsMobileViewport(): boolean {
@@ -39,15 +40,14 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const { copiedKey, handleCopyText } = useClipboardCopy();
 
   useEffect(() => {
-    if (!current || escapeSuppressed) return;
+    if (!current || escapeSuppressed || !canGoBack) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
-      if (canGoBack && !isEditable(e.target) && ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey))) { e.preventDefault(); onBack(); }
+      if (!isEditable(e.target) && ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey))) { e.preventDefault(); onBack(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, escapeSuppressed, canGoBack, onClose, onBack]);
+  }, [current, escapeSuppressed, canGoBack, onBack]);
 
   useEffect(() => {
     setPreviewError(null);
@@ -70,11 +70,20 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const hasFooter = Boolean(current.actionManageIntent || current.actionSessionId || current.actionWorkspaceId || fileUrl);
 
   return (
-    <div className="tp-sheet-backdrop tp-inspector-layer" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="inspector-drawer" className="tp-sheet tp-inspector-sheet" role="dialog" aria-modal="true" aria-label={current.title}>
-        <div className="tp-sheet-head">
-          <div className="tp-sheet-head-copy">
-            <h2 className="tp-sheet-title">{current.title}</h2>
+    <ModalSurface
+      open={Boolean(current)}
+      as="aside"
+      onClose={onClose}
+      escapeDisabled={escapeSuppressed}
+      contentKey={`${stack.length}:${current.id}`}
+      backdropClassName="tp-sheet-backdrop tp-inspector-layer"
+      className="tp-sheet tp-inspector-sheet"
+      ariaLabelledBy="tp-inspector-title"
+      surfaceProps={{ "data-slot": "inspector-drawer" }}
+    >
+      <div className="tp-sheet-head">
+        <div className="tp-sheet-head-copy">
+          <h2 id="tp-inspector-title" className="tp-sheet-title">{current.title}</h2>
             {(current.originLabel || current.subtitle) && (
               <p className="tp-sheet-sub tp-mono">
                 {current.originLabel && <><span className={originClassName(current.origin)}>{current.originLabel}</span>{current.subtitle ? " · " : ""}</>}
@@ -162,7 +171,6 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
             </div>
           </div>
         )}
-      </aside>
-    </div>
+    </ModalSurface>
   );
 }

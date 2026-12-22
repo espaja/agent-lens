@@ -9,6 +9,7 @@ import type {
   BountyMode,
   BountyRepoOption,
 } from "../types/bounty";
+import { ModalSurface } from "./common/ModalSurface";
 
 export interface NewBountyModalProps {
   open: boolean;
@@ -61,22 +62,9 @@ export function NewBountyModal({
         setInvariantsText(draftIntent.hardInvariants.join("\n"));
       }
       setErrorMsg(null);
-      window.setTimeout(() => objectiveRef.current?.focus(), 20);
     }
     prevOpenRef.current = open;
   }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, busy, onClose]);
 
   if (!open) return null;
 
@@ -119,20 +107,18 @@ export function NewBountyModal({
   };
 
   return (
-    <div
-      className="bh-modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
-      }}
+    <ModalSurface
+      open={open}
+      onClose={onClose}
+      canClose={!busy}
+      backdropDismissEvent="mousedown"
+      initialFocusRef={objectiveRef}
+      backdropClassName="bh-modal-backdrop"
+      className="bh-modal"
+      ariaLabelledBy="bh-new-task-title"
+      surfaceProps={{ "data-slot": "new-bounty-modal" }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        data-slot="new-bounty-modal"
-        aria-labelledby="bh-new-task-title"
-        className="bh-modal"
-      >
-        <header className="bh-modal-head">
+      <header className="bh-modal-head">
           <h2 id="bh-new-task-title" className="bh-modal-title">
             {tx("bounty.modal.title")}
           </h2>
@@ -380,7 +366,6 @@ export function NewBountyModal({
             </button>
           </footer>
         </form>
-      </div>
-    </div>
+    </ModalSurface>
   );
 }
