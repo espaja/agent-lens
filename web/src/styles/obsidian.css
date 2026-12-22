@@ -49,12 +49,27 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  margin-left: calc(var(--space-2) * -1);
+  border-radius: var(--radius-sm);
   font-size: var(--text-body);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary);
+  text-decoration: none;
+  cursor: pointer;
   white-space: nowrap;
   user-select: none;
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.bh-brand:hover {
+  background: var(--surface-hover);
+}
+
+.bh-brand:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .bh-brand-mark {
@@ -285,6 +300,41 @@
   font-size: var(--text-title);
 }
 
+.guide-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-2);
+}
+
+.guide-section-head .guide-h2 {
+  margin: 0;
+}
+
+.guide-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.guide-jump-btn:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+  border-color: var(--border-subtle);
+}
+
 .guide-h3 {
   margin: var(--space-2) 0 var(--space-1);
   font-size: var(--text-body);
@@ -383,6 +433,11 @@
 
   .bh-topbar-left {
     gap: 6px;
+  }
+
+  .bh-brand {
+    padding: var(--space-1);
+    margin-left: 0;
   }
 
   .bh-brand-text,

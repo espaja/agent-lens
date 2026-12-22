@@ -47,4 +47,10 @@ export const GUIDE_EN: Record<string, string> = {
   "guide.advanced.shortcutsHeading": "Keyboard Shortcuts (Tasks)",
   "guide.advanced.colKey": "Key",
   "guide.advanced.colAction": "Action",
+  "guide.jump.focus": "Open Focus",
+  "guide.jump.sessions": "Open Sessions",
+  "guide.jump.config": "Open Config",
+  "guide.kbd.quickLaunch": "Open launch modal (Antigravity)",
+  "guide.kbd.inspectCard": "Inspect focused task card",
+  "guide.kbd.openGuide": "Open Guide",
 };

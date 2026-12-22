@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Clock, Minus, ShieldAlert, XCircle } from "lucide-react";
+import { ArrowUpRight, Clock, Minus, ShieldAlert, XCircle } from "lucide-react";
 import { t, useLocale } from "../i18n/locale";
 import type { TopNavRoute } from "./BountyTopBar";
 
@@ -28,12 +28,14 @@ const ADVANCED_OPTS: ReadonlyArray<[string, string]> = [
   ["guide.advanced.resumeSteerLabel", "guide.advanced.resumeSteerHint"],
 ];
 const SHORTCUT_ROWS: ReadonlyArray<[string, string]> = [
-  ["j / k", "bounty.kbd.navigate"], ["Enter", "bounty.kbd.inspect"], ["a", "bounty.kbd.approve"],
-  ["r", "bounty.kbd.retry"], ["p", "bounty.kbd.pause"], ["x", "bounty.kbd.terminate"],
-  ["n", "bounty.kbd.new"], ["?", "bounty.kbd.help"], ["Esc", "bounty.kbd.close"],
+  ["Cmd/Ctrl+K", "guide.kbd.quickLaunch"],
+  ["n", "bounty.kbd.new"],
+  ["Enter / Space", "guide.kbd.inspectCard"],
+  ["?", "guide.kbd.openGuide"],
+  ["Esc", "bounty.kbd.close"],
 ];
 
-export function GuideView(_props: GuideViewProps) {
+export function GuideView({ onNavigate }: GuideViewProps) {
   const locale = useLocale();
   const [activeSection, setActiveSection] = useState<GuideSectionId>("quick-start");
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -74,11 +76,29 @@ export function GuideView(_props: GuideViewProps) {
         <div className="guide-prose">
           <header className="guide-header"><h1 className="guide-h1">{tx("guide.title")}</h1><p className="guide-lead">{tx("guide.subtitle")}</p></header>
           <article className="guide-section" data-guide-section="quick-start">
-            <h2 className="guide-h2">{tx("guide.section.quickStart")}</h2><p className="guide-p">{tx("guide.quickStart.lead")}</p>
+            <div className="guide-section-head">
+              <h2 className="guide-h2">{tx("guide.section.quickStart")}</h2>
+              {onNavigate && (
+                <button type="button" className="guide-jump-btn" data-guide-jump="bounties" onClick={() => onNavigate("bounties")}>
+                  <span>{tx("guide.jump.focus")}</span>
+                  <ArrowUpRight size={12} className="icon-shrink" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <p className="guide-p">{tx("guide.quickStart.lead")}</p>
             <div className="guide-list">{QUICK_STEPS.map(([tk, bk]) => <div key={tk} className="guide-item"><h3 className="guide-h3">{tx(tk)}</h3><p className="guide-p">{tx(bk)}</p></div>)}</div>
           </article>
           <article className="guide-section" data-guide-section="diagnostics">
-            <h2 className="guide-h2">{tx("guide.section.diagnostics")}</h2><p className="guide-p">{tx("guide.diagnostics.lead")}</p>
+            <div className="guide-section-head">
+              <h2 className="guide-h2">{tx("guide.section.diagnostics")}</h2>
+              {onNavigate && (
+                <button type="button" className="guide-jump-btn" data-guide-jump="sessions" onClick={() => onNavigate("sessions")}>
+                  <span>{tx("guide.jump.sessions")}</span>
+                  <ArrowUpRight size={12} className="icon-shrink" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <p className="guide-p">{tx("guide.diagnostics.lead")}</p>
             <h3 className="guide-h3">{tx("guide.diagnostics.legendHeading")}</h3>
             <div className="guide-diag-grid">
               {DIAG_CARDS.map(({ cls, Icon, title, desc }) => (
@@ -91,7 +111,16 @@ export function GuideView(_props: GuideViewProps) {
             <div className="guide-item"><h3 className="guide-h3">{tx("guide.diagnostics.timelineTitle")}</h3><p className="guide-p">{tx("guide.diagnostics.timelineBody")}</p></div>
           </article>
           <article className="guide-section" data-guide-section="config">
-            <h2 className="guide-h2">{tx("guide.section.config")}</h2><p className="guide-p">{tx("guide.config.lead")}</p>
+            <div className="guide-section-head">
+              <h2 className="guide-h2">{tx("guide.section.config")}</h2>
+              {onNavigate && (
+                <button type="button" className="guide-jump-btn" data-guide-jump="manage" onClick={() => onNavigate("manage")}>
+                  <span>{tx("guide.jump.config")}</span>
+                  <ArrowUpRight size={12} className="icon-shrink" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <p className="guide-p">{tx("guide.config.lead")}</p>
             <div className="guide-list">{CONFIG_ITEMS.map(([tk, bk]) => <div key={tk} className="guide-item"><h3 className="guide-h3">{tx(tk)}</h3><p className="guide-p">{tx(bk)}</p></div>)}</div>
           </article>
           <article className="guide-section" data-guide-section="advanced">

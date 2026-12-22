@@ -320,6 +320,26 @@ export function App() {
     [mockState, langParam],
   );
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== "?") return;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"]')));
+      if (inEditable) return;
+      e.preventDefault();
+      navigate("guide");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [navigate]);
+
   const handleOpenBountyDiff = useCallback(
     (bountyId: string) => {
       const cleaned = bountyId.trim();

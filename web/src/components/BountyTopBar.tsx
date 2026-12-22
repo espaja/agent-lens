@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import { Lock, Moon, Settings, Sun } from "lucide-react";
+import { CircleHelp, Lock, Moon, Sun } from "lucide-react";
 import { t, type Locale } from "../i18n/locale";
 import type { BountyMetrics } from "../types/bounty";
 import type { TpTheme } from "../types/lens";
@@ -22,6 +22,7 @@ const PRIMARY_NAV_ITEMS: ReadonlyArray<{ route: TopNavRoute; labelKey: string; h
   { route: "bounties", labelKey: "common.nav.bounties", href: "/" },
   { route: "matters", labelKey: "common.nav.matters", href: "/matters" },
   { route: "sessions", labelKey: "common.nav.sessions", href: "/sessions" },
+  { route: "manage", labelKey: "common.nav.manage", href: "/manage" },
 ];
 
 export function BountyTopBar({
@@ -35,8 +36,8 @@ export function BountyTopBar({
 }: BountyTopBarProps) {
   const isDark = theme === "dark-film";
   const locked = Boolean(metrics.entryLocked) || metrics.revertRate > 0.1;
-  const manageLabel = t("common.nav.manage", undefined, locale);
-  const isManageActive = activeRoute === "manage";
+  const guideLabel = t("common.nav.guide", undefined, locale);
+  const isGuideActive = activeRoute === "guide";
 
   const handleNavClick = (route: TopNavRoute) => (e: MouseEvent<HTMLAnchorElement>) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -47,10 +48,15 @@ export function BountyTopBar({
   return (
     <header data-slot="topbar" className="bh-topbar" aria-label={t("bounty.topbar.aria", undefined, locale)}>
       <div className="bh-topbar-left">
-        <div className="bh-brand">
+        <a
+          href="/"
+          className="bh-brand"
+          aria-label={t("common.brand", undefined, locale)}
+          onClick={handleNavClick("bounties")}
+        >
           <span className="bh-brand-mark" aria-hidden="true" />
           <span className="bh-brand-text">{t("common.brand", undefined, locale)}</span>
-        </div>
+        </a>
         {locked && (
           <div
             role="status"
@@ -121,15 +127,15 @@ export function BountyTopBar({
           )}
         </button>
         <a
-          href="/manage"
-          data-nav-tab="manage"
-          aria-current={isManageActive ? "page" : undefined}
-          aria-label={manageLabel}
-          title={manageLabel}
-          className={`bh-theme-toggle${isManageActive ? " is-active-icon" : ""}`}
-          onClick={handleNavClick("manage")}
+          href="/guide"
+          data-nav-tab="guide"
+          aria-current={isGuideActive ? "page" : undefined}
+          aria-label={guideLabel}
+          title={guideLabel}
+          className={`bh-theme-toggle${isGuideActive ? " is-active-icon" : ""}`}
+          onClick={handleNavClick("guide")}
         >
-          <Settings size={13} className="icon-shrink" aria-hidden="true" />
+          <CircleHelp size={13} className="icon-shrink" aria-hidden="true" />
         </a>
       </div>
     </header>

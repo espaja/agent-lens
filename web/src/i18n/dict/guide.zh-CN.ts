@@ -47,4 +47,10 @@ export const GUIDE_ZH_CN: Record<string, string> = {
   "guide.advanced.shortcutsHeading": "键盘快捷键（任务页）",
   "guide.advanced.colKey": "按键",
   "guide.advanced.colAction": "功能",
+  "guide.jump.focus": "打开焦点",
+  "guide.jump.sessions": "打开会话",
+  "guide.jump.config": "打开配置",
+  "guide.kbd.quickLaunch": "打开启动弹窗（Antigravity）",
+  "guide.kbd.inspectCard": "查看当前聚焦的任务卡片",
+  "guide.kbd.openGuide": "打开使用指南",
 };
