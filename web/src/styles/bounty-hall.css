@@ -827,7 +827,35 @@
   }
 
   .bh-command-dock {
-    padding: var(--space-2) var(--space-3) var(--space-3);
+    padding: var(--space-3) var(--space-4) var(--space-4);
+  }
+
+  .bh-command-dock-inner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
+
+  .bh-command-trigger {
+    width: 100%;
+    height: auto;
+    min-height: max(44px, var(--target-min-control));
+  }
+
+  .bh-kbd {
+    display: none;
+  }
+
+  .bh-dock-utilities {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+
+  .bh-dock-utilities > button {
+    width: 100%;
+    border-radius: var(--radius-md);
   }
 
   .bh-launch-grid,

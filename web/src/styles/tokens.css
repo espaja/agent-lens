@@ -39,6 +39,12 @@
   --focus-max-width: 760px;
   --sessions-rail-width: 252px;
 
+  /* Interactive Target Sizes (WCAG 2.2 SC 2.5.8, Technique C42) */
+  --target-min-inline: 24px;
+  --target-min-compact: 28px;
+  --target-min-control: 30px;
+  --target-min-topbar: 32px;
+
   /* Warm Gallery Paper Neutral Ramp (chroma <= 15, WCAG AA >= 4.5:1) */
   --surface-canvas: #FAF9F6;
   --surface-card: #FFFFFF;
@@ -317,4 +323,43 @@ html.dark-film .mt-shell {
 @media (max-width: 959px) {
   .mt-shell { --text-display: 22px; }
   .mt-shell :is(input, textarea) { --text-body: 16px; }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  :root {
+    --topbar-height: 52px;
+    --target-min-inline: 40px;
+    --target-min-compact: 40px;
+    --target-min-control: 40px;
+    --target-min-topbar: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-med: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-name: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .bh-pulse-dot,
+  .sw-status-dot.is-running {
+    animation: none !important;
+    opacity: 1;
+    box-shadow: 0 0 0 2px var(--border-subtle);
+  }
+
+  .is-spinning {
+    animation: none !important;
+  }
 }

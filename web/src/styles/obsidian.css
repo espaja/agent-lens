@@ -94,7 +94,7 @@
   justify-content: center;
   gap: 6px;
   min-width: 84px;
-  height: 32px;
+  height: var(--target-min-topbar);
   padding: 0 var(--space-3);
   border: 0;
   border-radius: var(--radius-pill);
@@ -171,8 +171,11 @@
 }
 
 .bh-locale-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 38px;
-  height: 28px;
+  min-height: var(--target-min-compact);
   padding: 0 var(--space-2);
   border: 0;
   border-radius: var(--radius-pill);
@@ -200,8 +203,8 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 32px;
-  height: 32px;
+  min-width: var(--target-min-topbar);
+  height: var(--target-min-topbar);
   padding: 0 var(--space-2);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-pill);
@@ -360,8 +363,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  min-height: 28px;
+  min-width: var(--target-min-compact);
+  min-height: var(--target-min-compact);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -402,9 +405,9 @@
 
 
   .bh-nav-tab {
-    min-width: 38px;
-    height: 30px;
-    padding: 0 5px;
+    min-width: var(--target-min-topbar);
+    height: var(--target-min-topbar);
+    padding: 0 6px;
     gap: 0;
     font-size: var(--text-caption);
   }
@@ -422,14 +425,15 @@
   }
 
   .bh-theme-toggle {
-    min-width: 30px;
-    height: 30px;
+    min-width: var(--target-min-topbar);
+    height: var(--target-min-topbar);
     padding: 0 6px;
   }
 
   .bh-locale-btn {
-    min-width: 30px;
-    padding: 0 5px;
+    min-width: 32px;
+    min-height: var(--target-min-compact);
+    padding: 0 6px;
   }
 
   .guide-shell {
