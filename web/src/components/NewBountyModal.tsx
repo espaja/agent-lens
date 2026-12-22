@@ -34,7 +34,9 @@ export function NewBountyModal({
 
   const [launchMode, setLaunchMode] = useState<"open_app" | "background">(initialLaunchMode);
   const [mode, setMode] = useState<BountyMode>(draftIntent?.mode ?? "deliver");
-  const [repoPath, setRepoPath] = useState<string>(draftIntent?.repoPath ?? defaultRepoPath);
+  const [repoPath, setRepoPath] = useState<string>(
+    draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "",
+  );
   const [objective, setObjective] = useState<string>(draftIntent?.objective ?? "");
   const [invariantsText, setInvariantsText] = useState<string>(
     draftIntent?.hardInvariants?.join("\n") ?? "",
@@ -48,35 +50,79 @@ export function NewBountyModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const repoPickerRef = useRef<HTMLDivElement | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
   const prevOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       setLaunchMode(initialLaunchMode);
-      if (draftIntent?.mode) setMode(draftIntent.mode);
-      if (draftIntent?.repoPath) setRepoPath(draftIntent.repoPath);
-      else if (!repoPath && defaultRepoPath) setRepoPath(defaultRepoPath);
-      if (draftIntent?.objective) setObjective(draftIntent.objective);
-      if (draftIntent?.hardInvariants?.length) {
-        setInvariantsText(draftIntent.hardInvariants.join("\n"));
-      }
+      setMode(draftIntent?.mode ?? "deliver");
+      setRepoPath(draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "");
+      setObjective(draftIntent?.objective ?? "");
+      setInvariantsText(draftIntent?.hardInvariants?.join("\n") ?? "");
+      setMaxStrikes("2");
+      setBountyId("");
+      setExecutionBackend("auto");
+      setRepoMenuOpen(false);
+      setAdvancedOpen(false);
       setErrorMsg(null);
-      window.setTimeout(() => objectiveRef.current?.focus(), 20);
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        objectiveRef.current?.focus();
+      }, 20);
+    } else if (!open && prevOpenRef.current) {
+      setRepoMenuOpen(false);
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
     }
     prevOpenRef.current = open;
-  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);
+  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repos]);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || !repoMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (
+        repoPickerRef.current &&
+        e.target instanceof Node &&
+        !repoPickerRef.current.contains(e.target)
+      ) {
+        setRepoMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [open, repoMenuOpen]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !busy) {
         e.preventDefault();
+        if (repoMenuOpen) {
+          setRepoMenuOpen(false);
+          return;
+        }
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, busy, onClose]);
+  }, [open, busy, repoMenuOpen, onClose]);
 
   if (!open) return null;
 
@@ -122,7 +168,13 @@ export function NewBountyModal({
     <div
       className="bh-modal-backdrop"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget && !busy) {
+          if (repoMenuOpen) {
+            setRepoMenuOpen(false);
+            return;
+          }
+          onClose();
+        }
       }}
     >
       <div
@@ -188,10 +240,7 @@ export function NewBountyModal({
                   aria-pressed={mode === m}
                   disabled={busy}
                   className={`bh-mode-option${mode === m ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setMode(m);
-                    setLaunchMode("background");
-                  }}
+                  onClick={() => setMode(m)}
                 >
                   <span className="bh-launch-title">
                     {tx(m === "deliver" ? "bounty.mode.deliver" : "bounty.mode.explore")}
@@ -207,7 +256,7 @@ export function NewBountyModal({
           {repos.length > 1 && (
             <div className="bh-field-group">
               <span className="bh-field-label">{tx("bounty.bundle.defaultRepo")}</span>
-              <div className="bh-repo-picker">
+              <div ref={repoPickerRef} className="bh-repo-picker">
                 <button
                   type="button"
                   disabled={busy}

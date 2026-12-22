@@ -743,6 +743,7 @@ def _create_bounty_via_modal(
     modal = page.locator('[data-slot="new-bounty-modal"]')
     modal.wait_for(state="visible", timeout=10000)
 
+    modal.locator('[data-launch-mode="background"]').click(timeout=5000)
     modal.locator(f'[data-mode-option="{mode}"]').click(timeout=5000)
     modal.locator('[data-field="objective"]').fill(objective, timeout=5000)
     modal.locator('[data-field="invariants"]').fill(invariants, timeout=5000)
