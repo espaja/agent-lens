@@ -24,6 +24,7 @@ import type {
 import { normalizeManageError, sanitizeServerMessage } from "../utils/errorMessages";
 import { BundleImportPanel } from "./manage/BundleImportPanel";
 import { HealthDetailPanel } from "./manage/HealthDetailPanel";
+import { DialogOverlay } from "./ui/DialogOverlay";
 import {
   downloadJsonBundle,
   formatFindingPlainCopy,
@@ -253,14 +254,14 @@ export function ManageView({
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         if (panelKeyHandlerRef.current?.onSave?.()) e.preventDefault();
       } else if (e.key === "Escape" && !e.defaultPrevented) {
+        if (modalMode !== "none") {
+          return;
+        }
         if (panelKeyHandlerRef.current?.onEscape?.()) {
           e.preventDefault();
           return;
         }
-        if (modalMode !== "none") {
-          e.preventDefault();
-          setModalMode("none");
-        } else if (expandedKey !== null) {
+        if (expandedKey !== null) {
           e.preventDefault();
           setExpandedKey(null);
         }
@@ -421,20 +422,16 @@ export function ManageView({
         />
       </div>
 
-      {modalMode !== "none" && (
-        <div
-          className="wb-modal-backdrop"
-          onClick={handleCloseModal}
-          role="presentation"
-        >
-          <div
-            className="wb-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={modalTitle}
-            data-slot="config-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <DialogOverlay
+        open={modalMode !== "none"}
+        onClose={handleCloseModal}
+        variant="modal"
+        ariaLabel={modalTitle}
+        escapeSuppressed={escapeSuppressed}
+        backdropClassName="wb-modal-backdrop"
+        dialogClassName="wb-modal-dialog"
+        dataSlot="config-modal"
+      >
             <div className="manage-inspector-top">
               <span className="manage-inspector-kicker">{modalTitle}</span>
               <div className="wb-expand-actions">
@@ -540,9 +537,7 @@ export function ManageView({
                 </>
               )}
             </div>
-          </div>
-        </div>
-      )}
+      </DialogOverlay>
     </div>
   );
 }

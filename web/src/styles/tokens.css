@@ -39,6 +39,12 @@
   --focus-max-width: 760px;
   --sessions-rail-width: 252px;
 
+  /* Z-Index Layers */
+  --z-topbar: 80;
+  --z-toast: 90;
+  --z-overlay-backdrop: 100;
+  --z-overlay-surface: 110;
+
   /* Warm Gallery Paper Neutral Ramp (chroma <= 15, WCAG AA >= 4.5:1) */
   --surface-canvas: #FAF9F6;
   --surface-card: #FFFFFF;

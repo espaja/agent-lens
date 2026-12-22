@@ -150,6 +150,7 @@
 }
 
 .sw-ws-option:hover,
+.sw-ws-option.is-active,
 .sw-ws-option.is-selected {
   background: var(--surface-hover);
   color: var(--text-primary);

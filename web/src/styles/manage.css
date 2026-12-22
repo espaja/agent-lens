@@ -192,7 +192,8 @@
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.wb-popover-item:hover {
+.wb-popover-item:hover,
+.wb-popover-item.is-active {
   background: var(--surface-hover);
 }
 
@@ -1074,8 +1075,8 @@
 /* Centered Modal Dialogs for Install / Bundle / Config Cleanup */
 .wb-modal-backdrop {
   position: fixed;
-  inset: var(--topbar-height) 0 0 0;
-  z-index: 45;
+  inset: 0;
+  z-index: var(--z-overlay-backdrop);
   display: flex;
   align-items: flex-start;
   justify-content: center;
@@ -1086,7 +1087,7 @@
 
 .wb-modal-dialog {
   width: min(680px, calc(100vw - 24px));
-  max-height: calc(100dvh - var(--topbar-height) - 48px);
+  max-height: calc(100dvh - 48px);
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -1465,6 +1466,6 @@
 
   .wb-modal-dialog {
     width: 100%;
-    max-height: calc(100dvh - var(--topbar-height) - 16px);
+    max-height: calc(100dvh - 16px);
   }
 }

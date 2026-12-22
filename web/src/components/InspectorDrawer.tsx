@@ -5,6 +5,7 @@ import { t } from "../i18n/locale";
 import type { InspectorPayload, ManageIntent, PreviewResponse } from "../types/lens";
 import { originClassName } from "../utils/inspectorBuilders";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
+import { DialogOverlay } from "./ui/DialogOverlay";
 
 function useIsMobileViewport(): boolean {
   const [m, setM] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 960px)").matches);
@@ -39,15 +40,14 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const { copiedKey, handleCopyText } = useClipboardCopy();
 
   useEffect(() => {
-    if (!current || escapeSuppressed) return;
+    if (!current || escapeSuppressed || !canGoBack) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
-      if (canGoBack && !isEditable(e.target) && ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey))) { e.preventDefault(); onBack(); }
+      if (!isEditable(e.target) && ((e.altKey && e.key === "ArrowLeft") || (e.key === "Backspace" && !e.metaKey && !e.ctrlKey && !e.altKey))) { e.preventDefault(); onBack(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [current, escapeSuppressed, canGoBack, onClose, onBack]);
+  }, [current, escapeSuppressed, canGoBack, onBack]);
 
   useEffect(() => {
     setPreviewError(null);
@@ -70,8 +70,17 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const hasFooter = Boolean(current.actionManageIntent || current.actionSessionId || current.actionWorkspaceId || fileUrl);
 
   return (
-    <div className="tp-sheet-backdrop tp-inspector-layer" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="inspector-drawer" className="tp-sheet tp-inspector-sheet" role="dialog" aria-modal="true" aria-label={current.title}>
+    <DialogOverlay
+      open={Boolean(current)}
+      onClose={onClose}
+      variant="drawer"
+      as="aside"
+      ariaLabel={current.title}
+      escapeSuppressed={escapeSuppressed}
+      backdropClassName="tp-sheet-backdrop tp-inspector-layer"
+      dialogClassName="tp-sheet tp-inspector-sheet"
+      dataSlot="inspector-drawer"
+    >
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
             <h2 className="tp-sheet-title">{current.title}</h2>
@@ -162,7 +171,6 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
             </div>
           </div>
         )}
-      </aside>
-    </div>
+    </DialogOverlay>
   );
 }

@@ -9,6 +9,8 @@ import type {
   BountyMode,
   BountyRepoOption,
 } from "../types/bounty";
+import { DialogOverlay } from "./ui/DialogOverlay";
+import { ListboxPopover } from "./ui/ListboxPopover";
 
 export interface NewBountyModalProps {
   open: boolean;
@@ -61,22 +63,10 @@ export function NewBountyModal({
         setInvariantsText(draftIntent.hardInvariants.join("\n"));
       }
       setErrorMsg(null);
-      window.setTimeout(() => objectiveRef.current?.focus(), 20);
+      setRepoMenuOpen(false);
     }
     prevOpenRef.current = open;
   }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, busy, onClose]);
 
   if (!open) return null;
 
@@ -119,19 +109,17 @@ export function NewBountyModal({
   };
 
   return (
-    <div
-      className="bh-modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
-      }}
+    <DialogOverlay
+      open={open}
+      onClose={onClose}
+      variant="modal"
+      ariaLabelledBy="bh-new-task-title"
+      busy={busy}
+      initialFocusRef={objectiveRef}
+      backdropClassName="bh-modal-backdrop"
+      dialogClassName="bh-modal"
+      dataSlot="new-bounty-modal"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        data-slot="new-bounty-modal"
-        aria-labelledby="bh-new-task-title"
-        className="bh-modal"
-      >
         <header className="bh-modal-head">
           <h2 id="bh-new-task-title" className="bh-modal-title">
             {tx("bounty.modal.title")}
@@ -207,46 +195,51 @@ export function NewBountyModal({
           {repos.length > 1 && (
             <div className="bh-field-group">
               <span className="bh-field-label">{tx("bounty.bundle.defaultRepo")}</span>
-              <div className="bh-repo-picker">
-                <button
-                  type="button"
-                  disabled={busy}
-                  aria-expanded={repoMenuOpen}
-                  aria-haspopup="listbox"
-                  className="bh-repo-trigger"
-                  onClick={() => setRepoMenuOpen((v) => !v)}
-                >
-                  <span className="bh-repo-trigger-name">
-                    {repos.find((r) => r.repoPath === repoPath)?.repoName ||
-                      repos[0]?.repoName ||
-                      repoPath}
-                  </span>
-                  <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
-                </button>
-                {repoMenuOpen && (
-                  <div className="bh-repo-popover" role="listbox">
-                    {repos.map((r) => {
-                      const isSel = repoPath === r.repoPath;
-                      return (
-                        <button
-                          key={r.repoPath}
-                          type="button"
-                          role="option"
-                          aria-selected={isSel}
-                          className={`bh-repo-option${isSel ? " is-selected" : ""}`}
-                          onClick={() => {
-                            setRepoPath(r.repoPath);
-                            setRepoMenuOpen(false);
-                          }}
-                        >
-                          <span className="bh-repo-option-name">{r.repoName}</span>
-                          {isSel && <Check size={12} className="icon-shrink" aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
+              <ListboxPopover
+                open={repoMenuOpen}
+                onOpenChange={setRepoMenuOpen}
+                wrapperClassName="bh-repo-picker"
+                popoverClassName="bh-repo-popover"
+                listboxLabel={tx("bounty.bundle.defaultRepo")}
+                options={repos.map((r) => {
+                  const isSel = repoPath === r.repoPath;
+                  return {
+                    id: r.repoPath,
+                    value: r.repoPath,
+                    selected: isSel,
+                    disabled: busy,
+                    className: `bh-repo-option${isSel ? " is-selected" : ""}`,
+                    render: () => (
+                      <>
+                        <span className="bh-repo-option-name">{r.repoName}</span>
+                        {isSel && <Check size={12} className="icon-shrink" aria-hidden="true" />}
+                      </>
+                    ),
+                  };
+                })}
+                onSelect={(opt) => setRepoPath(opt.value)}
+                renderTrigger={(trigger) => (
+                  <button
+                    ref={trigger.ref}
+                    id={trigger.id}
+                    type="button"
+                    disabled={busy}
+                    aria-expanded={trigger.ariaExpanded}
+                    aria-haspopup={trigger.ariaHasPopup}
+                    aria-controls={trigger.ariaControls}
+                    className="bh-repo-trigger"
+                    onClick={trigger.onClick}
+                    onKeyDown={trigger.onKeyDown}
+                  >
+                    <span className="bh-repo-trigger-name">
+                      {repos.find((r) => r.repoPath === repoPath)?.repoName ||
+                        repos[0]?.repoName ||
+                        repoPath}
+                    </span>
+                    <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
+                  </button>
                 )}
-              </div>
+              />
             </div>
           )}
 
@@ -380,7 +373,6 @@ export function NewBountyModal({
             </button>
           </footer>
         </form>
-      </div>
-    </div>
+    </DialogOverlay>
   );
 }

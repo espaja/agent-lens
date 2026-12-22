@@ -4,6 +4,7 @@ import { addReviewAnnotation, dismissReviewAnnotation, fetchBountyInspect, fetch
 import { t, useLocale } from "../../i18n/locale";
 import type { BountyActionResponse, BountyInspectResponse, BountyLinkageResponse, BountyListItem, ConcreteExecutionBackend } from "../../types/bounty";
 import { useClipboardCopy } from "../manage/useClipboardCopy";
+import { DialogOverlay } from "../ui/DialogOverlay";
 import { DiffViewerPanel, type DiffAnchorTarget } from "./DiffViewerPanel";
 import { GateReportPanel } from "./GateReportPanel";
 import { LogViewerPanel } from "./LogViewerPanel";
@@ -58,7 +59,7 @@ export function BountyLogDrawer({
 
   const reqSeqRef = useRef(0);
   const prevActiveIdRef = useRef<string | null>(null);
-  const openerRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const { copiedKey, handleCopyText } = useClipboardCopy();
 
   const activeId = selectedId || bounties[0]?.id || null;
@@ -70,19 +71,7 @@ export function BountyLogDrawer({
   const activeStatus = activeBounty?.status ?? data?.status ?? "";
   const activeUpdatedAt = activeBounty?.updatedAt ?? "";
 
-  useEffect(() => {
-    if (open) { openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; return; }
-    const op = openerRef.current; openerRef.current = null;
-    if (op?.isConnected) op.focus({ preventScroll: true });
-  }, [open]);
-
   useEffect(() => { if (open) setTab(initialTab); }, [open, initialTab]);
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
 
   useEffect(() => {
     if (!open || !activeId) {
@@ -234,8 +223,18 @@ export function BountyLogDrawer({
   const headerSub = bounties.length === 0 ? (activeId || t("bounty.drawer.noSelection")) : activeBounty ? `${t(`bounty.mode.${activeBounty.mode}`)} · ${t(`bounty.status.${activeBounty.status}`)}` : "";
 
   return (
-    <div className="tp-sheet-backdrop bh-drawer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="bounty-drawer" data-open="true" className="tp-sheet bh-drawer" aria-label={t("bounty.drawer.aria")}>
+    <DialogOverlay
+      open={open}
+      onClose={onClose}
+      variant="drawer"
+      as="aside"
+      ariaLabel={t("bounty.drawer.aria")}
+      initialFocusRef={closeBtnRef}
+      backdropClassName="tp-sheet-backdrop bh-drawer-backdrop"
+      dialogClassName="tp-sheet bh-drawer"
+      dataSlot="bounty-drawer"
+      dataOpen="true"
+    >
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
             <h2 className="tp-sheet-title">{t("bounty.drawer.title")}</h2>
@@ -248,7 +247,7 @@ export function BountyLogDrawer({
               </button>
             )}
             {activeId && <button type="button" className="tp-keycap bh-icon-keycap" onClick={() => setReloadTick((n) => n + 1)} disabled={loading} aria-label={t("bounty.drawer.reloadTip")} title={t("bounty.drawer.reloadTip")}><RefreshCw size={13} className={loading ? "is-spinning" : ""} aria-hidden="true" /></button>}
-            <button type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
+            <button ref={closeBtnRef} type="button" className="tp-keycap bh-icon-keycap" onClick={onClose} aria-label={t("bounty.drawer.closeTip")} title={t("bounty.drawer.closeTip")}><X size={14} aria-hidden="true" /></button>
           </div>
         </div>
 
@@ -388,7 +387,6 @@ export function BountyLogDrawer({
               </>
             ) : null}
         </div>
-      </aside>
-    </div>
+    </DialogOverlay>
   );
 }

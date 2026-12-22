@@ -143,11 +143,8 @@ button:disabled {
 .tp-sheet-backdrop,
 .bh-modal-backdrop {
   position: fixed;
-  top: var(--topbar-height);
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 60;
+  inset: 0;
+  z-index: var(--z-overlay-backdrop);
   background: var(--surface-backdrop);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
@@ -159,10 +156,10 @@ button:disabled {
 .bh-drawer,
 .tp-sheet {
   position: fixed;
-  top: var(--topbar-height);
+  top: 0;
   right: 0;
   bottom: 0;
-  z-index: 65;
+  z-index: var(--z-overlay-surface);
   width: min(720px, 100vw);
   display: flex;
   flex-direction: column;

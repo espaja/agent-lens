@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Copy, FileUp, Layers, Pl
 import { importBountyBundle, preflightBountyBundle } from "../api/bountyClient";
 import { t, useLocale, type Locale } from "../i18n/locale";
 import type { BountyRepoOption, BundleImportResponse, BundlePreflightResponse, BundlePreflightTask } from "../types/bounty";
+import { DialogOverlay } from "./ui/DialogOverlay";
 
 export interface ImportBundleModalProps {
   open: boolean; entryLocked: boolean; mockState?: string | null; repos?: BountyRepoOption[]; defaultRepoPath?: string;
@@ -85,12 +86,6 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     setSelectedRepoPath((prev) => (prev && repoOptions.some((r) => r.repoPath === prev)) ? prev : (defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || "")));
   }, [open, defaultRepoPath, repoOptions]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
   useEffect(() => { if (open && !report) textareaRef.current?.focus(); }, [open, report]);
 
   const runPreflight = async (rawText?: string) => {
@@ -144,8 +139,17 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     : launchCounts.launch > 0 ? tx("bounty.bundle.launchBtn", { launch: launchCounts.launch }) : tx("bounty.bundle.stageDeferredBtn", { defer: launchCounts.defer });
 
   return (
-    <div className="tp-modal-backdrop bh-modal-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="bh-import-bundle-title" data-modal="import-bundle" className="tp-module bh-modal bh-bundle-modal">
+    <DialogOverlay
+      open={open}
+      onClose={onClose}
+      variant="modal"
+      ariaLabelledBy="bh-import-bundle-title"
+      busy={checking || importing}
+      initialFocusRef={textareaRef}
+      backdropClassName="tp-modal-backdrop bh-modal-backdrop"
+      dialogClassName="tp-module bh-modal bh-bundle-modal"
+      dataModal="import-bundle"
+    >
         <div className="bh-modal-head">
           <div className="bh-modal-title-group">
             <h2 id="bh-import-bundle-title" className="bh-modal-title">{tx("bounty.bundle.title")}</h2>
@@ -261,7 +265,6 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
             </>
           )}
         </div>
-      </div>
-    </div>
+    </DialogOverlay>
   );
 }

@@ -30,6 +30,7 @@ import { DeliverablesBay } from "./DeliverablesBay";
 import { EquipmentLensBay } from "./EquipmentLensBay";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { RunCardiogramModule } from "./RunCardiogramModule";
+import { ListboxPopover } from "./ui/ListboxPopover";
 
 export interface SessionsWorkspaceProps {
   mockState: string | null;
@@ -719,50 +720,56 @@ export function SessionsWorkspace({
             )}
           </div>
 
-          <div className="sw-ws-filter-wrap">
-            <button
-              type="button"
-              aria-expanded={wsMenuOpen}
-              className="sw-ws-filter-btn"
-              onClick={() => setWsMenuOpen((v) => !v)}
-            >
-              <span className="sw-ws-filter-label">{activeWorkspaceLabel}</span>
-              <ChevronDown size={12} className="icon-shrink" aria-hidden="true" />
-            </button>
-            {wsMenuOpen && (
-              <div className="sw-ws-popover" role="listbox">
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={workspaceFilterId === "all"}
-                  className={`sw-ws-option${workspaceFilterId === "all" ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setWorkspaceFilterId("all");
-                    setWsMenuOpen(false);
-                  }}
-                >
-                  <span>{tx("sessions.rail.allWorkspaces")}</span>
-                  <span>{nonProbeSessions.length}</span>
-                </button>
-                {workspaceOptions.map((ws) => (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    role="option"
-                    aria-selected={workspaceFilterId === ws.id}
-                    className={`sw-ws-option${workspaceFilterId === ws.id ? " is-selected" : ""}`}
-                    onClick={() => {
-                      setWorkspaceFilterId(ws.id);
-                      setWsMenuOpen(false);
-                    }}
-                  >
+          <ListboxPopover
+            open={wsMenuOpen}
+            onOpenChange={setWsMenuOpen}
+            wrapperClassName="sw-ws-filter-wrap"
+            popoverClassName="sw-ws-popover"
+            listboxLabel={tx("sessions.rail.allWorkspaces")}
+            options={[
+              {
+                id: "all",
+                value: "all",
+                selected: workspaceFilterId === "all",
+                className: `sw-ws-option${workspaceFilterId === "all" ? " is-selected" : ""}`,
+                render: () => (
+                  <>
+                    <span>{tx("sessions.rail.allWorkspaces")}</span>
+                    <span>{nonProbeSessions.length}</span>
+                  </>
+                ),
+              },
+              ...workspaceOptions.map((ws) => ({
+                id: ws.id,
+                value: ws.id,
+                selected: workspaceFilterId === ws.id,
+                className: `sw-ws-option${workspaceFilterId === ws.id ? " is-selected" : ""}`,
+                render: () => (
+                  <>
                     <span>{ws.label}</span>
                     <span>{ws.sessionCount}</span>
-                  </button>
-                ))}
-              </div>
+                  </>
+                ),
+              })),
+            ]}
+            onSelect={(opt) => setWorkspaceFilterId(opt.value)}
+            renderTrigger={(trigger) => (
+              <button
+                ref={trigger.ref}
+                id={trigger.id}
+                type="button"
+                aria-haspopup={trigger.ariaHasPopup}
+                aria-expanded={trigger.ariaExpanded}
+                aria-controls={trigger.ariaControls}
+                className="sw-ws-filter-btn"
+                onClick={trigger.onClick}
+                onKeyDown={trigger.onKeyDown}
+              >
+                <span className="sw-ws-filter-label">{activeWorkspaceLabel}</span>
+                <ChevronDown size={12} className="icon-shrink" aria-hidden="true" />
+              </button>
             )}
-          </div>
+          />
 
           <select
             aria-hidden="true"
