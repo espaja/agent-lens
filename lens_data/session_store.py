@@ -10,11 +10,12 @@ import os
 import pathlib
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .audit import run_audit
@@ -115,6 +116,7 @@ _WORKTREE_DIFF_CACHE: Dict[Tuple[str, str, str, int], Optional[Dict[str, Any]]] 
 _TRANSCRIPT_SIGNAL_CACHE: Dict[str, Tuple[int, int, str, Dict[str, Any]]] = {}
 _STORE_CACHE_LOCK = threading.Lock()
 _PARSED_TRANSCRIPT_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
+_TRANSCRIPT_TELEMETRY_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[Tuple[int, int, int, int], Dict[str, Any]]]" = OrderedDict()
 _FS_BRAIN_ROW_CACHE: Dict[Tuple[str, str], Tuple[Any, Optional[Dict[str, Any]]]] = {}
 _DB_ROWS_CACHE: Dict[str, Tuple[Any, bool, Dict[str, Dict[str, Any]]]] = {}
 _LAST_GOOD_DB_ROWS_BY_PATH: Dict[str, List[Dict[str, Any]]] = {}
@@ -122,7 +124,7 @@ _AUDIT_CACHE: Dict[Any, Tuple[Any, float, List[Dict[str, Any]]]] = {}
 _SNAPSHOT_CACHE: Dict[Any, Tuple[Any, float, List[str], Dict[str, Any]]] = {}
 _SESSION_DETAIL_CACHE: Dict[Any, Tuple[Any, float, List[str], Dict[str, Any]]] = {}
 _CONFIG_TELEMETRY_CACHE: Dict[Any, Tuple[Any, float, Dict[str, Any]]] = {}
-_MAX_TRANSCRIPT_CACHE, _MAX_BRAIN_CACHE, _MAX_RESP_CACHE = 1024, 2048, 64
+_MAX_TRANSCRIPT_CACHE, _MAX_TELEMETRY_TRANSCRIPT_CACHE, _MAX_BRAIN_CACHE, _MAX_RESP_CACHE = 1024, 8192, 2048, 64
 _AUDIT_TTL, _SNAP_TTL, _DETAIL_TTL, _TELEMETRY_TTL = 3.0, 1.5, 2.0, 3.0
 _PROMPT_SKILL_TOKEN_RE = re.compile(r"(?:^|[\s(])[@/]([A-Za-z0-9][A-Za-z0-9_.-]{1,63})\b(?![/\\])")
 _COMPUTER_USE_MENTION_RE = re.compile(r"(?:^|[\s(])@computer[\s_-]+use\b", re.I)
@@ -477,13 +479,13 @@ def _paths_sig_matches(expected: Tuple[Tuple[str, int, int], ...]) -> bool:
 def clear_transcript_signal_cache() -> None:
     _TRANSCRIPT_SIGNAL_CACHE.clear()
     with _STORE_CACHE_LOCK:
-        for c in (_PARSED_TRANSCRIPT_CACHE, _FS_BRAIN_ROW_CACHE, _SNAPSHOT_CACHE, _SESSION_DETAIL_CACHE, _CONFIG_TELEMETRY_CACHE):
+        for c in (_PARSED_TRANSCRIPT_CACHE, _TRANSCRIPT_TELEMETRY_CACHE, _FS_BRAIN_ROW_CACHE, _SNAPSHOT_CACHE, _SESSION_DETAIL_CACHE, _CONFIG_TELEMETRY_CACHE):
             c.clear()
 
 
 def invalidate_session_store_caches() -> None:
     with _STORE_CACHE_LOCK:
-        for c in (_DB_ROWS_CACHE, _LAST_GOOD_DB_ROWS_BY_PATH, _AUDIT_CACHE, _SNAPSHOT_CACHE, _SESSION_DETAIL_CACHE, _CONFIG_TELEMETRY_CACHE):
+        for c in (_DB_ROWS_CACHE, _LAST_GOOD_DB_ROWS_BY_PATH, _TRANSCRIPT_TELEMETRY_CACHE, _AUDIT_CACHE, _SNAPSHOT_CACHE, _SESSION_DETAIL_CACHE, _CONFIG_TELEMETRY_CACHE):
             c.clear()
 
 
@@ -2662,6 +2664,80 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
     return result
 
 
+def _transcript_stat_sig(transcript_path: pathlib.Path) -> Optional[Tuple[int, int, int, int]]:
+    tp_str = str(transcript_path)
+    try:
+        tst = os.stat(tp_str)
+    except OSError:
+        return None
+    if not stat.S_ISREG(tst.st_mode):
+        return None
+    full_str = os.path.join(os.path.dirname(tp_str), "transcript_full.jsonl")
+    try:
+        fst = os.stat(full_str)
+        full_sig = (int(fst.st_mtime_ns), int(fst.st_size))
+    except OSError:
+        full_sig = (0, 0)
+    return (
+        int(tst.st_mtime_ns),
+        int(tst.st_size),
+        full_sig[0],
+        full_sig[1],
+    )
+
+
+def _extract_transcript_telemetry_summary(
+    parsed: Mapping[str, Any],
+    home_dir: pathlib.Path,
+) -> Dict[str, Any]:
+    return {
+        "workspaceHints": tuple(parsed.get("workspaceHints") or ()),
+        "toolPathHints": tuple(parsed.get("toolPathHints") or ()),
+        "skillReads": tuple(
+            {
+                "prefix": sr.get("prefix"),
+                "tool": sr.get("tool"),
+                "isSkillFile": sr.get("isSkillFile"),
+                "path": sr.get("path"),
+                "slug": sr.get("slug"),
+                "ts": sr.get("ts"),
+            }
+            for sr in (parsed.get("skillReads") or ())
+        ),
+        "promptMentions": tuple(parsed.get("promptMentions") or ()),
+        "mcpCallCounts": dict(parsed.get("mcpCallCounts") or {}),
+        "mcpInvocations": frozenset(parsed.get("mcpInvocations") or ()),
+        "toolPrefixes": dict(parsed.get("toolPrefixes") or {}),
+        "editedPathVariants": frozenset(collect_edited_path_variants((parsed,), home_dir)),
+    }
+
+
+def _get_transcript_telemetry_summary(
+    transcript_path: pathlib.Path,
+    *,
+    home_dir: pathlib.Path,
+    actor_handle: str = "@coordinator",
+    is_child: bool = False,
+) -> Optional[Dict[str, Any]]:
+    t_sig = _transcript_stat_sig(transcript_path)
+    if t_sig is None:
+        return None
+    t_key = (os.path.normpath(os.path.abspath(str(transcript_path))), bool(is_child), str(home_dir), "v1")
+    with _STORE_CACHE_LOCK:
+        hit = _TRANSCRIPT_TELEMETRY_CACHE.get(t_key)
+        if hit is not None and hit[0] == t_sig:
+            _TRANSCRIPT_TELEMETRY_CACHE.move_to_end(t_key)
+            return hit[1]
+    parsed = parse_transcript_file(transcript_path, actor_handle=actor_handle, is_child=is_child)
+    summary = _extract_transcript_telemetry_summary(parsed, home_dir)
+    with _STORE_CACHE_LOCK:
+        _TRANSCRIPT_TELEMETRY_CACHE[t_key] = (t_sig, summary)
+        _TRANSCRIPT_TELEMETRY_CACHE.move_to_end(t_key)
+        while len(_TRANSCRIPT_TELEMETRY_CACHE) > _MAX_TELEMETRY_TRANSCRIPT_CACHE:
+            _TRANSCRIPT_TELEMETRY_CACHE.popitem(last=False)
+    return summary
+
+
 def _resolve_bounty_context(repo_path: Optional[pathlib.Path], agent_lens_home: Optional[pathlib.Path]) -> Optional[Tuple[pathlib.Path, str, pathlib.Path]]:
     if repo_path is None:
         return None
@@ -4092,6 +4168,20 @@ class SessionStore:
         store_prefs = _dir_prefix_variants(cfg.store_dir, self.home_dir)
         gem_prefs = _dir_prefix_variants(self.gemini_dir, self.home_dir)
         global_manifest_eps = collect_manifest_skill_entrypoints(self.home_dir, self.gemini_dir, cfg.store_dir, global_agents_dir=self.global_agents_dir)
+        ws_prefix_variants_by_fp: Dict[str, Tuple[str, ...]] = {}
+        ws_manifest_eps_by_fp: Dict[str, Set[str]] = {}
+        for ws in ws_copy:
+            ws_fp = str(ws.get("fullPath") or "")
+            if not ws_fp or ws_fp in ws_prefix_variants_by_fp:
+                continue
+            ws_prefix_variants_by_fp[ws_fp] = _dir_prefix_variants(pathlib.Path(ws_fp), self.home_dir)
+            ws_manifest_eps_by_fp[ws_fp] = global_manifest_eps | collect_manifest_skill_entrypoints(
+                self.home_dir,
+                self.gemini_dir,
+                cfg.store_dir,
+                (ws,),
+                global_agents_dir=self.global_agents_dir,
+            )
 
         classified_roots: List[Tuple[str, Dict[str, Any], str]] = []
         has_human = False
@@ -4149,7 +4239,7 @@ class SessionStore:
 
             sdir = self._find_brain_dir(rid, str(row.get("source_app") or ""))
             tp = (sdir / ".system_generated" / "logs" / "transcript.jsonl") if sdir else None
-            parsed = parse_transcript_file(tp, is_child=False) if (tp is not None and _fast_stat_sig(tp) != (0, 0)) else None
+            parsed = _get_transcript_telemetry_summary(tp, home_dir=self.home_dir, is_child=False) if tp is not None else None
 
             matched_ws, _, _ = _match_all_workspaces(row.get("workspace_uris") or [], ws_copy, _ws_entries=ws_entries)
             if not matched_ws and parsed is not None:
@@ -4173,16 +4263,33 @@ class SessionStore:
                 cid = str(ch.get("conversation_id") or "")
                 if cid and (cdir := self._find_brain_dir(cid, str(ch.get("source_app") or ""))):
                     ctp = cdir / ".system_generated" / "logs" / "transcript.jsonl"
-                    if _fast_stat_sig(ctp) != (0, 0):
-                        child_objs.append(parse_transcript_file(ctp, actor_handle=f"@{ch.get('agent_name') or cid[:8]}", is_child=True))
+                    if (child_sum := _get_transcript_telemetry_summary(ctp, home_dir=self.home_dir, actor_handle=f"@{ch.get('agent_name') or cid[:8]}", is_child=True)) is not None:
+                        child_objs.append(child_sum)
 
-            sess_ws_prefs = [pf for w in matched_ws if w.get("fullPath") for pf in _dir_prefix_variants(pathlib.Path(str(w["fullPath"])), self.home_dir)]
-            sess_manifest_eps = (
-                global_manifest_eps | collect_manifest_skill_entrypoints(self.home_dir, self.gemini_dir, cfg.store_dir, matched_ws, global_agents_dir=self.global_agents_dir)
-                if matched_ws
-                else global_manifest_eps
-            )
-            sess_edited = collect_edited_path_variants([parsed, *child_objs], self.home_dir) if local_sk_roots else set()
+            sess_ws_prefs = [
+                pf
+                for w in matched_ws
+                if (w_fp := str(w.get("fullPath") or ""))
+                for pf in ws_prefix_variants_by_fp.get(w_fp, ())
+            ]
+            if not matched_ws:
+                sess_manifest_eps = global_manifest_eps
+            elif len(matched_ws) == 1:
+                sess_manifest_eps = ws_manifest_eps_by_fp.get(str(matched_ws[0].get("fullPath") or ""), global_manifest_eps)
+            else:
+                sess_manifest_eps = set(global_manifest_eps)
+                for w in matched_ws:
+                    w_fp = str(w.get("fullPath") or "")
+                    if w_fp and w_fp in ws_manifest_eps_by_fp:
+                        sess_manifest_eps.update(ws_manifest_eps_by_fp[w_fp])
+            if local_sk_roots:
+                sess_edited: Set[str] = set()
+                if parsed is not None:
+                    sess_edited.update(parsed["editedPathVariants"])
+                for c_obj in child_objs:
+                    sess_edited.update(c_obj["editedPathVariants"])
+            else:
+                sess_edited = set()
 
             sess_sk_calls: Counter[str] = Counter()
             sess_sk_ts: Dict[str, float] = {}

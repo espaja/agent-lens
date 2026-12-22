@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from typing import Any, Dict, List, Sequence
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -23,6 +24,7 @@ import os  # noqa: E402
 from lens_data.bounty.engine import cli_main  # noqa: E402
 from lens_data.config_scanner import invalidate_config_scanner_cache, scan_workspaces  # noqa: E402
 from lens_data.profiler import format_profile_report, profile_sessions, split_skill_tokens  # noqa: E402
+from lens_data import session_store as session_store_mod  # noqa: E402
 from lens_data.session_store import SessionStore, clear_transcript_signal_cache, invalidate_session_store_caches  # noqa: E402
 from lens_data.settings import clear_settings_cache  # noqa: E402
 
@@ -598,6 +600,238 @@ class TestSessionProfiler(unittest.TestCase):
             self.assertEqual(by_key["cua-driver"]["hitSessions"], 2)
             self.assertEqual(by_key["cua-driver"]["totalCalls"], 2)
             self.assertFalse(by_key["cua-driver"]["isZombie"])
+        clear_settings_cache()
+
+    def test_telemetry_hoists_manifest_lookups_and_caches_transcript_summaries_across_wal_writes(self) -> None:
+        clear_transcript_signal_cache()
+        invalidate_session_store_caches()
+        invalidate_config_scanner_cache()
+        clear_settings_cache()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            home = root / "home"
+            code_root = home / "code"
+            gemini_dir = home / ".gemini"
+            agents_dir = home / ".agents"
+            brain_root = gemini_dir / "antigravity" / "brain"
+            db_path = gemini_dir / "antigravity" / "conversation_summaries.db"
+
+            workspaces_paths: List[pathlib.Path] = []
+            for wi in range(5):
+                wp = code_root / "person" / f"ws-{wi}"
+                (wp / ".git").mkdir(parents=True, exist_ok=True)
+                (wp / "AGENTS.md").write_text(f"# ws-{wi}\n", encoding="utf-8")
+                _write_skill(wp / ".agents" / "skills" / f"ws-skill-{wi}", f"ws-skill-{wi}", f"Skill for ws {wi}", body_lines=8)
+                workspaces_paths.append(wp)
+
+            _write_skill(agents_dir / "skills" / "shared-skill", "shared-skill", "Shared global skill", body_lines=8)
+
+            db_rows: List[Dict[str, Any]] = []
+            base_ts = "2027-02-01T10:00:00Z"
+            for idx in range(200):
+                wi = idx % 5
+                ws_uri = workspaces_paths[wi].as_uri()
+                rid = f"sess-bench-{idx:03d}"
+                cid = f"child-bench-{idx:03d}"
+                db_rows.append(
+                    {
+                        "conversation_id": rid,
+                        "title": f"Session {idx}",
+                        "preview": f"Work on ws-{wi}",
+                        "step_count": 4,
+                        "last_modified_time": base_ts,
+                        "workspace_uris": [ws_uri],
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                    }
+                )
+                db_rows.append(
+                    {
+                        "conversation_id": cid,
+                        "title": f"Child {idx}",
+                        "preview": "Subagent task",
+                        "step_count": 2,
+                        "last_modified_time": base_ts,
+                        "workspace_uris": [ws_uri],
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "agent_name": "worker",
+                        "parent_conversation_id": rid,
+                        "nesting_depth": 1,
+                    }
+                )
+                _write_transcript(
+                    brain_root,
+                    rid,
+                    [
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "created_at": base_ts,
+                            "content": "<USER_REQUEST>\nCheck @shared-skill\n</USER_REQUEST>",
+                        },
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": base_ts,
+                            "model": "gemini-3.1-pro",
+                            "tool_calls": [
+                                {"name": "lookup_skills", "args": {"skill_names": json.dumps([f"user:ws-skill-{wi}"])}},
+                                {"name": "mcp_github_list_issues", "args": {}},
+                            ],
+                        },
+                    ],
+                )
+                _write_transcript(
+                    brain_root,
+                    cid,
+                    [
+                        {
+                            "step_index": 0,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": base_ts,
+                            "model": "gemini-3.1-pro",
+                            "tool_calls": [
+                                {"name": "mcp_linear_get_issue", "args": {}},
+                            ],
+                        },
+                    ],
+                )
+
+            _create_summaries_db(db_path, db_rows)
+            workspaces = scan_workspaces(home, code_root, gemini_dir)
+            self.assertEqual(len(workspaces), 5)
+            store = SessionStore(home_dir=home, code_root=code_root, global_agents_dir=agents_dir, gemini_dir=gemini_dir)
+            known_slugs = ["shared-skill", *(f"ws-skill-{wi}" for wi in range(5))]
+            mcp_aliases = {"github": "github", "linear": "linear"}
+
+            with mock.patch.object(
+                session_store_mod,
+                "collect_manifest_skill_entrypoints",
+                wraps=session_store_mod.collect_manifest_skill_entrypoints,
+            ) as mock_manifest, mock.patch.object(
+                session_store_mod,
+                "parse_transcript_file",
+                wraps=session_store_mod.parse_transcript_file,
+            ) as mock_parse:
+                telem_cold = store.get_config_usage_telemetry(
+                    workspaces,
+                    known_skill_slugs=known_slugs,
+                    mcp_server_aliases=mcp_aliases,
+                )
+                # At most 1 global call + 1 call per unique workspace (6 total, never 201)
+                self.assertLessEqual(mock_manifest.call_count, 1 + len(workspaces))
+                self.assertEqual(mock_parse.call_count, 400)
+
+            self.assertEqual(telem_cold["totalSessions"], 200)
+            self.assertEqual(telem_cold["runningSessions"], 0)
+            self.assertEqual(telem_cold["skills"]["shared-skill"]["globalSessions"], 200)
+            self.assertEqual(telem_cold["mcp"]["github"]["globalCalls"], 200)
+            self.assertEqual(telem_cold["mcp"]["linear"]["globalCalls"], 200)
+            self.assertEqual(len(session_store_mod._TRANSCRIPT_TELEMETRY_CACHE), 400)
+
+            # Simulate FIFO eviction of _PARSED_TRANSCRIPT_CACHE while keeping _TRANSCRIPT_TELEMETRY_CACHE intact
+            with session_store_mod._STORE_CACHE_LOCK:
+                session_store_mod._PARSED_TRANSCRIPT_CACHE.clear()
+
+            # Simulate a SQLite WAL write on one active session + transcript edits only for that session and its child
+            updated_ts = "2027-02-01T11:30:00Z"
+            con = sqlite3.connect(str(db_path))
+            try:
+                con.execute("PRAGMA journal_mode=WAL;")
+                con.execute(
+                    "UPDATE conversation_summaries SET status = ?, last_modified_time = ? WHERE conversation_id = ?",
+                    ("CASCADE_RUN_STATUS_RUNNING", updated_ts, "sess-bench-000"),
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            tp_root_0 = _write_transcript(
+                brain_root,
+                "sess-bench-000",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": updated_ts,
+                        "content": "<USER_REQUEST>\nCheck @shared-skill\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": updated_ts,
+                        "model": "gemini-3.1-pro",
+                        "tool_calls": [
+                            {"name": "lookup_skills", "args": {"skill_names": json.dumps(["user:ws-skill-0"])}},
+                            {"name": "mcp_github_list_issues", "args": {}},
+                            {"name": "mcp_github_get_issue", "args": {}},
+                        ],
+                    },
+                ],
+            )
+            tp_child_0 = _write_transcript(
+                brain_root,
+                "child-bench-000",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": updated_ts,
+                        "model": "gemini-3.1-pro",
+                        "tool_calls": [
+                            {"name": "mcp_linear_get_issue", "args": {}},
+                            {"name": "mcp_linear_list_issues", "args": {}},
+                        ],
+                    },
+                ],
+            )
+            # Ensure stat mtime_ns advances deterministically even on coarse filesystem timers
+            for tp_mod in (tp_root_0, tp_child_0):
+                st = os.stat(tp_mod)
+                os.utime(tp_mod, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+            with mock.patch.object(
+                session_store_mod,
+                "collect_manifest_skill_entrypoints",
+                wraps=session_store_mod.collect_manifest_skill_entrypoints,
+            ) as mock_manifest2, mock.patch.object(
+                session_store_mod,
+                "parse_transcript_file",
+                wraps=session_store_mod.parse_transcript_file,
+            ) as mock_parse2:
+                telem_after_wal = store.get_config_usage_telemetry(
+                    workspaces,
+                    known_skill_slugs=known_slugs,
+                    mcp_server_aliases=mcp_aliases,
+                )
+                self.assertLessEqual(mock_manifest2.call_count, 1 + len(workspaces))
+                # Only the 1 modified root transcript and 1 modified child transcript should be re-parsed
+                self.assertEqual(mock_parse2.call_count, 2)
+                parsed_paths = {pathlib.Path(call.args[0]).resolve() for call in mock_parse2.call_args_list}
+                self.assertEqual(parsed_paths, {tp_root_0.resolve(), tp_child_0.resolve()})
+
+            self.assertEqual(telem_after_wal["totalSessions"], 200)
+            self.assertEqual(telem_after_wal["runningSessions"], 1)
+            self.assertEqual(telem_after_wal["mcp"]["github"]["globalCalls"], 201)
+            self.assertEqual(telem_after_wal["mcp"]["linear"]["globalCalls"], 201)
+
+            # Verify invalidate_session_store_caches clears _TRANSCRIPT_TELEMETRY_CACHE
+            invalidate_session_store_caches()
+            self.assertEqual(len(session_store_mod._TRANSCRIPT_TELEMETRY_CACHE), 0)
+
+            # Verify exact parity against a full cold rebuild
+            clear_transcript_signal_cache()
+            telem_cold_parity = store.get_config_usage_telemetry(
+                workspaces,
+                known_skill_slugs=known_slugs,
+                mcp_server_aliases=mcp_aliases,
+            )
+            self.assertEqual(telem_after_wal, telem_cold_parity)
+            self.assertEqual(len(session_store_mod._TRANSCRIPT_TELEMETRY_CACHE), 400)
+
+            # Verify clear_transcript_signal_cache clears _TRANSCRIPT_TELEMETRY_CACHE
+            clear_transcript_signal_cache()
+            self.assertEqual(len(session_store_mod._TRANSCRIPT_TELEMETRY_CACHE), 0)
         clear_settings_cache()
 
 
