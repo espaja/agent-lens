@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Layers, Lock, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Layers, Lock, ShieldCheck, X } from "lucide-react";
 import type { BountyDraftIntent, BountyInspectIntent } from "../App";
 import {
   archiveImpossibleBounty,
@@ -29,6 +29,8 @@ import { ImportBundleModal } from "./ImportBundleModal";
 import { NewBountyModal } from "./NewBountyModal";
 import { BountyLogDrawer } from "./drawers/BountyLogDrawer";
 import { GatePolicyDrawer } from "./drawers/GatePolicyDrawer";
+import { ConfirmCallout } from "./manage/ConfirmCallout";
+import { FeedbackBanner } from "./manage/FeedbackBanner";
 
 export interface BountyHallProps {
   theme: TpTheme;
@@ -46,6 +48,13 @@ interface ToastItem {
   id: number;
   text: string;
   isError?: boolean;
+}
+
+type CardConfirmAction = "purge" | "merge" | "revert";
+
+interface PendingCardConfirm {
+  bountyId: string;
+  kind: CardConfirmAction;
 }
 
 const DEFAULT_METRICS: BountyMetrics = {
@@ -94,7 +103,10 @@ export function BountyHall({
   const [repos, setRepos] = useState<BountyRepoOption[]>(() => initialCached?.repos ?? []);
   const [defaultRepoPath, setDefaultRepoPath] = useState<string>(() => initialCached?.repoPath ?? "");
   const [metrics, setMetrics] = useState<BountyMetrics>(() => initialCached?.metrics ?? DEFAULT_METRICS);
+  const [loading, setLoading] = useState<boolean>(() => !initialCached);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [pendingConfirm, setPendingConfirm] = useState<PendingCardConfirm | null>(null);
 
   const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [modalLaunchMode, setModalLaunchMode] = useState<"open_app" | "background">("background");
@@ -108,6 +120,7 @@ export function BountyHall({
 
   const mountedRef = useRef<boolean>(true);
   const loadSeqRef = useRef<number>(0);
+  const hasLoadedRef = useRef<boolean>(Boolean(initialCached));
   const busyIdsRef = useRef<Set<string>>(new Set());
   const toastSeqRef = useRef<number>(0);
 
@@ -135,21 +148,30 @@ export function BountyHall({
   }, []);
 
   const loadBounties = useCallback(
-    async (_opts?: { manual?: boolean }) => {
+    async (opts?: { manual?: boolean; showLoading?: boolean }) => {
       const seq = ++loadSeqRef.current;
+      if (opts?.showLoading || !hasLoadedRef.current) {
+        setLoading(true);
+      }
       try {
         const res = await fetchBounties(mockState, undefined, repoScope);
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        hasLoadedRef.current = true;
         setBounties(res.bounties ?? []);
         if (res.repos) setRepos(res.repos);
         if (res.repoPath) setDefaultRepoPath(res.repoPath);
         const nextMetrics = res.metrics ?? DEFAULT_METRICS;
         setMetrics(nextMetrics);
         onMetricsChange?.(nextMetrics);
+        setLoadError(null);
+        setLoading(false);
       } catch (err) {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        if (_opts?.manual) {
-          pushToast(err instanceof Error ? err.message : String(err), true);
+        const msg = err instanceof Error ? err.message : String(err);
+        setLoadError(msg);
+        setLoading(false);
+        if (opts?.manual) {
+          pushToast(msg, true);
         }
       }
     },
@@ -157,8 +179,18 @@ export function BountyHall({
   );
 
   useEffect(() => {
-    void loadBounties();
-  }, [loadBounties]);
+    const cached = getCachedBounties(mockState, repoScope);
+    hasLoadedRef.current = Boolean(cached);
+    setPendingConfirm(null);
+    setLoadError(null);
+    if (cached) {
+      setBounties(cached.bounties ?? []);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    void loadBounties({ showLoading: !cached });
+  }, [mockState, repoScope, loadBounties]);
 
   const hasActiveRuns = useMemo(
     () => bounties.some((b) => b.status === "RUNNING" || b.status === "PENDING"),
@@ -243,13 +275,21 @@ export function BountyHall({
   );
 
   const runCardMutation = useCallback(
-    async (id: string, fn: () => Promise<BountyActionResponse | void>) => {
+    async (
+      id: string,
+      fn: () => Promise<BountyActionResponse | void>,
+      formatSuccess?: (res?: BountyActionResponse | void) => string | null,
+    ) => {
       if (busyIdsRef.current.has(id)) return;
       busyIdsRef.current.add(id);
       syncBusySet();
       try {
         const res = await fn();
         await reconcileMutationResponse(res);
+        const successText = formatSuccess?.(res);
+        if (successText) {
+          pushToast(successText, false);
+        }
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), true);
         await loadBounties({ manual: true });
@@ -261,7 +301,26 @@ export function BountyHall({
     [reconcileMutationResponse, loadBounties, pushToast, syncBusySet],
   );
 
+  const formatMergeSuccess = useCallback(
+    (id: string, res?: BountyActionResponse | void) => {
+      const rawSha = res && typeof res === "object" ? res.mergeCommitSha || res.bounty?.mergeCommitSha : null;
+      const sha = rawSha ? ` (${rawSha.slice(0, 7)})` : "";
+      return tx("bounty.notice.merged", { id, sha });
+    },
+    [tx],
+  );
+
+  const formatRevertSuccess = useCallback(
+    (id: string, res?: BountyActionResponse | void) => {
+      const rawSha = res && typeof res === "object" ? res.revertCommitSha : null;
+      const sha = rawSha ? ` (${rawSha.slice(0, 7)})` : "";
+      return tx("bounty.notice.reverted", { id, sha });
+    },
+    [tx],
+  );
+
   const openInspect = useCallback((id: string, tab: "overview" | "diff" | "logs" = "overview") => {
+    setPendingConfirm(null);
     setSelectedId(id);
     setDrawerInitialTab(tab);
     setDrawerOpen(true);
@@ -273,19 +332,93 @@ export function BountyHall({
         openInspect(id, "overview");
         return;
       }
-      if (kind === "merge") {
-        void runCardMutation(id, () => mergeBounty(id));
-      } else if (kind === "purge") {
-        void runCardMutation(id, () => purgeBounty(id));
-      } else if (kind === "resume") {
-        void runCardMutation(id, () => resumeBounty(id));
+      if (kind === "merge" || kind === "purge" || kind === "revert") {
+        setPendingConfirm({ bountyId: id, kind });
+        return;
+      }
+      if (kind === "resume") {
+        void runCardMutation(id, () => resumeBounty(id), () => tx("bounty.notice.resumed", { id }));
       } else if (kind === "pause") {
         void runCardMutation(id, () => pauseBounty(id));
-      } else if (kind === "revert") {
-        void runCardMutation(id, () => revertBounty(id));
       }
     },
-    [openInspect, runCardMutation],
+    [openInspect, runCardMutation, tx],
+  );
+
+  const handleConfirmCardAction = useCallback(
+    async (item: BountyListItem, kind: CardConfirmAction) => {
+      const id = item.id;
+      if (kind === "merge") {
+        await runCardMutation(id, () => mergeBounty(id), (res) => formatMergeSuccess(id, res));
+      } else if (kind === "purge") {
+        await runCardMutation(id, () => purgeBounty(id), () => tx("bounty.notice.purged", { id }));
+      } else if (kind === "revert") {
+        await runCardMutation(id, () => revertBounty(id), (res) => formatRevertSuccess(id, res));
+      }
+      setPendingConfirm((prev) => (prev && prev.bountyId === id && prev.kind === kind ? null : prev));
+    },
+    [runCardMutation, formatMergeSuccess, formatRevertSuccess, tx],
+  );
+
+  const renderCardConfirmCallout = useCallback(
+    (item: BountyListItem) => {
+      if (!pendingConfirm || pendingConfirm.bountyId !== item.id) return undefined;
+      const { kind } = pendingConfirm;
+      const isBusy = busyIds.has(item.id);
+      const cancelLabel = tx("common.action.cancel");
+      if (kind === "purge") {
+        return (
+          <ConfirmCallout
+            key={`${item.id}:purge`}
+            tone="danger"
+            title={tx("bounty.confirm.purgeTitle")}
+            description={tx("bounty.confirm.purgeDesc", { id: item.id })}
+            confirmLabel={tx("bounty.confirm.purgeBtn")}
+            busyLabel={tx("bounty.confirm.purgeBusy")}
+            cancelLabel={cancelLabel}
+            busy={isBusy}
+            onConfirm={() => void handleConfirmCardAction(item, "purge")}
+            onCancel={() => setPendingConfirm(null)}
+          />
+        );
+      }
+      if (kind === "merge") {
+        return (
+          <ConfirmCallout
+            key={`${item.id}:merge`}
+            tone="warn"
+            title={tx("bounty.confirm.mergeTitle", { id: item.id })}
+            description={tx("bounty.confirm.mergeDesc")}
+            confirmLabel={tx("bounty.confirm.mergeBtn")}
+            busyLabel={tx("bounty.confirm.mergeBusy")}
+            cancelLabel={cancelLabel}
+            busy={isBusy}
+            onConfirm={() => void handleConfirmCardAction(item, "merge")}
+            onCancel={() => setPendingConfirm(null)}
+          />
+        );
+      }
+      const shaShort = item.mergeCommitSha ? item.mergeCommitSha.slice(0, 7) : "";
+      return (
+        <ConfirmCallout
+          key={`${item.id}:revert`}
+          tone="warn"
+          title={tx("bounty.confirm.revertTitle", { id: item.id })}
+          description={
+            shaShort
+              ? tx("bounty.confirm.revertDescSha", { sha: shaShort })
+              : tx("bounty.confirm.revertDesc")
+          }
+          confirmLabel={tx("bounty.confirm.revertBtn")}
+          busyLabel={tx("bounty.confirm.revertBusy")}
+          cancelLabel={cancelLabel}
+          busy={isBusy}
+          onConfirm={() => void handleConfirmCardAction(item, "revert")}
+          onCancel={() => setPendingConfirm(null)}
+        />
+      );
+    },
+    [pendingConfirm, busyIds, tx, handleConfirmCardAction],
   );
 
   const { decisionItems, liveItems, archiveItems } = useMemo(() => {
@@ -323,7 +456,32 @@ export function BountyHall({
             </div>
           )}
 
-          {isEmptyGallery && (
+          {loading && isEmptyGallery && (
+            <div className="bh-state-loading" data-slot="bounty-loading" role="status" aria-live="polite">
+              {tx("bounty.hall.loading")}
+            </div>
+          )}
+
+          {loadError && (
+            <FeedbackBanner
+              kind={isEmptyGallery ? "danger" : "warn"}
+              text={tx("bounty.hall.loadFailed")}
+              onDismiss={isEmptyGallery ? undefined : () => setLoadError(null)}
+            >
+              <span className="bh-load-error-detail">{loadError}</span>
+              <button
+                type="button"
+                data-action="retry-bounties"
+                className="bh-keycap-quiet"
+                disabled={loading}
+                onClick={() => void loadBounties({ manual: true, showLoading: isEmptyGallery })}
+              >
+                {tx("common.action.retry")}
+              </button>
+            </FeedbackBanner>
+          )}
+
+          {!loading && !loadError && isEmptyGallery && (
             <div className="bh-calm-empty">
               <h1 className="bh-calm-title">{tx("bounty.calm.title")}</h1>
               {tx("bounty.calm.copy") && (
@@ -352,6 +510,7 @@ export function BountyHall({
                       mergeCommitSha={item.mergeCommitSha}
                       busy={busyIds.has(item.id)}
                       locale={locale}
+                      confirmCallout={renderCardConfirmCallout(item)}
                       onInspect={(id) => openInspect(id)}
                       onAction={handleCardAction}
                     />
@@ -379,6 +538,7 @@ export function BountyHall({
                       mergeCommitSha={item.mergeCommitSha}
                       busy={busyIds.has(item.id)}
                       locale={locale}
+                      confirmCallout={renderCardConfirmCallout(item)}
                       onInspect={(id) => openInspect(id)}
                       onAction={handleCardAction}
                     />
@@ -406,6 +566,7 @@ export function BountyHall({
                       mergeCommitSha={item.mergeCommitSha}
                       busy={busyIds.has(item.id)}
                       locale={locale}
+                      confirmCallout={renderCardConfirmCallout(item)}
                       onInspect={(id) => openInspect(id)}
                       onAction={handleCardAction}
                     />
@@ -512,22 +673,22 @@ export function BountyHall({
           await runCardMutation(id, () => verifyBounty(id));
         }}
         onResumeBounty={async (id) => {
-          await runCardMutation(id, () => resumeBounty(id));
+          await runCardMutation(id, () => resumeBounty(id), () => tx("bounty.notice.resumed", { id }));
         }}
         onPauseBounty={async (id) => {
           await runCardMutation(id, () => pauseBounty(id));
         }}
         onMergeBounty={async (id) => {
-          await runCardMutation(id, () => mergeBounty(id));
+          await runCardMutation(id, () => mergeBounty(id), (res) => formatMergeSuccess(id, res));
         }}
         onPurgeBounty={async (id) => {
-          await runCardMutation(id, () => purgeBounty(id));
+          await runCardMutation(id, () => purgeBounty(id), () => tx("bounty.notice.purged", { id }));
         }}
         onRevertBounty={async (id) => {
-          await runCardMutation(id, () => revertBounty(id));
+          await runCardMutation(id, () => revertBounty(id), (res) => formatRevertSuccess(id, res));
         }}
         onArchiveImpossible={async (id) => {
-          await runCardMutation(id, () => archiveImpossibleBounty(id));
+          await runCardMutation(id, () => archiveImpossibleBounty(id), () => tx("bounty.notice.archived", { id }));
         }}
         onTargetedFixTriggered={() => {
           void loadBounties({ manual: true });
@@ -538,8 +699,15 @@ export function BountyHall({
       {toasts.length > 0 && (
         <div className="bh-toast-stack" role="status" aria-live="polite">
           {toasts.map((toast) => (
-            <div key={toast.id} className={`bh-toast${toast.isError ? " is-error" : ""}`}>
-              <span>{toast.text}</span>
+            <div key={toast.id} data-slot="bounty-toast" className={`bh-toast${toast.isError ? " is-error" : " is-success"}`}>
+              <span className="bh-toast-body">
+                {toast.isError ? (
+                  <AlertTriangle size={15} className="icon-shrink bh-toast-icon-error" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 size={15} className="icon-shrink bh-toast-icon-success" aria-hidden="true" />
+                )}
+                <span>{toast.text}</span>
+              </span>
               <button
                 type="button"
                 aria-label={tx("common.action.dismissNotice")}

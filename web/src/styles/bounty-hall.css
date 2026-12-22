@@ -180,6 +180,41 @@
   flex-shrink: 0;
 }
 
+.bh-card-confirm-wrap {
+  margin-top: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.bh-live-row.has-confirm,
+.bh-archive-row.has-confirm {
+  flex-wrap: wrap;
+}
+
+.bh-live-row.has-confirm .bh-card-confirm-wrap,
+.bh-archive-row.has-confirm .bh-card-confirm-wrap {
+  flex: 1 0 100%;
+  width: 100%;
+  margin-top: var(--space-2);
+}
+
+.bh-drawer-confirm-wrap {
+  margin-top: var(--space-3);
+}
+
+.bh-state-loading {
+  padding: var(--space-8) 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+}
+
+.bh-load-error-detail {
+  color: var(--text-secondary);
+  font-size: var(--text-caption);
+  word-break: break-word;
+}
+
 /* Tier 2 — LIVE IN BACKGROUND: Borderless Hairline Rows Directly on Canvas (0% Chroma) */
 .bh-live-list {
   display: flex;

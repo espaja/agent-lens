@@ -3,6 +3,7 @@ import { Archive, Check, CheckCircle2, ChevronDown, ClipboardCopy, ExternalLink,
 import { addReviewAnnotation, dismissReviewAnnotation, fetchBountyInspect, fetchBountyLinkage, getCachedBountyInspect, getCachedBountyLinkage, requestTargetedFix } from "../../api/bountyClient";
 import { t, useLocale } from "../../i18n/locale";
 import type { BountyActionResponse, BountyInspectResponse, BountyLinkageResponse, BountyListItem, ConcreteExecutionBackend } from "../../types/bounty";
+import { ConfirmCallout } from "../manage/ConfirmCallout";
 import { useClipboardCopy } from "../manage/useClipboardCopy";
 import { DiffViewerPanel, type DiffAnchorTarget } from "./DiffViewerPanel";
 import { GateReportPanel } from "./GateReportPanel";
@@ -11,6 +12,7 @@ import { TranscriptTimelinePanel } from "./TranscriptTimelinePanel";
 
 type DrawerTab = "overview" | "diff" | "logs" | "transcript";
 type BusyKey = "open" | "verify" | "resume" | "pause" | "impossible" | "merge" | "purge" | "revert";
+type DrawerConfirmAction = "merge" | "revert" | "impossible" | "purge";
 
 export interface BountyLogDrawerProps {
   open: boolean; bounties: BountyListItem[]; selectedId: string | null; initialTab?: DrawerTab; mockState: string | null;
@@ -51,6 +53,7 @@ export function BountyLogDrawer({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [drawerBusy, setDrawerBusy] = useState<BusyKey | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<DrawerConfirmAction | null>(null);
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
   const [handoffOverride, setHandoffOverride] = useState<LocalHandoffOverride | null>(null);
   const [handoffHighlighted, setHandoffHighlighted] = useState(false);
@@ -77,12 +80,22 @@ export function BountyLogDrawer({
   }, [open]);
 
   useEffect(() => { if (open) setTab(initialTab); }, [open, initialTab]);
+  useEffect(() => { setPendingConfirm(null); }, [open, activeId, tab]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); } };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        if (pendingConfirm) {
+          if (!drawerBusy) setPendingConfirm(null);
+          return;
+        }
+        onClose();
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, pendingConfirm, drawerBusy]);
 
   useEffect(() => {
     if (!open || !activeId) {
@@ -217,6 +230,16 @@ export function BountyLogDrawer({
     try { await fn(activeId); setReloadTick((n) => n + 1); } finally { setDrawerBusy(null); }
   };
 
+  const confirmDrawerAction = async (action: DrawerConfirmAction) => {
+    const handler =
+      action === "merge" ? onMergeBounty
+      : action === "revert" ? onRevertBounty
+      : action === "impossible" ? onArchiveImpossible
+      : onPurgeBounty;
+    await runAction(action, handler);
+    setPendingConfirm(null);
+  };
+
   const handleOpenEditor = async () => {
     if (!activeId || !onOpenAntigravity || drawerBusy) return;
     setDrawerBusy("open");
@@ -275,10 +298,10 @@ export function BountyLogDrawer({
               <div className="bh-drawer-worktree-actions">
                 {(showMerge || showResume || showPause || showVerify || showRevert) && (
                   <div className="bh-drawer-action-group is-primary">
-                    {showMerge && <button type="button" data-action="drawer-merge" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null || activeBounty?.mode === "explore"} onClick={() => void runAction("merge", onMergeBounty)} title={activeBounty?.mode === "explore" ? t("bounty.action.mergeDisabledExplore", undefined, locale) : (isZh ? "将已验证的工作树合并到目标分支" : "Merge verified worktree into base branch")}><GitMerge size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "merge" ? "..." : t("bounty.action.merge")}</span></button>}
+                    {showMerge && <button type="button" data-action="drawer-merge" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null || activeBounty?.mode === "explore"} onClick={() => setPendingConfirm("merge")} title={activeBounty?.mode === "explore" ? t("bounty.action.mergeDisabledExplore", undefined, locale) : (isZh ? "将已验证的工作树合并到目标分支" : "Merge verified worktree into base branch")}><GitMerge size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "merge" ? "..." : t("bounty.action.merge")}</span></button>}
                     {showResume && <button type="button" data-action="resume" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null || (loading && !data) || isImpArchived || (!mockState && !hasWorktree)} onClick={() => void runAction("resume", onResumeBounty)} title={isImpArchived ? (isZh ? "已归档至 IMPOSSIBLE.md" : "Already archived to IMPOSSIBLE.md") : hasWorktree || mockState ? (isZh ? "携带失败诊断在当前工作树恢复执行" : "Resume execution in this worktree with failure diagnostics") : t("bounty.drawer.worktreeMissing", undefined, locale)}><Play size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "resume" ? t("bounty.drawer.resuming") : t("bounty.action.resume")}</span></button>}
                     {showPause && <button type="button" data-action="pause-bounty" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null} onClick={() => void runAction("pause", onPauseBounty)}><Pause size={13} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.action.pause")}</span></button>}
-                    {showRevert && <button type="button" data-action="drawer-revert" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null} onClick={() => void runAction("revert", onRevertBounty)} title={activeBounty?.mergeCommitSha ? (isZh ? `回滚提交 ${activeBounty.mergeCommitSha.slice(0, 8)}` : `Revert commit ${activeBounty.mergeCommitSha.slice(0, 8)}`) : (isZh ? "回滚已合并的提交" : "Revert merged commit")}><RotateCcw size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "revert" ? "..." : t("bounty.action.revert")}</span></button>}
+                    {showRevert && <button type="button" data-action="drawer-revert" className="tp-keycap bh-keycap-primary bh-drawer-jump-btn" disabled={drawerBusy !== null} onClick={() => setPendingConfirm("revert")} title={activeBounty?.mergeCommitSha ? (isZh ? `回滚提交 ${activeBounty.mergeCommitSha.slice(0, 8)}` : `Revert commit ${activeBounty.mergeCommitSha.slice(0, 8)}`) : (isZh ? "回滚已合并的提交" : "Revert merged commit")}><RotateCcw size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "revert" ? "..." : t("bounty.action.revert")}</span></button>}
                     {showVerify && <button type="button" data-action="verify-bounty" className={`tp-keycap${showMerge || showResume || showPause || showRevert ? "" : " bh-keycap-primary"} bh-drawer-jump-btn`} disabled={drawerBusy !== null || (loading && !data) || !canVerify || (!mockState && !hasWorktree)} onClick={() => void runAction("verify", onVerifyBounty)} title={!canVerify ? (isZh ? "仅阻塞、可合并、暂停或待分诊任务支持重新验门" : "Only Blocked, Ready, Paused, or Triage tasks can be verified") : hasWorktree || mockState ? (isZh ? "在当前工作树改动上重新运行门禁检查" : "Re-run verification gate on current worktree edits") : t("bounty.drawer.worktreeMissing", undefined, locale)}><CheckCircle2 size={13} className="icon-shrink" aria-hidden="true" /><span>{t(drawerBusy === "verify" ? "bounty.drawer.verifying" : "bounty.drawer.verifyGate")}</span></button>}
                   </div>
                 )}
@@ -289,12 +312,77 @@ export function BountyLogDrawer({
                         <Terminal size={13} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.drawer.takeover")}</span><ChevronDown size={12} className="bh-takeover-chevron icon-shrink" aria-hidden="true" />
                       </button>
                     )}
-                    {showImp && <button type="button" data-action="impossible" className="tp-keycap bh-keycap-quiet bh-drawer-jump-btn" disabled={drawerBusy !== null || (loading && !data) || isImpArchived} onClick={() => void runAction("impossible", onArchiveImpossible)} title={isImpArchived ? (isZh ? "已归档至 IMPOSSIBLE.md" : "Already archived to IMPOSSIBLE.md") : (isZh ? "将失败记录归档至 IMPOSSIBLE.md 并清理工作树" : "Archive failure record to IMPOSSIBLE.md and clean up worktree")}><Archive size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "impossible" ? t("bounty.drawer.archiving") : isImpArchived ? t("bounty.drawer.archived") : t("bounty.action.impossible")}</span></button>}
-                    {showPurge && <button type="button" data-action="drawer-purge" className="tp-keycap bh-keycap-quiet bh-drawer-jump-btn" disabled={drawerBusy !== null} onClick={() => void runAction("purge", onPurgeBounty)} title={isZh ? "废弃此任务并清理隔离工作树" : "Discard worktree and remove this task"}><Trash2 size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "purge" ? "..." : t("bounty.action.purge")}</span></button>}
+                    {showImp && <button type="button" data-action="impossible" className="tp-keycap bh-keycap-quiet bh-drawer-jump-btn" disabled={drawerBusy !== null || (loading && !data) || isImpArchived} onClick={() => setPendingConfirm("impossible")} title={isImpArchived ? (isZh ? "已归档至 IMPOSSIBLE.md" : "Already archived to IMPOSSIBLE.md") : (isZh ? "将失败记录归档至 IMPOSSIBLE.md 并清理工作树" : "Archive failure record to IMPOSSIBLE.md and clean up worktree")}><Archive size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "impossible" ? t("bounty.drawer.archiving") : isImpArchived ? t("bounty.drawer.archived") : t("bounty.action.impossible")}</span></button>}
+                    {showPurge && <button type="button" data-action="drawer-purge" className="tp-keycap bh-keycap-quiet bh-drawer-jump-btn" disabled={drawerBusy !== null} onClick={() => setPendingConfirm("purge")} title={isZh ? "废弃此任务并清理隔离工作树" : "Discard worktree and remove this task"}><Trash2 size={13} className="icon-shrink" aria-hidden="true" /><span>{drawerBusy === "purge" ? "..." : t("bounty.action.purge")}</span></button>}
                   </div>
                 )}
               </div>
             </div>
+
+            {pendingConfirm && activeId && (
+              <div className="bh-drawer-confirm-wrap">
+                {pendingConfirm === "purge" && (
+                  <ConfirmCallout
+                    key={`${activeId}:drawer-purge`}
+                    tone="danger"
+                    title={t("bounty.confirm.purgeTitle", undefined, locale)}
+                    description={t("bounty.confirm.purgeDesc", { id: activeId }, locale)}
+                    confirmLabel={t("bounty.confirm.purgeBtn", undefined, locale)}
+                    busyLabel={t("bounty.confirm.purgeBusy", undefined, locale)}
+                    cancelLabel={t("common.action.cancel", undefined, locale)}
+                    busy={drawerBusy === "purge"}
+                    onConfirm={() => void confirmDrawerAction("purge")}
+                    onCancel={() => setPendingConfirm(null)}
+                  />
+                )}
+                {pendingConfirm === "impossible" && (
+                  <ConfirmCallout
+                    key={`${activeId}:drawer-impossible`}
+                    tone="danger"
+                    title={t("bounty.confirm.impossibleTitle", { id: activeId }, locale)}
+                    description={t("bounty.confirm.impossibleDesc", undefined, locale)}
+                    confirmLabel={t("bounty.confirm.impossibleBtn", undefined, locale)}
+                    busyLabel={t("bounty.confirm.impossibleBusy", undefined, locale)}
+                    cancelLabel={t("common.action.cancel", undefined, locale)}
+                    busy={drawerBusy === "impossible"}
+                    onConfirm={() => void confirmDrawerAction("impossible")}
+                    onCancel={() => setPendingConfirm(null)}
+                  />
+                )}
+                {pendingConfirm === "merge" && (
+                  <ConfirmCallout
+                    key={`${activeId}:drawer-merge`}
+                    tone="warn"
+                    title={t("bounty.confirm.mergeTitle", { id: activeId }, locale)}
+                    description={t("bounty.confirm.mergeDesc", undefined, locale)}
+                    confirmLabel={t("bounty.confirm.mergeBtn", undefined, locale)}
+                    busyLabel={t("bounty.confirm.mergeBusy", undefined, locale)}
+                    cancelLabel={t("common.action.cancel", undefined, locale)}
+                    busy={drawerBusy === "merge"}
+                    onConfirm={() => void confirmDrawerAction("merge")}
+                    onCancel={() => setPendingConfirm(null)}
+                  />
+                )}
+                {pendingConfirm === "revert" && (
+                  <ConfirmCallout
+                    key={`${activeId}:drawer-revert`}
+                    tone="warn"
+                    title={t("bounty.confirm.revertTitle", { id: activeId }, locale)}
+                    description={
+                      activeBounty?.mergeCommitSha
+                        ? t("bounty.confirm.revertDescSha", { sha: activeBounty.mergeCommitSha.slice(0, 7) }, locale)
+                        : t("bounty.confirm.revertDesc", undefined, locale)
+                    }
+                    confirmLabel={t("bounty.confirm.revertBtn", undefined, locale)}
+                    busyLabel={t("bounty.confirm.revertBusy", undefined, locale)}
+                    cancelLabel={t("common.action.cancel", undefined, locale)}
+                    busy={drawerBusy === "revert"}
+                    onConfirm={() => void confirmDrawerAction("revert")}
+                    onCancel={() => setPendingConfirm(null)}
+                  />
+                )}
+              </div>
+            )}
 
             {showTakeoverToggle && takeoverOpen && (
               <div id="bh-takeover-panel" role="region" aria-label={t("bounty.drawer.manualTakeover", undefined, locale)} className={`bh-handoff-strip${handoffHighlighted ? " is-highlighted" : ""}`} data-handoff-backend={executionBackend}>

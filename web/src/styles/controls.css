@@ -85,10 +85,32 @@
   padding: 0 6px;
 }
 
-.icon-btn.is-danger,
-.manage-danger-confirm-btn {
+.icon-btn.is-danger {
   color: var(--signal-error);
   border-color: var(--signal-error-border);
+}
+
+.manage-danger-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--status-danger-border);
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-solid);
+  color: var(--status-danger-on-solid);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.manage-danger-confirm-btn:hover:not(:disabled) {
+  opacity: 0.9;
 }
 
 button:disabled {
