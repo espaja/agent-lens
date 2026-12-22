@@ -1,0 +1,58 @@
+{
+  "paths": {
+    "codeRoot": "~/code",
+    "storeDir": "~/.local/share/agent-lens/skill-store",
+    "backupRoot": "~/.tmp/agent-lens-backups"
+  },
+  "workspaces": {
+    "scanDirs": [
+      "~/code/learning",
+      "~/code/person/*",
+      "~/code/work/*",
+      "~/code/work/*/*"
+    ],
+    "domainRules": [
+      { "match": "agent-lens", "label": "本地空间可观察工作台" },
+      { "match": "learning", "label": "写作与方案空间" },
+      { "match": "learning/*", "label": "写作与方案空间" },
+      { "match": "person/*", "label": "个人工具与实验空间" },
+      { "match": "work/*", "label": "工程研发仓库" }
+    ],
+    "archivedDirNames": [
+      "_archive",
+      "archive",
+      "archived",
+      ".archive"
+    ],
+    "subdirMaxDepth": 2
+  },
+  "localSkillRoots": [],
+  "audit": {
+    "extraDotfileLinks": [],
+    "localPathPrefixes": [
+      "/Users/",
+      "/home/",
+      "/Volumes/",
+      "/tmp/",
+      "/var/",
+      "/opt/",
+      "/etc/"
+    ]
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 4318,
+    "webPort": 5173
+  },
+  "github": {
+    "apiBase": "https://api.github.com",
+    "timeoutSec": 15
+  },
+  "limits": {
+    "snapshotSessions": 40,
+    "maxSnapshotSessions": 500,
+    "previewLines": 100,
+    "maxPreviewLines": 500,
+    "gitTimeoutSec": 5
+  }
+}

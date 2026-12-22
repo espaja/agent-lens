@@ -1,0 +1,493 @@
+/* Interactive Step Lifecycle Scrubber, File Lists & Collapsible Config */
+
+/* Worktree Drill-Down Filter Pill (Audit Contract Preserved) */
+.tp-topology-shell .ws-action-bar {
+  background: var(--tp-module);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  font-size: var(--text-caption);
+}
+
+.tp-topology-shell .ws-action-bar-anchor.tp-ws-action-tray .ws-action-bar {
+  background: var(--tp-module);
+}
+
+.bh-worktree-filter-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.bh-worktree-filter-count {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+}
+
+/* Interactive Step Scrubber Module — Calm, Self-Explanatory, Tactile */
+.osc-module {
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5) 0;
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.osc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.osc-nav-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.osc-step-btn {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.osc-step-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.osc-step-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.osc-step-counter {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 58px;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-body);
+  color: var(--text-primary);
+}
+
+.osc-muted-slash {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.osc-step-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.osc-jump-cluster,
+.osc-agent-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.osc-jump-pill {
+  min-width: 34px;
+  min-height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.osc-jump-pill:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.osc-jump-pill.is-active {
+  background: var(--action-mono-bg);
+  border-color: var(--action-mono-bg);
+  color: var(--action-mono-ink);
+}
+
+.osc-jump-pill.is-error {
+  color: var(--signal-error);
+  border-color: var(--signal-error-border);
+  background: var(--signal-error-soft);
+}
+
+.osc-jump-pill.is-warn {
+  color: var(--signal-attention);
+  border-color: var(--signal-attention-border);
+  background: var(--signal-attention-soft);
+}
+
+/* Uniform Step Scrubber Strip (Click + Smooth Drag + Hover Preview) */
+.osc-scrubber {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  height: 48px;
+  padding: var(--space-1) var(--space-2) 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  cursor: ew-resize;
+  user-select: none;
+  touch-action: none;
+}
+
+.osc-scrubber:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.osc-bar-slot {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+.osc-bar-slot.is-turn-start::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 2px;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-subtle);
+}
+
+.osc-bar-slot.is-dimmed {
+  opacity: 0.16;
+}
+
+.osc-bar-slot.is-selected {
+  background: var(--surface-active);
+  opacity: 1;
+}
+
+.osc-bar-slot.is-selected::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -5px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--text-primary);
+}
+
+.osc-wake-dot {
+  width: 4px;
+  height: 4px;
+  margin-bottom: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.osc-bar-fill {
+  width: 100%;
+  max-width: 14px;
+  min-height: 5px;
+  border-radius: var(--radius-sm);
+  background: var(--text-muted);
+  opacity: 0.42;
+  transition: opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.osc-bar-slot.is-selected .osc-bar-fill {
+  background: var(--text-primary);
+  opacity: 0.95;
+}
+
+.osc-bar-fill.is-wake {
+  background: var(--text-primary);
+  opacity: 0.82;
+}
+
+.osc-bar-fill.is-warn {
+  background: var(--signal-attention);
+  opacity: 0.9;
+}
+
+.osc-bar-fill.is-error {
+  background: var(--signal-error);
+  opacity: 0.95;
+}
+
+/* Zero-Filler Step Detail Strip */
+.osc-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.osc-step-chips,
+.osc-chip-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.osc-context-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+}
+
+.osc-context-tag.is-strong {
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+}
+
+.osc-context-tag.is-error {
+  color: var(--signal-error);
+  background: var(--signal-error-soft);
+}
+
+.osc-quiet-summary {
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+}
+
+.osc-payload-box {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface-code);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.osc-payload-err {
+  margin-top: var(--space-1);
+  color: var(--signal-error);
+}
+
+.osc-files-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.osc-file-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.osc-io-tag {
+  flex-shrink: 0;
+  min-width: 22px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.osc-io-tag.is-edit {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* Read / Changed Files & Collapsible Config Lists */
+.dlv-list,
+.eq-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.dlv-row,
+.eq-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 42px;
+  padding: var(--space-2) var(--space-2);
+  margin: 0 calc(-1 * var(--space-2));
+  border: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+}
+
+button.dlv-row,
+button.eq-row {
+  width: calc(100% + var(--space-4));
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+button.dlv-row:hover,
+button.eq-row:hover {
+  background: var(--surface-hover);
+}
+
+.dlv-main,
+.eq-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.dlv-path,
+.eq-name {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-body);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dlv-actor,
+.eq-kind {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+
+.dlv-stats,
+.eq-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+}
+
+.eq-budget-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0 var(--space-3);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+
+.eq-unused-fold {
+  margin-top: var(--space-3);
+  display: flex;
+  flex-direction: column;
+}
+
+.eq-fold-toggle {
+  align-self: flex-start;
+  min-width: 36px;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  margin-left: calc(-1 * var(--space-2));
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.eq-fold-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.is-muted-list {
+  opacity: 0.72;
+}
+
+.eq-badge-anomaly {
+  color: var(--signal-attention);
+}
+
+.dlv-artifact-group {
+  margin-top: var(--space-4);
+  display: flex;
+  flex-direction: column;
+}
+
+.dlv-artifact-kicker {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+@media (max-width: 760px) {
+  .osc-scrubber {
+    gap: 1px;
+    height: 42px;
+  }
+}

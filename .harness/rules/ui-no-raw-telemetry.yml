@@ -1,0 +1,54 @@
+id: ui-no-pre-on-primary-surface
+language: tsx
+severity: error
+message: "Primary Bounty Hall and card components must not render <pre>; move raw logs to a closed-by-default drawer."
+files:
+  - "web/src/components/BountyHall.tsx"
+  - "web/src/components/BountyCard.tsx"
+  - "web/src/components/BountyTopBar.tsx"
+  - "web/src/components/NewBountyModal.tsx"
+rule:
+  any:
+    - pattern: <pre $$$>$$$</pre>
+    - pattern: <pre $$$ />
+---
+id: ui-no-raw-telemetry-fields-tsx
+language: tsx
+severity: error
+message: "Primary Bounty surface components must not reference raw telemetry fields (raw_stdout, raw_stderr, transcript, full_worktree_path, stack_trace)."
+files:
+  - "web/src/components/BountyHall.tsx"
+  - "web/src/components/BountyCard.tsx"
+  - "web/src/components/BountyTopBar.tsx"
+  - "web/src/components/NewBountyModal.tsx"
+rule:
+  any:
+    - kind: identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: property_identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: shorthand_property_identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: shorthand_property_identifier_pattern
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: string_fragment
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+---
+id: ui-no-raw-telemetry-fields-ts
+language: typescript
+severity: error
+message: "Primary Bounty projection helper must not reference raw telemetry fields (raw_stdout, raw_stderr, transcript, full_worktree_path, stack_trace)."
+files:
+  - "web/src/utils/bountyProjection.ts"
+rule:
+  any:
+    - kind: identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: property_identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: shorthand_property_identifier
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: shorthand_property_identifier_pattern
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"
+    - kind: string_fragment
+      regex: "^(raw_stdout|raw_stderr|transcript|full_worktree_path|stack_trace)$"

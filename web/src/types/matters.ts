@@ -1,0 +1,246 @@
+type LocalizedCopy<Key extends string> = Partial<Record<Key, Record<"en" | "zh-CN", string>>>;
+export type BilingualPair = Record<"en" | "zh-CN", string>;
+
+export type MatterTraceKind = "intent" | "grounding" | "progress" | "dead_end" | "blocker" | "context";
+
+export type MatterStatusGate = "proposed" | "active" | "resolved";
+
+export type MatterOutcome = "achieved" | "falsified" | "dropped";
+
+export type MatterVisibility = "normal" | "local_only";
+
+export type MatterFocusAction = "pin" | "unpin" | "promote" | "reopen";
+
+export type MatterNeedsMeReason = "wake_due" | "blocker";
+
+export type MatterSourceKind = "doc" | "branch" | "worktree" | "evidence" | "repo";
+
+export type MatterSourceLiveStatus = "unmerged" | "merged" | "present" | "cleaned" | "missing" | "unknown";
+
+export interface MatterDecisionOption {
+  id: string;
+  action: "promote" | "keep_active" | "drop";
+  title: BilingualPair;
+  detail: BilingualPair;
+}
+
+export interface MatterChecklistEntry {
+  id: string;
+  label: BilingualPair;
+  sub: BilingualPair;
+  status: string;
+  rawRef: string | null;
+  path: string | null;
+}
+
+export interface MatterTakeawayEntry {
+  id: string;
+  text: BilingualPair;
+  kind?: MatterTraceKind;
+  rawRef: string | null;
+}
+
+export type MatterAdaptiveBlock =
+  | {
+      kind: "decision";
+      options: MatterDecisionOption[];
+    }
+  | {
+      kind: "checklist";
+      items: MatterChecklistEntry[];
+    }
+  | {
+      kind: "handoff";
+      headline: BilingualPair;
+      context: BilingualPair;
+      isStale: boolean;
+      isWaiting: boolean;
+      rawRef: string | null;
+    }
+  | {
+      kind: "takeaways";
+      nextStep: BilingualPair | null;
+      points: MatterTakeawayEntry[];
+      ruledOut: MatterTakeawayEntry[];
+    };
+
+export interface MatterSourceItem {
+  displayLabel?: BilingualPair;
+  kind: MatterSourceKind;
+  label: string;
+  path?: string;
+  branch?: string;
+  baseBranch?: string;
+  note?: string;
+  liveStatus?: MatterSourceLiveStatus;
+  statusLabel?: string;
+  previewable?: boolean;
+  aheadCount?: number;
+  behindCount?: number;
+  commitSha?: string;
+  updatedDate?: string;
+}
+
+export interface MatterLinkedSessionItem {
+  sessionId: string;
+  kind?: "local" | "external";
+  agent: string;
+  title: string;
+  updatedDate: string;
+  turnIndex: number | null;
+  turnCount?: number | null;
+  note: string;
+  rawRef: string;
+  externalUrl?: string | null;
+  resolvable: boolean;
+}
+
+export interface MatterDiscoverSessionCandidate {
+  sessionId: string;
+  agent: string;
+  title: string;
+  workspace: string;
+  updatedDate: string;
+  turnCount?: number | null;
+  turnIndex?: number | null;
+  recommended: boolean;
+}
+
+export interface MatterDiscoverResponse {
+  ok: boolean;
+  mockState?: string | null;
+  query: string;
+  branches: MatterSourceItem[];
+  docs: MatterSourceItem[];
+  sessions: MatterDiscoverSessionCandidate[];
+}
+
+export interface MatterTraceItem {
+  copy?: LocalizedCopy<"summary">;
+  originalSummary?: string;
+  id: string;
+  idempotencyKey: string | null;
+  matterId: string | null;
+  actorSource: string;
+  kind: MatterTraceKind;
+  summary: string;
+  rawRef: string | null;
+  scopeHint: string | null;
+  visibility: MatterVisibility;
+  createdAt: number;
+  occurredAt?: number;
+}
+
+export interface MatterProfileItem {
+  copy?: LocalizedCopy<
+    | "displayTitle"
+    | "currentBrief"
+    | "doneWhen"
+    | "nextAction"
+    | "wakeCondition"
+    | "category"
+    | "projectGroup"
+    | "latestBlockerSummary"
+  >;
+  adaptiveBlock?: MatterAdaptiveBlock;
+  id: string;
+  code: string;
+  displayTitle: string;
+  seedText: string;
+  currentBrief: string | null;
+  nextAction: string | null;
+  doneWhen: string | null;
+  resumePoint: string | null;
+  briefLocked: boolean;
+  foldedTraceId: string | null;
+  statusGate: MatterStatusGate;
+  outcome: MatterOutcome | null;
+  isPinned: boolean;
+  isGrounded: boolean;
+  visibility: MatterVisibility;
+  wakeCondition: string | null;
+  scopeHint: string | null;
+  scopeLabel: string | null;
+  repos?: string[];
+  repoLabels?: string[];
+  category: string | null;
+  projectGroup: string | null;
+  sources: MatterSourceItem[];
+  linkedSessionCount: number;
+  linkedSessions: MatterLinkedSessionItem[];
+  baselineSessions: number;
+  createdAt: number;
+  updatedAt: number;
+  traceCount: number;
+  humanPushes: number;
+  deadEndsHit: number;
+  totalSessions: number;
+  ageDays: number;
+  idleDays: number;
+  isStalePin: boolean;
+  isWakeDue: boolean;
+  hasOpenBlocker: boolean;
+  isStaleHandoff?: boolean;
+  needsMeReason: MatterNeedsMeReason | null;
+  latestBlockerSummary: string | null;
+  recentDeadEnds: MatterTraceItem[];
+}
+
+export interface MattersSummary {
+  needsMeCount?: number;
+  pinnedCount: number;
+  maxPinned: number;
+  activeCount: number;
+  ungroundedCount: number;
+  waitingCount: number;
+  proposedCount: number;
+  resolvedCount: number;
+  unassignedTraceCount: number;
+}
+
+export interface MattersListResponse {
+  ok: boolean;
+  mockState: string | null;
+  dbInitialized: boolean;
+  categories?: string[];
+  summary: MattersSummary;
+  matters: MatterProfileItem[];
+  unassignedTraces: MatterTraceItem[];
+}
+
+export interface MatterDetailResponse {
+  ok: boolean;
+  mockState?: string | null;
+  matter: MatterProfileItem;
+  traces: MatterTraceItem[];
+  unfoldedCount: number;
+}
+
+export interface MatterImportPreview {
+  importedCount: number;
+  pinnedCount: number;
+  waitingCount: number;
+  resolvedCount: number;
+  ungroundedActiveCount: number;
+  skippedCount: number;
+  localOnlyCount: number;
+  previewTitles: string[];
+}
+
+export interface MatterImportResponse {
+  ok: boolean;
+  dryRun: boolean;
+  importResult: MatterImportPreview;
+  snapshot?: MattersListResponse;
+}
+
+export interface MatterMutationResponse {
+  ok: boolean;
+  inferredAction?: string;
+  skippedLocked?: boolean;
+  claimedSessionCount?: number;
+  matter?: MatterProfileItem;
+  trace?: MatterTraceItem;
+  detail?: MatterDetailResponse;
+  snapshot: MattersListResponse;
+}

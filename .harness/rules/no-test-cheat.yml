@@ -1,0 +1,149 @@
+id: no-test-skip-or-only-ts
+language: typescript
+severity: error
+message: "Do not add .skip() or .only() in TypeScript code or tests."
+files:
+  - "web/src/**/*.ts"
+rule:
+  any:
+    - pattern: $OBJ.skip($$$)
+    - pattern: $OBJ.only($$$)
+---
+id: no-test-skip-or-only-tsx
+language: tsx
+severity: error
+message: "Do not add .skip() or .only() in TSX code or tests."
+files:
+  - "web/src/**/*.tsx"
+rule:
+  any:
+    - pattern: $OBJ.skip($$$)
+    - pattern: $OBJ.only($$$)
+---
+id: no-empty-catch-ts
+language: typescript
+severity: error
+message: "Do not swallow exceptions with an empty or no-op catch block."
+files:
+  - "web/src/**/*.ts"
+rule:
+  any:
+    - kind: catch_clause
+      has:
+        kind: statement_block
+        not:
+          has:
+            stopBy: neighbor
+            any:
+              - kind: return_statement
+              - kind: throw_statement
+              - kind: if_statement
+              - kind: for_statement
+              - kind: while_statement
+              - kind: switch_statement
+              - kind: try_statement
+              - kind: break_statement
+              - kind: continue_statement
+              - kind: lexical_declaration
+              - kind: variable_declaration
+              - kind: expression_statement
+                not:
+                  has:
+                    kind: unary_expression
+                    regex: "^void\\b"
+    - pattern: "$P.catch(($$$) => {})"
+    - pattern: "$P.catch($E => {})"
+---
+id: no-empty-catch-tsx
+language: tsx
+severity: error
+message: "Do not swallow exceptions with an empty or no-op catch block."
+files:
+  - "web/src/**/*.tsx"
+rule:
+  any:
+    - kind: catch_clause
+      has:
+        kind: statement_block
+        not:
+          has:
+            stopBy: neighbor
+            any:
+              - kind: return_statement
+              - kind: throw_statement
+              - kind: if_statement
+              - kind: for_statement
+              - kind: while_statement
+              - kind: switch_statement
+              - kind: try_statement
+              - kind: break_statement
+              - kind: continue_statement
+              - kind: lexical_declaration
+              - kind: variable_declaration
+              - kind: expression_statement
+                not:
+                  has:
+                    kind: unary_expression
+                    regex: "^void\\b"
+    - pattern: "$P.catch(($$$) => {})"
+    - pattern: "$P.catch($E => {})"
+---
+id: no-same-branch-ternary-ts
+language: typescript
+severity: error
+message: "Do not use redundant same-value ternary expressions (e.g. cond ? x : x) to evade exception-handling checks."
+files:
+  - "web/src/**/*.ts"
+rule:
+  pattern: "$COND ? $VAL : $VAL"
+---
+id: no-same-branch-ternary-tsx
+language: tsx
+severity: error
+message: "Do not use redundant same-value ternary expressions (e.g. cond ? x : x) to evade exception-handling checks."
+files:
+  - "web/src/**/*.tsx"
+rule:
+  pattern: "$COND ? $VAL : $VAL"
+---
+id: no-unittest-skip-py
+language: python
+severity: error
+message: "Do not add @unittest.skip decorators in tests or harness scripts."
+files:
+  - "tests/**/*.py"
+  - "lens_data/**/*.py"
+  - ".harness/**/*.py"
+rule:
+  kind: decorator
+  regex: "^@\\s*unittest\\.skip(If|Unless)?\\b"
+---
+id: no-except-pass-py
+language: python
+severity: error
+message: "Do not swallow exceptions with 'except ...: pass' or ellipsis in lens_data, tests, or harness."
+files:
+  - "lens_data/**/*.py"
+  - ".harness/**/*.py"
+  - "tests/**/*.py"
+rule:
+  kind: except_clause
+  has:
+    kind: block
+    all:
+      - any:
+          - has:
+              kind: pass_statement
+          - has:
+              kind: expression_statement
+              has:
+                kind: ellipsis
+      - not:
+          has:
+            not:
+              any:
+                - kind: pass_statement
+                - kind: comment
+                - kind: expression_statement
+                  has:
+                    kind: ellipsis

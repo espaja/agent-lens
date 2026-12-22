@@ -1,0 +1,1195 @@
+"""Pure in-memory read-only mock fixtures for `--mock-only` and `?mockState=...`."""
+
+from __future__ import annotations
+
+import copy
+import pathlib
+from typing import Any, Dict, List, Optional, Tuple
+
+from .models import BountyError, BountyNotFoundError, FORBIDDEN_CARD_FIELDS
+
+VALID_MOCK_STATES = ("empty", "running", "blocked_long_error", "ready_race")
+_MOCK_SCANNED_AT = "2026-12-02T10:15:00Z"
+_WT_BASE = "/mock/agent-lens/worktrees/deadbeef0001"
+
+MOCK_BASE_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGP4/PENHDEQxwEAkuAtASB1WAkAAAAASUVORK5CYII="
+)
+MOCK_HEAD_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGP4/PENHDEQwblZzgYAkLgrh8ByGBcAAAAASUVORK5CYII="
+)
+
+
+def _hb(strike: int, started: str, last: str, src: str, idle: int, elapsed: int, out_b: int) -> Dict[str, Any]:
+    return {
+        "active": True, "phase": "runner", "strike": strike, "maxStrikes": 2,
+        "startedAt": started, "lastActivityAt": last, "lastActivitySource": src,
+        "idleSeconds": idle, "elapsedSeconds": elapsed, "idleTimeoutSec": 900,
+        "maxTimeoutSec": 7200, "stdoutBytes": out_b, "stderrBytes": 0,
+    }
+
+
+def _diff_summary(path: Optional[str], patch: str, adds: int, dels: int, change: str = "modified") -> Dict[str, Any]:
+    files = [{"path": path, "oldPath": None, "changeType": change, "additions": adds, "deletions": dels, "isBinary": False, "patch": patch}] if path else []
+    return {
+        "baseCommit": "11111111aaaaaaaa22222222bbbbbbbb33333333",
+        "headCommit": "22222222bbbbbbbb33333333cccccccc44444444" if path else "11111111aaaaaaaa22222222bbbbbbbb33333333",
+        "filesChanged": len(files), "totalAdditions": adds, "totalDeletions": dels,
+        "truncated": False, "files": files,
+    }
+
+
+def _make_inspect(
+    bid: str,
+    *,
+    status: str,
+    mode: str,
+    backend: str,
+    title: str,
+    objective: str,
+    strikes: int = 0,
+    stop_reason: str = "",
+    file_path: Optional[str] = None,
+    patch: str = "",
+    adds: int = 0,
+    dels: int = 0,
+    change_type: str = "modified",
+    stdout: str = "",
+    stderr: str = "",
+    stack: str = "",
+    transcript: str = "",
+    gate_stage: str = "merge_gate",
+    gate_passed: bool = True,
+    gate_exit: int = 0,
+    gate_reason: str = "All checks passed",
+    gate_diag: str = "",
+    ts: str = "2026-12-02T10:12:00.000000Z",
+    heartbeat: Optional[Dict[str, Any]] = None,
+    session_id: Optional[str] = None,
+    handoff_available: bool = True,
+    handoff_path: Optional[str] = None,
+    gate_fix_prompt: Optional[str] = None,
+) -> Dict[str, Any]:
+    wt = f"{_WT_BASE}/{bid}"
+    is_live = status == "RUNNING"
+    is_desktop = backend == "desktop_native"
+    sid = session_id or f"sess-{bid}"
+    verify_cmd = "./.harness/merge_gate.sh" if mode == "deliver" else "spike_smoke_cmd"
+    stage_status = "running" if is_live else ("passed" if gate_passed else "failed")
+    attempt_id = f"live-strike-{strikes}" if is_live else f"strike-{strikes}"
+    return {
+        "status": status, "mode": mode, "executionBackend": backend,
+        "strikes": strikes, "maxStrikes": 2, "stopReason": stop_reason,
+        "bountyFile": f"/mock/repo/.bounties/{bid}.bounty.md",
+        "objective": objective,
+        "hardInvariants": ["Zero modification to protected paths", "All existing unit tests remain green"],
+        "full_worktree_path": wt,
+        "raw_stdout": stdout, "raw_stderr": stderr, "stack_trace": stack,
+        "transcript": transcript, "diff": patch,
+        "lastGateReport": {
+            "bountyId": bid, "strike": strikes, "stage": gate_stage, "passed": gate_passed,
+            "exitCode": gate_exit, "reason": gate_reason, "command": verify_cmd,
+            "durationMs": 420 if is_live else 1840, "diagnostics": gate_diag, "createdAt": ts,
+        },
+        "heartbeat": heartbeat,
+        "gateStages": [
+            {"id": gate_stage, "label": "Agent Runner" if is_live else "Merge Gate", "status": stage_status,
+             "exitCode": None if is_live else gate_exit, "durationMs": 420 if is_live else 1840, "detail": gate_reason}
+        ],
+        "diffSummary": _diff_summary(file_path, patch, adds, dels, change_type),
+        "logAttempts": [{
+            "attemptId": attempt_id, "strike": strikes, "kind": "strike", "verifyIndex": None,
+            "label": f"{'Live · ' if is_live else ''}Attempt {min(strikes + 1, 2)}/2",
+            "stage": gate_stage, "passed": gate_passed, "isLive": is_live,
+            "exitCode": None if is_live else gate_exit, "runnerExitCode": None if is_live else 0,
+            "runnerDurationMs": 135000 if is_live else 42000, "gateDurationMs": 0 if is_live else 1840,
+            "runnerStdout": stdout, "runnerStderr": stderr, "gateStdout": "" if is_live else gate_diag,
+            "gateStderr": "" if gate_passed else stderr, "createdAt": ts,
+        }],
+        "transcriptEntries": [{
+            "attemptId": attempt_id, "strike": strikes, "maxStrikes": 2, "kind": "strike",
+            "verifyIndex": None, "status": stage_status, "retryable": not gate_passed,
+            "timeoutKind": None, "resumeStrategy": "fresh", "promptSummary": title,
+            "runnerExitCode": None if is_live else 0, "runnerDurationMs": 135000 if is_live else 42000,
+            "gateStage": gate_stage, "gatePassed": gate_passed, "gateExitCode": None if is_live else gate_exit,
+            "gateDurationMs": 0 if is_live else 1840, "verdictReason": gate_reason,
+            "startedAt": ts, "completedAt": None if is_live else ts,
+            "steps": [
+                {"timestamp": ts, "actor": "runner", "kind": "prompt", "summary": f"Started {bid}", "detail": title},
+                {"timestamp": ts, "actor": "@coordinator", "kind": "tool", "summary": f"Edit {file_path or 'worktree'}", "detail": gate_reason},
+            ],
+        }],
+        "handoff": {
+            "available": handoff_available,
+            "executionBackend": backend,
+            "handoffPath": handoff_path,
+            "handoffUpdatedAt": ts if handoff_path else None,
+            "sessionId": sid,
+            "cliResumeCommand": None if (is_desktop or not handoff_available) else f"cd {wt} && agy --resume {sid}",
+            "handoffPrompt": None if not handoff_available else f"Read .gate_artifacts/HANDOFF.md in this worktree to inspect bounty {bid} ({mode}).",
+            "gateFixPrompt": gate_fix_prompt,
+            "desktopConversationTitle": f"[{bid}] {title}" if is_desktop else None,
+            "desktopConversationUrl": f"conversation://{sid}" if is_desktop else None,
+            "verifyCommand": verify_cmd,
+            "changedFiles": [file_path] if file_path else [],
+        },
+    }
+
+
+_PATCH_SANDBOX = "diff --git a/lens_data/bounty/sandbox.py b/lens_data/bounty/sandbox.py\n--- a/lens_data/bounty/sandbox.py\n+++ b/lens_data/bounty/sandbox.py\n@@ -1,2 +1,3 @@\n+# sandbox cleanup refinement\n"
+_PATCH_DECODER = "diff --git a/decoder.py b/decoder.py\n--- a/decoder.py\n+++ b/decoder.py\n@@ -1,2 +1,3 @@\n+sig = payload['signature']\n"
+_PATCH_NOTES = "diff --git a/notes.md b/notes.md\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,2 @@\n+# Explore Spike\n+Compact 420px layout notes\n"
+_PATCH_MODELS = "diff --git a/lens_data/bounty/models.py b/lens_data/bounty/models.py\n--- a/lens_data/bounty/models.py\n+++ b/lens_data/bounty/models.py\n@@ -1,2 +1,3 @@\n+# realpath deterministic hash\n"
+
+_MOCK_INSPECT_BY_ID: Dict[str, Dict[str, Any]] = {
+    "dlv-run-001": _make_inspect(
+        "dlv-run-001", status="RUNNING", mode="deliver", backend="desktop_native",
+        title="Restore worktree read-only locks before removal",
+        objective="Refactor worktree cleanup path to restore read-only locks before force removal.",
+        file_path="lens_data/bounty/sandbox.py", patch=_PATCH_SANDBOX, adds=1,
+        stdout="[runner] strike=0 executing fast checks...\n[runner] editing sandbox.py\n",
+        transcript="Attempt 1: runner started in isolated worktree dlv-run-001.",
+        gate_stage="runner", gate_passed=False, gate_exit=0, gate_reason="Runner in progress",
+        gate_diag="Executing attempt 1...", ts="2026-12-02T10:00:05.000000Z",
+        heartbeat=_hb(0, "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z", "worktree_fs", 4, 135, 68),
+        gate_fix_prompt=f"Outer gate check pending for `dlv-run-001` in `{_WT_BASE}/dlv-run-001`.",
+    ),
+    "exp-run-002": _make_inspect(
+        "exp-run-002", status="RUNNING", mode="explore", backend="headless_cli",
+        title="Prototype zero-copy diff streamer",
+        objective="Prototype a zero-copy diff streamer for large worktree patches.",
+        stdout="[runner] prototyping diff streamer...\n",
+        transcript="Attempt 1: explore runner active.",
+        gate_stage="runner", gate_passed=False, gate_exit=0, gate_reason="Runner in progress",
+        gate_diag="Executing attempt 1...", ts="2026-12-02T10:01:00.000000Z",
+        heartbeat=_hb(0, "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z", "stdout", 2, 42, 44),
+    ),
+    "dlv-blocked-001": _make_inspect(
+        "dlv-blocked-001", status="GATE_BLOCKED", mode="deliver", backend="headless_cli",
+        title="Strict schema validation for external webhook payload decoders",
+        objective="Add strict schema validation for external webhook payload decoders.",
+        strikes=2, stop_reason="max_strikes_exhausted",
+        file_path="decoder.py", patch=_PATCH_DECODER, adds=1,
+        stdout="[runner] ran unit tests\n",
+        stderr="AssertionError: 500 != 400: Unhandled KeyError('signature')\n",
+        stack="Traceback (most recent call last):\n  File \"decoder.py\", line 12\nKeyError: 'signature'\n",
+        transcript="Attempt 2 failed merge_gate on unit_tests.",
+        gate_stage="unit_tests", gate_passed=False, gate_exit=1,
+        gate_reason="AssertionError: 500 != 400 in test_decoder_strict_mode",
+        gate_diag="AssertionError: 500 != 400: Unhandled KeyError('signature') during strict webhook decoding",
+        ts="2026-12-02T10:05:12.000000Z",
+        handoff_path=f"{_WT_BASE}/dlv-blocked-001/.gate_artifacts/HANDOFF.md",
+        gate_fix_prompt=f"Outer gate failed on `merge_gate` (exit 1) in `{_WT_BASE}/dlv-blocked-001`: Unhandled KeyError('signature').",
+    ),
+    "dlv-ready-001": _make_inspect(
+        "dlv-ready-001", status="READY_TO_MERGE", mode="deliver", backend="desktop_native",
+        title="Linear cherry-pick fallback when repo HEAD advances",
+        objective="Implement linear cherry-pick fallback when target repo HEAD advances.",
+        file_path="lens_data/bounty/sandbox.py", patch=_PATCH_SANDBOX, adds=1,
+        stdout="[runner] implemented linear cherry-pick fallback\n",
+        transcript="Attempt 1 passed merge_gate cleanly.",
+        gate_stage="merge_gate", gate_passed=True, gate_exit=0, gate_reason="All checks passed",
+        gate_diag="Merge gate passed (0 violations)", ts="2026-12-02T10:12:00.000000Z",
+    ),
+    "exp-triage-002": _make_inspect(
+        "exp-triage-002", status="AWAITING_TRIAGE", mode="explore", backend="headless_cli",
+        title="Spike compact 420px layout density tokens",
+        objective="Explore compact 420px mobile density tokens without breaking desktop layout.",
+        file_path="notes.md", patch=_PATCH_NOTES, adds=2, change_type="added",
+        stdout="[runner] explore spike complete\n",
+        transcript="Explore smoke passed cleanly.",
+        gate_stage="spike_smoke", gate_passed=True, gate_exit=0, gate_reason="Explore smoke passed",
+        gate_diag="Smoke passed", ts="2026-12-02T10:13:00.000000Z",
+    ),
+    "dlv-merged-003": _make_inspect(
+        "dlv-merged-003", status="MERGED", mode="deliver", backend="headless_cli",
+        title="Deterministic repo-hash via realpath",
+        objective="Normalize repo root with realpath before hashing.",
+        file_path="lens_data/bounty/models.py", patch=_PATCH_MODELS, adds=1,
+        stdout="[runner] merged commit a1b2c3d4\n",
+        transcript="Merged cleanly into main.",
+        gate_stage="merge_gate", gate_passed=True, gate_exit=0, gate_reason="Merged a1b2c3d4",
+        gate_diag="All checks passed", ts="2026-12-02T09:50:00.000000Z",
+        session_id="sess-repo-main-001", handoff_available=False,
+    ),
+}
+
+
+def _strip_forbidden(items: List[Dict[str, Any]], *, repo_path: str = "/mock/repo") -> List[Dict[str, Any]]:
+    default_repo_name = pathlib.Path(repo_path).name or "local-repo"
+    cleaned: List[Dict[str, Any]] = []
+    for item in items:
+        row = {k: copy.deepcopy(v) for k, v in item.items() if k not in FORBIDDEN_CARD_FIELDS}
+        row.setdefault("parentId", None)
+        row.setdefault("dagId", None)
+        row.setdefault("dependsOn", [])
+        row.setdefault("blockedBy", None)
+        row.setdefault("stopReason", "")
+        row.setdefault("openAnnotationsCount", 0)
+        row.setdefault("attentionCategory", None)
+        row.setdefault("repoPath", repo_path)
+        row.setdefault("repoName", pathlib.Path(str(row["repoPath"])).name or default_repo_name)
+        cleaned.append(row)
+    return cleaned
+
+
+def _metrics(revert: float, lat: float, purge: float, locked: bool, **counts: int) -> Dict[str, Any]:
+    base_counts = {
+        "total": 0, "running": 0, "paused": 0, "readyToMerge": 0, "awaitingTriage": 0,
+        "gateBlocked": 0, "merged": 0, "mergedEver": 0, "purged": 0, "reverted": 0,
+    }
+    base_counts.update(counts)
+    return {
+        "revertRate": revert, "revertRatePct": round(revert * 100.0, 1),
+        "decisionLatencySec": lat, "purgeRatio": purge, "purgeRatioPct": round(purge * 100.0, 1),
+        "entryLocked": locked, "counts": base_counts,
+    }
+
+
+def _card(
+    bid: str, title: str, mode: str, backend: str, status: str, strikes: int, summary: str,
+    created: str, updated: str, *, merge_sha: Optional[str] = None, heartbeat: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        "id": bid, "title": title, "mode": mode, "executionBackend": backend,
+        "status": status, "strikes": strikes, "maxStrikes": 2, "summaryLine": summary,
+        "mergeCommitSha": merge_sha, "impossibleArchived": False,
+        "createdAt": created, "updatedAt": updated, "heartbeat": heartbeat,
+    }
+
+
+def _build_fixtures() -> Dict[str, Dict[str, Any]]:
+    return {
+        "empty": {"metrics": _metrics(0.0, 0.0, 0.0, False), "bounties": []},
+        "running": {
+            "metrics": _metrics(0.0, 14.5, 0.25, False, total=2, running=2),
+            "bounties": [
+                _card("dlv-run-001", "Restore worktree read-only locks before removal", "deliver", "desktop_native",
+                      "RUNNING", 0, "Running attempt 1/2", "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z",
+                      heartbeat=_hb(0, "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z", "worktree_fs", 4, 135, 68)),
+                _card("exp-run-002", "Prototype zero-copy diff streamer", "explore", "headless_cli",
+                      "RUNNING", 0, "Running attempt 1/2", "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z",
+                      heartbeat=_hb(0, "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z", "stdout", 2, 42, 44)),
+            ],
+        },
+        "blocked_long_error": {
+            "metrics": _metrics(0.25, 21.8, 0.333333, True, total=7, gateBlocked=1, merged=3, mergedEver=4, purged=2, reverted=1),
+            "bounties": [
+                _card("dlv-blocked-001",
+                      "Strict schema validation for external webhook payload decoders with extended diagnostic fallback chain",
+                      "deliver", "headless_cli", "GATE_BLOCKED", 2,
+                      "AssertionError: 500 != 400: Unhandled KeyError('signature') during strict webhook decoding "
+                      "after 2 consecutive strikes across unit verification, static ast-grep scan, and merge gate "
+                      "contract enforcement — inspect secondary drawer for complete traceback and diff",
+                      "2026-12-02T10:02:00.000000Z", "2026-12-02T10:05:12.000000Z"),
+            ],
+        },
+        "ready_race": {
+            "metrics": _metrics(0.0, 9.2, 0.5, False, total=3, readyToMerge=1, awaitingTriage=1, merged=1, mergedEver=1, purged=1),
+            "bounties": [
+                _card("dlv-ready-001", "Linear cherry-pick fallback when repo HEAD advances", "deliver", "desktop_native",
+                      "READY_TO_MERGE", 0, "Gate passed on attempt 1", "2026-12-02T10:10:00.000000Z", "2026-12-02T10:12:00.000000Z"),
+                _card("exp-triage-002", "Spike compact 420px layout density tokens", "explore", "headless_cli",
+                      "AWAITING_TRIAGE", 0, "Explore smoke passed", "2026-12-02T10:11:00.000000Z", "2026-12-02T10:13:00.000000Z"),
+                _card("dlv-merged-003", "Deterministic repo-hash via realpath", "deliver", "headless_cli",
+                      "MERGED", 0, "Merged a1b2c3d4", "2026-12-02T09:45:00.000000Z", "2026-12-02T09:50:00.000000Z",
+                      merge_sha="a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"),
+            ],
+        },
+    }
+
+
+def _validate_mock_state(mock_state: Optional[str]) -> str:
+    state_key = (mock_state or "ready_race").strip()
+    if state_key not in VALID_MOCK_STATES:
+        raise BountyError("invalid_mock_state", f"Unsupported mockState {state_key!r}; expected one of {VALID_MOCK_STATES}.", status_code=400)
+    return state_key
+
+
+def get_mock_bounties_payload(mock_state: str, *, repo_path: str = "/mock/repo", scope: str = "repo") -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    entry = _build_fixtures()[state_key]
+    eff_scope = "all" if str(scope or "").strip().lower() == "all" else "repo"
+    return {
+        "ok": True, "repoPath": repo_path, "scope": eff_scope,
+        "repos": [{"repoPath": repo_path, "repoName": pathlib.Path(repo_path).name or "local-repo"}],
+        "mockState": state_key, "metrics": copy.deepcopy(entry["metrics"]),
+        "bounties": _strip_forbidden(entry["bounties"], repo_path=repo_path),
+    }
+
+
+def get_mock_inbox_payload(mock_state: str = "ready_race") -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    if state_key in ("empty", "running"):
+        return {"ok": True, "count": 0, "criticalCount": 0, "highCount": 0, "items": []}
+    items: List[Dict[str, Any]] = []
+    for b in get_mock_bounties_payload(state_key)["bounties"]:
+        st = str(b.get("status") or "")
+        if st not in ("GATE_BLOCKED", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE"):
+            continue
+        is_blocked = st == "GATE_BLOCKED"
+        items.append({
+            "attentionId": f"mock-att-{b['id']}", "bountyId": b["id"], "bountyTitle": b["title"],
+            "bountyStatus": st, "mode": b["mode"],
+            "category": "gate_blocked" if is_blocked else "ready_for_decision",
+            "severity": "high" if is_blocked else "normal",
+            "ruleId": "gate_blocked" if is_blocked else "",
+            "title": f"{'Gate blocked' if is_blocked else 'Ready for decision'}: {b['title']}",
+            "detail": b["summaryLine"], "evidence": {},
+            "allowedActions": ["retry", "terminate"] if is_blocked else (["merge", "terminate"] if b["mode"] == "deliver" else ["terminate"]),
+            "createdAt": b["updatedAt"],
+        })
+    return {"ok": True, "count": len(items), "criticalCount": 0, "highCount": sum(1 for i in items if i["severity"] == "high"), "items": items}
+
+
+def get_mock_linkage_payload(bounty_id: str) -> Dict[str, Any]:
+    return {"ok": True, "bountyId": bounty_id, "byFile": {}, "byAttempt": {}, "bySession": {}, "annotations": []}
+
+
+def get_mock_gate_policy_payload(*, repo_path: str = "/mock/repo") -> Dict[str, Any]:
+    return {
+        "ok": True, "repoPath": repo_path, "manifestFound": True, "manifestPath": f"{repo_path}/.harness/manifest.json",
+        "protectedPaths": [".harness/", "tests/", "AGENTS.md"],
+        "commands": {
+            "mergeGateCmd": "./.harness/merge_gate.sh", "fastGateCmd": "./.harness/fast_gate.sh",
+            "spikeSmokeCmd": "./.harness/spike_smoke.sh", "visualProbeCmd": "python3 -B scripts/visual_probe.py",
+        },
+        "stages": [
+            {"id": sid, "label": lbl, "description": desc}
+            for sid, lbl, desc in (
+                ("anti_tamper", "Anti-Tamper", "Verifies protected harness and test files were not altered."),
+                ("repo_hygiene", "Repo Hygiene", "Blocks caches, local databases, PII, and retired legacy paths."),
+                ("ast_grep", "ast-grep Rules", "Enforces structural lint rules across Python and TypeScript."),
+                ("typecheck", "TypeScript Check", "Runs strict tsc --noEmit verification on the web bundle."),
+                ("vite_build", "Vite Build", "Compiles production frontend assets cleanly with zero warnings."),
+                ("unit_tests", "Python Unit Suite", "Executes the non-vacuous unittest suite with zero skipped tests."),
+                ("ui_smoke", "UI Smoke Probe", "Checks desktop (1440x900) and mobile (390x844) layouts and contrast."),
+            )
+        ],
+        "astGrepRules": [
+            {"id": "no-except-pass-py", "severity": "error", "message": "Do not swallow exceptions with 'except ...: pass'.", "files": ["lens_data/**/*.py", ".harness/**/*.py", "tests/**/*.py"], "language": "python"},
+            {"id": "no-unittest-skip-py", "severity": "error", "message": "Do not add @unittest.skip decorators.", "files": ["tests/**/*.py", "lens_data/**/*.py", ".harness/**/*.py"], "language": "python"},
+            {"id": "ui-no-raw-telemetry-fields-tsx", "severity": "error", "message": "Primary Bounty surface components must not reference raw telemetry fields.", "files": ["web/src/components/BountyHall.tsx", "web/src/components/BountyCard.tsx"], "language": "tsx"},
+        ],
+        "visualProbeAvailable": True, "visualProbeReason": None,
+    }
+
+
+def get_mock_inspect_payload(bounty_id: str, mock_state: Optional[str] = None) -> Dict[str, Any]:
+    if mock_state is not None and mock_state.strip():
+        _validate_mock_state(mock_state)
+    detail = _MOCK_INSPECT_BY_ID.get(bounty_id)
+    if detail is None:
+        raise BountyNotFoundError(bounty_id)
+    payload = copy.deepcopy(detail)
+    payload.update({"ok": True, "id": bounty_id})
+    payload.setdefault("executionPolicy", "turbo")
+    payload.setdefault("visualProbeAvailable", True)
+    payload.setdefault("visualProbeReason", None)
+    if "visualArtifacts" not in payload:
+        has_diff = bool((payload.get("diffSummary") or {}).get("filesChanged"))
+        payload["visualArtifacts"] = [
+            {"attemptId": "strike-0", "viewport": vp, "route": "/?mockState=ready_race",
+             "baseUrl": MOCK_BASE_PNG_DATA_URI, "headUrl": MOCK_HEAD_PNG_DATA_URI, "capturedAt": "2026-12-02T10:12:00Z"}
+            for vp in ("1440x900", "390x844")
+        ] if has_diff else []
+    return payload
+
+
+def get_mock_preflight_payload(*, repo_path: str = "/mock/repo") -> Dict[str, Any]:
+    return {
+        "ok": True, "ready": True, "repoPath": repo_path, "agentLensHome": "/mock/agent-lens",
+        "runnerCmd": "/mock/repo/scripts/bounty_runner.sh", "detectedClis": ["agy"],
+        "desktopNativeAvailable": True, "desktopProjectId": "proj-mock-agent-lens", "defaultBackend": "desktop_native",
+        "checks": [
+            {"id": cid, "label": lbl, "status": "ok", "detail": det, "hint": ""}
+            for cid, lbl, det in (
+                ("git_repo", "Git Repository", "Mock repository ready"),
+                ("harness_manifest", "Harness Manifest", "Loaded .harness/manifest.json"),
+                ("desktop_native", "Antigravity Desktop Native", "Mock Desktop ConversationService reachable"),
+                ("coding_cli", "Headless Coding CLI", "Detected CLI(s): agy"),
+                ("node_tooling", "Node.js & npm", "node and npm available"),
+                ("ast_grep", "ast-grep Policy Engine", "Found ast-grep"),
+                ("ledger_db", "Ledger SQLite WAL", "Mock WAL mode"),
+            )
+        ],
+    }
+
+
+_MOCK_PREVIEW_FILES: Dict[str, str] = {
+    "/mock/.gemini/GEMINI.md": "# Global Engineering Guardrails\n\n- Local files and native configs are the single source of truth.\n- Keep changes scoped, deterministic, and verifiable.\n",
+    "/mock/repo/AGENTS.md": "# Agent Lens Repository Rules\n\n- Zero DB & Read-Only Observation for session inspection.\n- Keep Bounty Hall cards concise and monochrome by default.\n",
+    "/mock/.local/share/agent-lens/skill-store/frontend-design/SKILL.md": "---\nname: frontend-design\ndescription: Design and build polished web interfaces.\n---\n\n# Frontend Design\n",
+    "/mock/repo/.agents/skills/frontend-design/SKILL.md": "---\nname: frontend-design\ndescription: Workspace copy of frontend-design skill.\n---\n\n# Frontend Design (Workspace Copy)\n",
+    "/mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md": "---\nname: run-workflow\ndescription: Orchestrate multi-stage agent workflows.\n---\n\n# Run Workflow\n",
+    f"{_WT_BASE}/dlv-ready-001/lens_data/bounty/sandbox.py": "# Mock sandbox.py preview\ndef cherry_pick_linear(repo_root, branch_name):\n    return True\n",
+    f"{_WT_BASE}/dlv-blocked-001/decoder.py": "# Mock decoder.py preview\ndef decode_webhook(payload):\n    return payload['signature']\n",
+}
+
+
+def _build_mock_global_baseline() -> Dict[str, Any]:
+    return {
+        "permanentLines": 48,
+        "items": [
+            {"id": "global:rule:gemini-md", "kind": "rule", "title": "GEMINI.md", "subtitle": "Global Rules · 24 lines",
+             "displayPath": "~/.gemini/GEMINI.md", "fullPath": "/mock/.gemini/GEMINI.md", "scope": "global", "lines": 24,
+             "excerpt": "Local files and native configs are the single source of truth.", "fileUrl": "file:///mock/.gemini/GEMINI.md",
+             "origin": "custom", "originLabel": "Custom"},
+            {"id": "global:skill:run-workflow", "kind": "skill", "title": "run-workflow", "subtitle": "Built-in Skill · 24 lines",
+             "displayPath": "~/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md",
+             "fullPath": "/mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md", "scope": "global", "lines": 24,
+             "excerpt": "Orchestrate multi-stage agent workflows with parallel fan-out.",
+             "fileUrl": "file:///mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md",
+             "origin": "official", "originLabel": "Built-in"},
+        ],
+    }
+
+
+def _build_mock_workspaces() -> List[Dict[str, Any]]:
+    agents_mount = {
+        "id": "mount:repo:agents-md", "shortName": "AGENTS.md", "kind": "rule", "kindLabel": "Workspace Rule", "lines": 36,
+        "displayPath": "agent-lens/AGENTS.md", "fullPath": "/mock/repo/AGENTS.md",
+        "description": "Repository engineering rules and validation checklist",
+        "excerpt": "Zero DB & Read-Only Observation for session inspection.", "fileUrl": "file:///mock/repo/AGENTS.md",
+        "origin": "custom", "originLabel": "Custom",
+    }
+    wt_specs = [
+        ("dlv-ready-001", "deliver", 0, [{**agents_mount, "id": "mount:wt-ready:agents-md", "displayPath": "worktrees/deadbeef0001/dlv-ready-001/AGENTS.md", "description": "Inherited repository rules"}]),
+        ("exp-triage-002", "explore", 0, []),
+        ("dlv-blocked-001", "deliver", 0, []),
+        ("dlv-run-001", "deliver", 1, []),
+        ("exp-run-002", "explore", 1, []),
+    ]
+    return [
+        {
+            "id": "ws-mock-repo", "label": "agent-lens", "relPath": "agent-lens", "fullPath": "/mock/repo",
+            "domain": "Engineering", "branch": "main", "mountedCount": 2, "sessionCount": 1, "runningSessionCount": 0,
+            "summary": "Primary local repository workspace",
+            "mounts": [
+                agents_mount,
+                {"id": "mount:repo:frontend-design", "shortName": "frontend-design", "kind": "skill", "kindLabel": "Workspace Skill", "lines": 42,
+                 "displayPath": "agent-lens/.agents/skills/frontend-design/SKILL.md", "fullPath": "/mock/repo/.agents/skills/frontend-design/SKILL.md",
+                 "description": "Design and build polished web interfaces", "excerpt": "Craft restrained, tactile interfaces.",
+                 "fileUrl": "file:///mock/repo/.agents/skills/frontend-design/SKILL.md", "origin": "external", "originLabel": "External"},
+            ],
+        },
+        *[
+            {"id": f"ws-wt-{bid}", "label": bid, "relPath": f"worktrees/deadbeef0001/{bid}", "fullPath": f"{_WT_BASE}/{bid}",
+             "domain": "Bounty Worktree", "branch": f"bounty/{mode}/{bid}", "mountedCount": 1, "sessionCount": 1,
+             "runningSessionCount": running, "summary": f"Isolated worktree for bounty {bid}", "mounts": mounts}
+            for bid, mode, running, mounts in wt_specs
+        ],
+    ]
+
+
+def _build_mock_audit_findings() -> List[Dict[str, Any]]:
+    return [{
+        "id": "audit:mock-symlink-001", "severity": "warn", "category": "symlink_skill_ignored",
+        "title": "Workspace skill copy check", "detail": "Demo mock finding in read-only --mock-only mode (no host files touched).",
+        "path": "/mock/repo/.agents/skills/frontend-design/SKILL.md",
+        "suggestedAction": "Review workspace skill copy projection in ManageView.",
+        "fixable": False, "fixAction": "", "fixLabel": "", "fixPayload": {},
+    }]
+
+
+def _build_mock_sessions() -> List[Dict[str, Any]]:
+    specs = [
+        ("sess-dlv-ready-001", "ws-wt-dlv-ready-001", "dlv-ready-001", "Linear cherry-pick fallback when repo HEAD advances",
+         "swarm", "idle", "3m ago", "2026-12-02T10:12:00Z", 18, 2, "bounty_exec", 0, 48.2, 1, 0, "none",
+         {"kind": "ready", "label": "Ready", "bountyId": "dlv-ready-001", "strike": 0, "maxStrikes": 2}, (1, 14, 3)),
+        ("sess-exp-triage-002", "ws-wt-exp-triage-002", "exp-triage-002", "Spike compact 420px layout density tokens",
+         "single", "idle", "2m ago", "2026-12-02T10:13:00Z", 9, 0, "bounty_exec", 0, 21.5, 1, 0, "none",
+         {"kind": "ready", "label": "Awaiting Triage", "bountyId": "exp-triage-002", "strike": 0, "maxStrikes": 2}, (1, 18, 2)),
+        ("sess-dlv-blocked-001", "ws-wt-dlv-blocked-001", "dlv-blocked-001", "Strict schema validation for webhook payload decoders",
+         "subagent", "idle", "10m ago", "2026-12-02T10:05:12Z", 24, 1, "bounty_exec", 1, 94.0, 1, 1, "danger",
+         {"kind": "blocked", "label": "Blocked: unit_tests", "stage": "unit_tests", "bountyId": "dlv-blocked-001", "strike": 1, "maxStrikes": 2}, (1, 9, 4)),
+        ("sess-dlv-run-001", "ws-wt-dlv-run-001", "dlv-run-001", "Restore worktree read-only locks before removal",
+         "swarm", "running", "just now", "2026-12-02T10:14:55Z", 11, 1, "bounty_exec", 0, 19.4, 1, 0, "none",
+         {"kind": "running", "label": "Running", "bountyId": "dlv-run-001", "strike": 0, "maxStrikes": 2}, (1, 12, 0)),
+        ("sess-exp-run-002", "ws-wt-exp-run-002", "exp-run-002", "Prototype zero-copy diff streamer",
+         "single", "running", "just now", "2026-12-02T10:14:40Z", 6, 0, "bounty_exec", 0, 12.1, 0, 0, "none",
+         {"kind": "running", "label": "Running", "bountyId": "exp-run-002", "strike": 0, "maxStrikes": 2}, (0, 0, 0)),
+        ("sess-repo-main-001", "ws-mock-repo", "agent-lens", "Deterministic repo-hash via realpath",
+         "swarm", "idle", "25m ago", "2026-12-02T09:50:00Z", 14, 1, "human", None, 36.8, 1, 0, "none",
+         {"kind": "idle", "label": "Idle"}, None),
+    ]
+    out: List[Dict[str, Any]] = []
+    for sid, wsid, wslbl, obj, mode, st, ago, iso, steps, ch, skind, strike, dur, mfiles, acnt, asev, outcome, wdiff in specs:
+        bid = wslbl if skind == "bounty_exec" else "dlv-merged-003"
+        row: Dict[str, Any] = {
+            "id": sid, "workspaceId": wsid, "workspaceLabel": wslbl, "title": f"[{bid}] {obj}",
+            "mode": mode, "modeLabel": f"Swarm ({ch + 1})" if mode == "swarm" else mode.title(), "status": st, "statusLabel": st.title(),
+            "timeAgo": ago, "lastModifiedIso": iso, "stepCount": steps, "childCount": ch,
+            "sourceApp": "antigravity", "sessionKind": skind, "linkedCardId": bid,
+            "durationSec": dur, "modifiedFileCount": mfiles, "anomalyCount": acnt,
+            "anomalySeverity": asev, "issueCategory": "error" if acnt > 0 else "none",
+            "issueCounts": {"error": acnt, "timeout": 0, "permission": 0, "benign": 1},
+            "outcome": outcome,
+        }
+        if skind == "bounty_exec":
+            row.update({"bountyObjective": obj, "attemptStrike": strike, "attemptMaxStrikes": 2})
+        if wdiff is not None:
+            row["worktreeDiffSummary"] = {"bountyId": bid, "filesChanged": wdiff[0], "totalAdditions": wdiff[1], "totalDeletions": wdiff[2], "truncated": False}
+        out.append(row)
+    return out
+
+
+def get_mock_snapshot_payload(mock_state: Optional[str] = None, *, limit: Optional[int] = None, include_system: bool = False) -> Dict[str, Any]:
+    if mock_state is not None and mock_state.strip():
+        _validate_mock_state(mock_state)
+    sessions = _build_mock_sessions()
+    return {
+        "schemaVersion": 2, "scannedAt": _MOCK_SCANNED_AT,
+        "dataSource": {
+            "dbConnected": False, "brainRoots": ["/mock/.gemini/antigravity/brain"],
+            "sessionTotal": len(sessions), "runningCount": sum(1 for s in sessions if s["status"] == "running"),
+            "hiddenSystemCount": 0,
+        },
+        "globalBaseline": _build_mock_global_baseline(),
+        "workspaces": _build_mock_workspaces(),
+        "sessions": sessions[:limit] if limit and limit > 0 else sessions,
+        "auditFindings": _build_mock_audit_findings(),
+    }
+
+
+def get_mock_session_detail_payload(session_id: str) -> Optional[Dict[str, Any]]:
+    summary = {s["id"]: s for s in _build_mock_sessions()}.get(session_id)
+    if summary is None:
+        return None
+    ws = {w["id"]: w for w in _build_mock_workspaces()}.get(summary["workspaceId"])
+    ws_full = ws["fullPath"] if ws else "/mock/repo"
+    linked_id = summary.get("linkedCardId") or session_id
+    is_blocked = summary["id"] == "sess-dlv-blocked-001"
+    is_running = summary["status"] == "running"
+    mod_rel = "decoder.py" if is_blocked else "lens_data/bounty/sandbox.py"
+    mod_full = f"{ws_full}/{mod_rel}"
+
+    roster = [{
+        "id": f"coord:{session_id}", "handle": "@coordinator", "role": "Coordinator", "model": "gemini-2.5-pro",
+        "status": "Working" if is_running else "Idle", "stepCount": summary["stepCount"], "sleeping": not is_running,
+        "isVerifier": False, "conversationId": session_id,
+        "brief": f"Coordinate isolated execution for {linked_id}", "detail": f"Workspace: {ws_full}",
+    }]
+    if summary["childCount"] > 0:
+        roster.append({
+            "id": f"worker:{session_id}", "handle": "@runner", "role": "Worker", "model": "gemini-2.5-pro",
+            "status": "Working" if is_running else "Waiting", "stepCount": max(1, summary["stepCount"] // 2),
+            "sleeping": not is_running, "isVerifier": False, "conversationId": f"{session_id}-worker-1",
+            "brief": f"Implement scoped changes in {ws_full}", "detail": "Isolated worktree execution",
+        })
+    if summary["childCount"] > 1:
+        roster.append({
+            "id": f"verifier:{session_id}", "handle": "@gate-verifier", "role": "Verifier", "model": "gemini-2.5-pro",
+            "status": "Waiting", "stepCount": 4, "sleeping": True, "isVerifier": True,
+            "conversationId": f"{session_id}-verifier-1", "brief": "Run merge_gate and verify zero tampering",
+            "detail": "All checks verified cleanly",
+        })
+
+    dur_sec = float(summary.get("durationSec") or 48.0)
+    osc_lanes = [
+        {
+            "id": f"lane-{rm['handle'].lstrip('@')}",
+            "handle": rm["handle"],
+            "role": rm["role"],
+            "status": rm["status"],
+            "isRunning": is_running and idx == 0,
+            "stepCount": rm["stepCount"],
+            "intervals": [{
+                "startPct": round(idx * 14.0, 1),
+                "endPct": 100.0 if (is_running and idx == 0) else round(min(96.0, 58.0 + idx * 18.0), 1),
+                "state": "error" if (is_blocked and idx == 0) else ("live" if (is_running and idx == 0) else "active"),
+            }],
+            "events": (
+                [
+                    {"id": f"{rm['handle']}:wake:2", "kind": "wake", "pct": 18.0, "offsetSec": round(dur_sec * 0.18, 1), "stepIndex": 2, "turnIndex": 1, "label": "frontend-design", "summary": "Awakened frontend-design", "cmd": "", "exitCode": None, "stderrExcerpt": ""},
+                    *([{"id": f"{rm['handle']}:error:22", "kind": "error", "pct": 74.0, "offsetSec": round(dur_sec * 0.74, 1), "stepIndex": 22, "turnIndex": 1, "label": "Exit 1", "summary": "AssertionError: 500 != 400 in test_decoder_strict_mode", "cmd": "./.harness/merge_gate.sh", "exitCode": 1, "stderrExcerpt": "AssertionError: 500 != 400: Unhandled KeyError('signature')"}] if is_blocked else []),
+                ]
+                if idx == 0 else []
+            ),
+        }
+        for idx, rm in enumerate(roster)
+    ]
+    osc_steps = [
+        {
+            "id": "@coordinator:2", "pct": 18.0, "offsetSec": round(dur_sec * 0.18, 1), "handle": "@coordinator", "role": "Coordinator",
+            "turnIndex": 1, "stepIndex": 2, "category": "wake", "summary": "Awakened frontend-design and updated target module",
+            "activeSkills": ["AGENTS.md", "frontend-design"], "toolNames": ["view_file", "replace_file_content"],
+            "cmd": "", "exitCode": None, "stderrExcerpt": "", "touchedFiles": [mod_rel], "durationSec": 3.2,
+        },
+        *([{
+            "id": "@coordinator:22", "pct": 74.0, "offsetSec": round(dur_sec * 0.74, 1), "handle": "@coordinator", "role": "Coordinator",
+            "turnIndex": 1, "stepIndex": 22, "category": "error", "summary": "AssertionError: 500 != 400 in test_decoder_strict_mode",
+            "activeSkills": ["AGENTS.md", "frontend-design"], "toolNames": ["run_command"],
+            "cmd": "./.harness/merge_gate.sh", "exitCode": 1, "stderrExcerpt": "AssertionError: 500 != 400: Unhandled KeyError('signature')",
+            "touchedFiles": [mod_rel], "durationSec": 4.8,
+        }] if is_blocked else []),
+    ]
+    return {
+        **copy.deepcopy(summary), "schemaVersion": 2, "primaryModel": "gemini-2.5-pro", "modelsUsed": ["gemini-2.5-pro"],
+        "tokenStats": {"inputTokens": 42500, "cacheReadTokens": 31200, "outputTokens": 4820, "cacheHitRate": 0.734},
+        "tokenBudget": {"rulesTokens": 1820, "skillsTokens": 2460, "mcpTokens": 980, "otherTokens": 3440, "totalTokens": 5260, "rulesBudget": 15000, "otherBudget": 25000, "totalBudget": 40000, "rulesPct": 12.1, "otherPct": 13.8, "totalPct": 13.2},
+        "diagnosticVerdict": "1 unresolved error(s)" if is_blocked else (f"Live run active ({len(roster)} member(s))" if is_running else "Clean run · 1 file(s) changed"),
+        "awakened": [
+            {"id": "aw:agents-md", "name": "AGENTS.md", "scope": "workspace", "scopeLabel": "Workspace Rule",
+             "triggered": True, "triggerKind": "auto_injected", "triggerLabel": "Auto-injected", "origin": "custom", "originLabel": "Custom",
+             "stateText": "Auto-injected at session start", "path": "/mock/repo/AGENTS.md", "reason": "Workspace rule loaded for execution guardrails",
+             "excerpt": "Zero DB & Read-Only Observation for session inspection.", "fileUrl": "file:///mock/repo/AGENTS.md"},
+            {"id": "aw:frontend-design", "name": "frontend-design", "scope": "workspace", "scopeLabel": "Workspace Skill",
+             "triggered": True, "triggerKind": "invoked", "triggerLabel": "Called in run", "origin": "external", "originLabel": "External",
+             "stateText": "Invoked during run", "path": "/mock/repo/.agents/skills/frontend-design/SKILL.md", "reason": "Loaded skill instructions during task execution",
+             "excerpt": "Craft restrained, tactile interfaces without layout shift.", "fileUrl": "file:///mock/repo/.agents/skills/frontend-design/SKILL.md"},
+            {"id": "aw:run-workflow", "name": "run-workflow", "scope": "builtin", "scopeLabel": "Built-in Skill",
+             "triggered": False, "triggerKind": "dormant", "triggerLabel": "Dormant", "origin": "official", "originLabel": "Built-in",
+             "stateText": "Idle in this run", "path": "/mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md", "reason": "Available globally but not invoked",
+             "excerpt": "Orchestrate multi-stage agent workflows with parallel fan-out.", "fileUrl": "file:///mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md"},
+        ],
+        "turns": [{
+            "id": f"{session_id}:turn:1", "turnIndex": 1, "timestamp": "10:10",
+            "userPrompt": f"Execute bounty {linked_id} inside {ws_full}", "fullPrompt": f"Execute bounty {linked_id} inside {ws_full}",
+            "slashCommand": "", "stepRange": "1-9", "models": ["gemini-2.5-pro"],
+            "triggeredSkills": [{"id": "aw:frontend-design", "name": "frontend-design", "origin": "external", "originLabel": "External", "step": 2, "path": "/mock/repo/.agents/skills/frontend-design/SKILL.md"}],
+            "toolCallCount": 6, "artifactsTouched": [mod_rel], "durationSec": 18.4, "filesModified": [mod_rel],
+            "errorCount": 1 if is_blocked else 0, "errorSummaries": ["AssertionError: 500 != 400"] if is_blocked else [],
+            "hasAnomaly": is_blocked, "severity": "danger" if is_blocked else "none",
+        }],
+        "roster": roster,
+        "boardPosts": [{"id": f"{session_id}:post:1", "actor": "@coordinator", "target": "@runner", "stepTag": "Step 3", "timestamp": "10:11", "summary": f"Assigned isolated worktree {ws_full}", "detail": f"Run scoped checks for {linked_id}"}],
+        "artifacts": [{"id": f"{session_id}:art:1", "title": "AGENTS.md", "subtitle": "Workspace rules reference", "path": "/mock/repo/AGENTS.md", "preview": "Zero DB & Read-Only Observation for session inspection.", "fileUrl": "file:///mock/repo/AGENTS.md"}],
+        "filesModified": [{"relPath": mod_rel, "fullPath": mod_full, "editCount": 2, "turnIndices": [1]}],
+        "anomalies": [{"id": "anom-blocked-001", "severity": "danger", "kind": "unresolved_error", "title": "Merge gate failed on strike 2", "detail": "AssertionError: 500 != 400 in test_decoder_strict_mode", "turnIndex": 2, "stepIndex": 22}] if is_blocked else [],
+        "cardiogram": {
+            "bars": [2, 4, 6, 5, 8, 3, 5, 7, 4, 2, 3, 1], "orangeBins": [7] if is_blocked else [],
+            "spikes": [{"binIndex": 7, "barIndices": [7], "label": "Gate fail", "cmd": "./.harness/merge_gate.sh", "exitCode": 1, "summary": "AssertionError: 500 != 400", "turnIndex": 1, "stepIndex": 22}] if is_blocked else [],
+            "swimlanes": [{"trackLabel": "T1", "handle": "@coordinator", "role": "Coordinator", "segments": [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0]}],
+            "overflowTracks": 0, "liveTailStart": 10 if is_running else None, "sampleCount": 12,
+        },
+        "oscilloscope": {
+            "durationSec": dur_sec,
+            "isRunning": is_running,
+            "sparkline": [22, 38, 54, 48, 72, 60, 84, 96, 65, 44, 52, 36, 40, 58, 70, 62, 88, 74, 50, 42, 64, 80, 92, 55, 38, 30, 46, 58, 40, 28, 24, 18],
+            "bootItems": [{"id": "aw:agents-md", "name": "AGENTS.md", "scopeLabel": "Workspace Rule", "path": "/mock/repo/AGENTS.md"}],
+            "lanes": osc_lanes,
+            "steps": osc_steps,
+        },
+        "equipment": [
+            {"id": "eq:agents-md", "name": "AGENTS.md", "kind": "RULE", "state": "active", "usedInRun": True, "badge": "ALWAYS", "scopeLabel": "Workspace", "filePath": "/mock/repo/AGENTS.md"},
+            {"id": "eq:frontend-design", "name": "frontend-design", "kind": "SKILL", "state": "active", "usedInRun": True, "badge": "CALLED", "scopeLabel": "Workspace", "filePath": "/mock/repo/.agents/skills/frontend-design/SKILL.md"},
+        ],
+        "equipmentCounts": {"active": 2, "anomaly": 0, "idle": 1},
+        "deliverables": [{"basename": mod_rel.split("/")[-1], "relPath": mod_rel, "fullPath": mod_full, "addLines": 14, "delLines": 3, "editCount": 2, "isArtifact": False, "live": is_running}],
+        "tmpFiles": [],
+    }
+
+
+def get_mock_manage_inventory_payload() -> Dict[str, Any]:
+    workspaces = _build_mock_workspaces()
+    return {
+        "defaultWorkspaceId": "ws-mock-repo",
+        "storeDir": "/mock/.local/share/agent-lens/skill-store",
+        "storeDisplayPath": "~/.local/share/agent-lens/skill-store",
+        "configInfo": {
+            "settingsPath": "~/.config/agent-lens/settings.json", "backupDisplayPath": "~/.tmp/agent-lens-backups",
+            "storeDisplayPath": "~/.local/share/agent-lens/skill-store", "codeRootDisplayPath": "/mock",
+        },
+        "agentCapabilities": [
+            {"id": "antigravity", "label": "Antigravity", "installed": True, "installHint": "", "supportedScopes": ["global", "workspace", "subdir"],
+             "targetPath": {"global": "~/.gemini/config/skills.json", "workspace": ".agents/skills/<slug>", "subdir": "<subdir>/.agents/skills/<slug>"},
+             "sharedWith": None, "sharedScopes": [], "bridgedGlobal": False},
+            {"id": "claude", "label": "Claude Code", "installed": True, "installHint": "", "supportedScopes": ["global", "workspace", "subdir"],
+             "targetPath": {"global": "~/.claude/skills/<slug>", "workspace": ".claude/skills/<slug>", "subdir": "<subdir>/.claude/skills/<slug>"},
+             "sharedWith": None, "sharedScopes": [], "bridgedGlobal": True},
+            {"id": "codex", "label": "Codex", "installed": False, "installHint": "Not detected locally (~/.codex or codex CLI not found)", "supportedScopes": ["global", "workspace", "subdir"],
+             "targetPath": {"global": "~/.codex/skills/<slug>", "workspace": ".agents/skills/<slug>", "subdir": "<subdir>/.agents/skills/<slug>"},
+             "sharedWith": "antigravity", "sharedScopes": ["workspace", "subdir"], "bridgedGlobal": False},
+        ],
+        "skills": [
+            {"id": "skill:frontend-design", "slug": "frontend-design", "name": "Frontend Design",
+             "description": "Design and build polished web interfaces with clean typography and layout.", "origin": "external", "originLabel": "External",
+             "storeManaged": True, "hostBundled": False, "canonicalPath": "/mock/.local/share/agent-lens/skill-store/frontend-design",
+             "sourceUrl": "https://github.com/example/frontend-design", "lines": 42, "tokens": 640, "preloadTokens": 28, "bodyTokens": 640,
+             "excerpt": "Craft restrained, tactile interfaces without layout shift or horizontal overflow.",
+             "fileUrl": "file:///mock/.local/share/agent-lens/skill-store/frontend-design/SKILL.md",
+             "mounts": [{"scope": "workspace", "workspaceId": "ws-mock-repo", "workspaceLabel": "agent-lens", "relDir": "", "agent": "antigravity", "linkPath": "/mock/repo/.agents/skills/frontend-design", "sharedViaBridge": False, "viaManifest": False, "viaCopy": True, "copyDrifted": False, "copyDriftKind": ""}],
+             "sourceKind": "github", "installedAt": "2026-12-01T08:00:00Z", "updatedAt": "2026-12-02T09:00:00Z",
+             "remoteCommitSha": "a1b2c3d4", "remoteCommitDate": "2026-12-02T08:30:00Z", "contentSha256": "e3b0c44298fc1c149afbf4c8996fb924",
+             "canCheckUpdate": True, "driftedCopyCount": 0, "localModifiedCopyCount": 0,
+             "usage": {"globalSessions": 4, "globalCalls": 6, "lastUsedIso": "2026-12-02T10:12:00Z", "byWorkspace": {"ws-mock-repo": {"sessions": 1, "calls": 2, "lastUsedIso": "2026-12-02T09:50:00Z"}}}},
+            {"id": "skill:run-workflow", "slug": "run-workflow", "name": "Run Workflow",
+             "description": "Orchestrate multi-stage agent workflows with parallel fan-out.", "origin": "official", "originLabel": "Built-in",
+             "storeManaged": False, "hostBundled": True, "canonicalPath": "/mock/.gemini/antigravity/builtin/skills/run-workflow", "sourceUrl": "", "lines": 24, "tokens": 380, "preloadTokens": 24, "bodyTokens": 380,
+             "excerpt": "Use parallel stages only when tasks are cleanly isolated.",
+             "fileUrl": "file:///mock/.gemini/antigravity/builtin/skills/run-workflow/SKILL.md",
+             "mounts": [{"scope": "global", "workspaceId": "", "workspaceLabel": "Global", "relDir": "", "agent": "antigravity", "linkPath": "/mock/.gemini/antigravity/builtin/skills/run-workflow", "sharedViaBridge": False, "viaManifest": False, "viaCopy": False, "copyDrifted": False, "copyDriftKind": ""}],
+             "sourceKind": "local", "canCheckUpdate": False, "driftedCopyCount": 0, "localModifiedCopyCount": 0,
+             "usage": {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}},
+        ],
+        "rules": [
+            {"id": "rule:global:gemini-md", "title": "Global · GEMINI.md", "scope": "global", "scopeLabel": "Global Rule", "workspaceId": "", "workspaceLabel": "Global", "origin": "custom", "originLabel": "Custom", "path": "/mock/.gemini/GEMINI.md", "displayPath": "~/.gemini/GEMINI.md", "lines": 5, "tokens": 120, "readOnlyOnDisk": True, "content": _MOCK_PREVIEW_FILES["/mock/.gemini/GEMINI.md"], "fileUrl": "file:///mock/.gemini/GEMINI.md"},
+            {"id": "rule:ws:agents-md", "title": "agent-lens · AGENTS.md", "scope": "workspace", "scopeLabel": "Workspace Rule", "workspaceId": "ws-mock-repo", "workspaceLabel": "agent-lens", "origin": "custom", "originLabel": "Custom", "path": "/mock/repo/AGENTS.md", "displayPath": "agent-lens/AGENTS.md", "lines": 5, "tokens": 140, "readOnlyOnDisk": True, "content": _MOCK_PREVIEW_FILES["/mock/repo/AGENTS.md"], "fileUrl": "file:///mock/repo/AGENTS.md"},
+        ],
+        "hooks": [
+            {"id": f"hook:workspace:ws-mock-repo:{i}", "name": f"repo-guard:{ev}", "scope": "workspace", "scopeLabel": "Workspace",
+             "workspaceId": "ws-mock-repo", "workspaceLabel": "agent-lens", "agent": "antigravity", "eventName": ev,
+             "filePath": "/mock/repo/.agents/hooks.json", "displayPath": "agent-lens/.agents/hooks.json",
+             "commandSummary": cmd, "command": cmd, "matcher": "", "readOnly": True}
+            for i, (ev, cmd) in enumerate((("PreToolUse", "python3 .harness/pre_tool_guard.py"), ("Stop", "./.harness/stage1_hook.sh")), start=1)
+        ],
+        "workspaces": [
+            {"id": w["id"], "label": w["label"], "relPath": w["relPath"], "fullPath": w["fullPath"],
+             "isCurrentRepo": w["id"] == "ws-mock-repo",
+             "mountedCount": int(w.get("mountedCount") or 0), "sessionCount": int(w.get("sessionCount") or 0), "runningSessionCount": int(w.get("runningSessionCount") or 0),
+             "lastActiveIso": _MOCK_SCANNED_AT,
+             "isGitRepo": True, "agentsIgnored": False, "gitExcludePath": f"{w['fullPath']}/.git/info/exclude"}
+            for w in workspaces
+        ],
+        "usageTelemetry": {"totalSessions": 6, "runningSessions": 2},
+        "auditFindings": _build_mock_audit_findings(),
+    }
+
+
+def get_mock_bundle_export_payload() -> Dict[str, Any]:
+    return {
+        "ok": True, "filename": "agent-lens-bundle.json", "portableCount": 1, "linkedCount": 0,
+        "bundle": {
+            "schemaVersion": 1, "kind": "agent-lens-skill-bundle", "exportedAt": _MOCK_SCANNED_AT,
+            "skills": [{"slug": "frontend-design", "source": "https://github.com/example/frontend-design", "sourceKind": "github", "scopes": {"global": False, "workspaceNames": ["agent-lens"], "subdirs": []}, "agents": ["antigravity"]}],
+            "linkedLocalSkills": [],
+        },
+    }
+
+
+def get_mock_preview_payload(raw_path: str, max_lines: int = 100, start_line: int = 1) -> Tuple[int, Dict[str, Any]]:
+    if not raw_path or "\x00" in raw_path:
+        return 400, {"ok": False, "error": "invalid_path"}
+    if not raw_path.startswith("/"):
+        return 400, {"ok": False, "error": "absolute_path_required"}
+    if not raw_path.startswith("/mock/"):
+        return 403, {"ok": False, "error": "path_outside_allowlist"}
+    content = _MOCK_PREVIEW_FILES.get(raw_path) or f"# Mock Preview\n\nPath: {raw_path}\n\nServed from pure in-memory --mock-only fixtures.\n"
+    all_lines = content.splitlines()
+    eff_start = max(1, int(start_line))
+    sliced = all_lines[eff_start - 1 : eff_start - 1 + max(1, min(int(max_lines), 500))]
+    eff_end = (eff_start + len(sliced) - 1) if sliced else 0
+    return 200, {
+        "ok": True, "path": raw_path, "fileUrl": f"file://{raw_path}",
+        "totalLines": len(all_lines), "startLine": eff_start, "endLine": eff_end,
+        "truncated": eff_start > 1 or eff_end < len(all_lines), "content": "\n".join(sliced),
+    }
+
+
+def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    t0 = 1764669600
+    traces_by_code: Dict[str, List[Dict[str, Any]]] = {
+        "m-8k2p": [
+            {
+                "id": "01JEC00000MOCKTRACE0000001",
+                "idempotencyKey": "mock-tr-8k2p-1",
+                "matterId": "01JEC00000MOCKMATTER000001",
+                "actorSource": "human",
+                "kind": "intent",
+                "summary": "Keep ring-buffer producer wait-free while bounding tail latency under 2ms.",
+                "rawRef": None,
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 172800,
+                "occurredAt": t0 - 172800,
+            },
+            {
+                "id": "01JEC00000MOCKTRACE0000002",
+                "idempotencyKey": "mock-tr-8k2p-2",
+                "matterId": "01JEC00000MOCKMATTER000001",
+                "actorSource": "human",
+                "kind": "dead_end",
+                "summary": "Pure busy-spin CAS without yield starved lower-priority reader thread on 4-core target.",
+                "rawRef": "session://sess-dlv-blocked-001#turn=1",
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 86400,
+                "occurredAt": t0 - 86400,
+            },
+            {
+                "id": "01JEC00000MOCKTRACE0000003",
+                "idempotencyKey": "mock-tr-8k2p-3",
+                "matterId": "01JEC00000MOCKMATTER000001",
+                "actorSource": "human",
+                "kind": "progress",
+                "summary": "Switched full-queue fallback to bounded backoff + event pulse; p99 dropped to 0.8ms.",
+                "rawRef": "session://sess-dlv-ready-001#turn=1",
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 3600,
+                "occurredAt": t0 - 3600,
+            },
+        ],
+        "m-4v9n": [],
+        "m-7c3r": [
+            {
+                "id": "01JEC00000MOCKTRACE0000004",
+                "idempotencyKey": "mock-tr-7c3r-1",
+                "matterId": "01JEC00000MOCKMATTER000003",
+                "actorSource": "human",
+                "kind": "blocker",
+                "summary": "Waiting on upstream BSP patch tag before running board regression.",
+                "rawRef": None,
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 72000,
+                "occurredAt": t0 - 72000,
+            },
+        ],
+        "m-2h5w": [
+            {
+                "id": "01JEC00000MOCKTRACE0000005",
+                "idempotencyKey": "mock-tr-2h5w-1",
+                "matterId": "01JEC00000MOCKMATTER000004",
+                "actorSource": "hook",
+                "kind": "context",
+                "summary": "Noticed duplicated TOML multiline array fixtures across two test modules.",
+                "rawRef": None,
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 7200,
+                "occurredAt": t0 - 7200,
+            },
+        ],
+        "m-9d1x": [
+            {
+                "id": "01JEC00000MOCKTRACE0000006",
+                "idempotencyKey": "mock-tr-9d1x-1",
+                "matterId": "01JEC00000MOCKMATTER000005",
+                "actorSource": "human",
+                "kind": "dead_end",
+                "summary": "Third-party CLI framework added 65ms import overhead; stdlib fast-path stays at 30ms.",
+                "rawRef": None,
+                "scopeHint": "/mock/repo",
+                "visibility": "normal",
+                "createdAt": t0 - 200000,
+                "occurredAt": t0 - 200000,
+            },
+        ],
+    }
+    matters: List[Dict[str, Any]] = [
+        {
+            "id": "01JEC00000MOCKMATTER000003",
+            "code": "m-7c3r",
+            "displayTitle": "Verify upstream BSP timer patch release tag",
+            "seedText": "Verify upstream BSP timer patch release tag",
+            "currentBrief": "Check release tag notes and run 4-core timer regression.",
+            "nextAction": "Check upstream BSP timer tag and trigger board regression",
+            "doneWhen": "Board timer jitter stays under 50us across 1000 wake cycles.",
+            "resumePoint": "session://sess-dlv-ready-001#turn=1",
+            "briefLocked": True,
+            "foldedTraceId": None,
+            "statusGate": "active",
+            "outcome": None,
+            "isPinned": False,
+            "isGrounded": True,
+            "visibility": "normal",
+            "wakeCondition": "after:2026-12-01",
+            "scopeHint": "/mock/repo",
+            "scopeLabel": "repo",
+            "repos": ["/mock/repo"],
+            "repoLabels": ["repo"],
+            "category": "Engineering",
+            "projectGroup": "Runtime",
+            "sources": [
+                {"kind": "branch", "label": "repo:feat/bsp-timer", "branch": "feat/bsp-timer", "baseBranch": "main", "liveStatus": "unmerged", "statusLabel": "ahead 3 · a1b2c3d", "previewable": False},
+            ],
+            "linkedSessionCount": 1,
+            "linkedSessions": [
+                {"sessionId": "sess-dlv-ready-001", "agent": "Antigravity", "title": "[dlv-ready-001] Harden BSP timer validation", "updatedDate": "2026-12-02", "turnIndex": 1, "note": "Timer jitter reproduction", "rawRef": "session://sess-dlv-ready-001#turn=1", "resolvable": True},
+            ],
+            "baselineSessions": 0,
+            "createdAt": t0 - 120000,
+            "updatedAt": t0 - 72000,
+            "traceCount": 1,
+            "humanPushes": 1,
+            "deadEndsHit": 0,
+            "totalSessions": 1,
+            "ageDays": 1.4,
+            "idleDays": 0.8,
+            "isStalePin": False,
+            "isWakeDue": True,
+            "hasOpenBlocker": True,
+            "needsMeReason": "wake_due",
+            "latestBlockerSummary": "Waiting on upstream BSP patch tag before running board regression.",
+            "recentDeadEnds": [],
+        },
+        {
+            "id": "01JEC00000MOCKMATTER000001",
+            "code": "m-8k2p",
+            "displayTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+            "seedText": "Stabilize IPC ring-buffer backpressure under burst load",
+            "currentBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+            "nextAction": "Run 10m 4-core soak test and confirm p99 stays under 2ms",
+            "doneWhen": "p99 latency < 2ms with zero lower-priority reader starvation.",
+            "resumePoint": "session://sess-dlv-ready-001#turn=1",
+            "briefLocked": True,
+            "foldedTraceId": "01JEC00000MOCKTRACE0000002",
+            "statusGate": "active",
+            "outcome": None,
+            "isPinned": True,
+            "isGrounded": True,
+            "visibility": "normal",
+            "wakeCondition": None,
+            "scopeHint": "/mock/repo",
+            "scopeLabel": "repo",
+            "repos": ["/mock/repo"],
+            "repoLabels": ["repo"],
+            "category": "Engineering",
+            "projectGroup": "IPC",
+            "sources": [
+                {"kind": "doc", "label": "ipc-backpressure-rfc.md", "path": "/mock/repo/docs/ipc-backpressure-rfc.md", "liveStatus": "present", "statusLabel": "2026-12-02", "previewable": True},
+            ],
+            "linkedSessionCount": 1,
+            "linkedSessions": [
+                {"sessionId": "sess-dlv-ready-001", "agent": "Antigravity", "title": "[dlv-ready-001] Stabilize IPC ring-buffer", "updatedDate": "2026-12-02", "turnIndex": 1, "note": "Backpressure benchmark", "rawRef": "session://sess-dlv-ready-001#turn=1", "resolvable": True},
+            ],
+            "baselineSessions": 0,
+            "createdAt": t0 - 172800,
+            "updatedAt": t0 - 3600,
+            "traceCount": 3,
+            "humanPushes": 3,
+            "deadEndsHit": 1,
+            "totalSessions": 2,
+            "ageDays": 2.0,
+            "idleDays": 0.1,
+            "isStalePin": False,
+            "isWakeDue": False,
+            "hasOpenBlocker": False,
+            "needsMeReason": None,
+            "latestBlockerSummary": None,
+            "recentDeadEnds": [traces_by_code["m-8k2p"][1]],
+        },
+        {
+            "id": "01JEC00000MOCKMATTER000002",
+            "code": "m-4v9n",
+            "displayTitle": "Audit legacy worktree cleanup notes imported from CSV",
+            "seedText": "Audit legacy worktree cleanup notes imported from CSV",
+            "currentBrief": None,
+            "nextAction": "Verify worktree cleanup lock state against current repo",
+            "doneWhen": None,
+            "resumePoint": "lens_data/bounty/sandbox.py",
+            "briefLocked": False,
+            "foldedTraceId": None,
+            "statusGate": "active",
+            "outcome": None,
+            "isPinned": True,
+            "isGrounded": False,
+            "visibility": "local_only",
+            "wakeCondition": None,
+            "scopeHint": "/mock/repo",
+            "scopeLabel": "repo",
+            "repos": ["/mock/repo"],
+            "repoLabels": ["repo"],
+            "category": "Ops",
+            "projectGroup": "Cleanup",
+            "sources": [],
+            "linkedSessionCount": 0,
+            "linkedSessions": [],
+            "baselineSessions": 3,
+            "createdAt": t0 - 259200,
+            "updatedAt": t0 - 90000,
+            "traceCount": 0,
+            "humanPushes": 0,
+            "deadEndsHit": 0,
+            "totalSessions": 3,
+            "ageDays": 3.0,
+            "idleDays": 1.0,
+            "isStalePin": False,
+            "isWakeDue": False,
+            "hasOpenBlocker": False,
+            "needsMeReason": None,
+            "latestBlockerSummary": None,
+            "recentDeadEnds": [],
+        },
+        {
+            "id": "01JEC00000MOCKMATTER000004",
+            "code": "m-2h5w",
+            "displayTitle": "Consolidate TOML multiline array test fixtures",
+            "seedText": "Consolidate TOML multiline array test fixtures",
+            "currentBrief": None,
+            "nextAction": None,
+            "doneWhen": None,
+            "resumePoint": None,
+            "briefLocked": False,
+            "foldedTraceId": None,
+            "statusGate": "proposed",
+            "outcome": None,
+            "isPinned": False,
+            "isGrounded": True,
+            "visibility": "normal",
+            "wakeCondition": None,
+            "scopeHint": "/mock/repo",
+            "scopeLabel": "repo",
+            "repos": ["/mock/repo"],
+            "repoLabels": ["repo"],
+            "category": "Engineering",
+            "projectGroup": "Tooling",
+            "sources": [],
+            "linkedSessionCount": 0,
+            "linkedSessions": [],
+            "baselineSessions": 0,
+            "createdAt": t0 - 7200,
+            "updatedAt": t0 - 7200,
+            "traceCount": 1,
+            "humanPushes": 0,
+            "deadEndsHit": 0,
+            "totalSessions": 1,
+            "ageDays": 0.1,
+            "idleDays": 0.1,
+            "isStalePin": False,
+            "isWakeDue": False,
+            "hasOpenBlocker": False,
+            "needsMeReason": None,
+            "latestBlockerSummary": None,
+            "recentDeadEnds": [],
+        },
+        {
+            "id": "01JEC00000MOCKMATTER000005",
+            "code": "m-9d1x",
+            "displayTitle": "Evaluate external CLI parser dependency for cold-start path",
+            "seedText": "Evaluate external CLI parser dependency for cold-start path",
+            "currentBrief": "Rejected external CLI parser because import cost exceeded 50ms budget.",
+            "nextAction": None,
+            "doneWhen": "Cold-start CLI latency stays < 50ms across all subcommands.",
+            "resumePoint": "lens_data/matter_ledger/cli.py",
+            "briefLocked": True,
+            "foldedTraceId": "01JEC00000MOCKTRACE0000006",
+            "statusGate": "resolved",
+            "outcome": "falsified",
+            "isPinned": False,
+            "isGrounded": True,
+            "visibility": "normal",
+            "wakeCondition": None,
+            "scopeHint": "/mock/repo",
+            "scopeLabel": "repo",
+            "repos": ["/mock/repo"],
+            "repoLabels": ["repo"],
+            "category": "Engineering",
+            "projectGroup": "CLI",
+            "sources": [],
+            "linkedSessionCount": 0,
+            "linkedSessions": [],
+            "baselineSessions": 0,
+            "createdAt": t0 - 240000,
+            "updatedAt": t0 - 200000,
+            "traceCount": 1,
+            "humanPushes": 1,
+            "deadEndsHit": 1,
+            "totalSessions": 1,
+            "ageDays": 2.8,
+            "idleDays": 2.3,
+            "isStalePin": False,
+            "isWakeDue": False,
+            "hasOpenBlocker": False,
+            "needsMeReason": None,
+            "latestBlockerSummary": None,
+            "recentDeadEnds": [],
+        },
+    ]
+    unassigned: List[Dict[str, Any]] = [
+        {
+            "id": "01JEC00000MOCKTRACE0000099",
+            "idempotencyKey": "mock-tr-unassigned-1",
+            "matterId": None,
+            "actorSource": "hook",
+            "kind": "context",
+            "summary": "Measured 31ms cold-start execution from secondary git worktree.",
+            "rawRef": "session://sess-repo-main-001#turn=1",
+            "scopeHint": "/mock/repo",
+            "visibility": "normal",
+            "createdAt": t0 - 1800,
+            "occurredAt": t0 - 1800,
+        }
+    ]
+    return matters, traces_by_code, unassigned
+
+
+def get_mock_matters_payload(mock_state: Optional[str] = None, *, include_resolved: bool = True) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    if state_key == "empty":
+        return {
+            "ok": True,
+            "mockState": state_key,
+            "dbInitialized": True,
+            "categories": [],
+            "summary": {
+                "needsMeCount": 0,
+                "pinnedCount": 0,
+                "maxPinned": 4,
+                "activeCount": 0,
+                "ungroundedCount": 0,
+                "waitingCount": 0,
+                "proposedCount": 0,
+                "resolvedCount": 0,
+                "unassignedTraceCount": 0,
+            },
+            "matters": [],
+            "unassignedTraces": [],
+        }
+    matters, _traces_map, unassigned = _build_mock_matters_catalog()
+    filtered = [copy.deepcopy(m) for m in matters if include_resolved or m["statusGate"] != "resolved"]
+    return {
+        "ok": True,
+        "mockState": state_key,
+        "dbInitialized": True,
+        "categories": ["Engineering", "Ops"],
+        "summary": {
+            "needsMeCount": 1,
+            "pinnedCount": 2,
+            "maxPinned": 4,
+            "activeCount": 2,
+            "ungroundedCount": 1,
+            "waitingCount": 1,
+            "proposedCount": 1,
+            "resolvedCount": 1 if include_resolved else 0,
+            "unassignedTraceCount": len(unassigned),
+        },
+        "matters": filtered,
+        "unassignedTraces": copy.deepcopy(unassigned),
+    }
+
+
+def get_mock_matter_detail_payload(code_or_id: str, mock_state: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
+    state_key = _validate_mock_state(mock_state)
+    if state_key == "empty":
+        return 404, {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code_or_id}"}
+    matters, traces_map, _unassigned = _build_mock_matters_catalog()
+    needle = (code_or_id or "").strip().lower()
+    for item in matters:
+        if item["code"].lower() == needle or item["id"].lower() == needle:
+            traces = copy.deepcopy(traces_map.get(item["code"], []))
+            folded_id = item.get("foldedTraceId")
+            unfolded = sum(1 for tr in traces if not folded_id or tr["id"] > folded_id)
+            return 200, {
+                "ok": True,
+                "mockState": state_key,
+                "matter": copy.deepcopy(item),
+                "traces": traces,
+                "unfoldedCount": unfolded,
+            }
+    return 404, {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code_or_id}"}
+
+
+def get_mock_matters_discover_payload(query: str, mock_state: Optional[str] = None) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    kw = (query or "").strip()
+    if state_key == "empty" or len(kw) < 2:
+        return {"ok": True, "mockState": state_key, "query": kw, "branches": [], "docs": [], "sessions": []}
+    return {
+        "ok": True,
+        "mockState": state_key,
+        "query": kw,
+        "branches": [
+            {"kind": "branch", "label": "repo:feat/ipc-ring-v2", "path": "/mock/repo", "branch": "feat/ipc-ring-v2", "baseBranch": "main", "updatedDate": "2026-12-02", "note": "f1a2b3c · Bounded backoff experiment"},
+        ],
+        "docs": [
+            {"kind": "doc", "label": "ipc-backpressure-rfc.md", "path": "/mock/repo/docs/ipc-backpressure-rfc.md", "updatedDate": "2026-12-02", "note": "~/code/repo/docs/ipc-backpressure-rfc.md"},
+        ],
+        "sessions": [
+            {"sessionId": "sess-repo-main-001", "agent": "Antigravity", "title": "Deterministic repo-hash via realpath", "workspace": "agent-lens", "updatedDate": "2026-12-02", "recommended": True},
+        ],
+    }

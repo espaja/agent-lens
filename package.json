@@ -1,0 +1,8 @@
+{
+  "name": "agent-lens",
+  "private": true,
+  "version": "0.3.0",
+  "scripts": {
+    "release:host": "bash ./scripts/release_host.sh"
+  }
+}

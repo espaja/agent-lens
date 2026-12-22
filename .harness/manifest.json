@@ -1,0 +1,18 @@
+{
+  "protected_paths": [
+    ".agents/hooks.json",
+    ".harness/manifest.json",
+    ".harness/sgconfig.yml",
+    ".harness/rules",
+    ".harness/pre_tool_guard.py",
+    ".harness/stage1_hook.sh",
+    ".harness/merge_gate.sh",
+    ".harness/ui_smoke_probe.py",
+    ".harness/oracle4_browser_e2e.py",
+    ".harness/verify_loop_e2e.sh",
+    "tests/"
+  ],
+  "spike_smoke_cmd": "python3 .harness/ui_smoke_probe.py",
+  "fast_gate_cmd": "python3 -B -m compileall -q lens_data tests .harness && ast-grep scan -c .harness/sgconfig.yml && (out=$(npm --prefix web exec -- tsc -p web/tsconfig.app.json --noEmit --pretty false 2>&1 && npm --prefix web exec -- tsc -p web/tsconfig.node.json --noEmit --pretty false 2>&1); rc=$?; if [ -n \"$out\" ]; then printf '%s\\n' \"$out\" | awk 'NR<=40{print} END{if(NR>40) printf(\"... (%d more lines truncated)\\n\", NR-40)}'; fi; exit $rc)",
+  "merge_gate_cmd": "./.harness/merge_gate.sh"
+}
