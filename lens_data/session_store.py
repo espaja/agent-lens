@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .audit import run_audit
@@ -112,6 +113,9 @@ _NOISE_LINE_PREFIXES = ("Created At:", "Completed At:", "Command exited with cod
 _DIAG_PRIORITY = {"none": 0, "benign": 1, "permission": 2, "timeout": 3, "error": 4}
 
 _WORKTREE_DIFF_CACHE: Dict[Tuple[str, str, str, int], Optional[Dict[str, Any]]] = {}
+_WORKTREE_DIFF_CACHE_LOCK = threading.Lock()
+_MAX_WORKTREE_DIFF_CACHE = 512
+_WORKTREE_DIFF_MAX_WORKERS = 4
 _TRANSCRIPT_SIGNAL_CACHE: Dict[str, Tuple[int, int, str, Dict[str, Any]]] = {}
 _STORE_CACHE_LOCK = threading.Lock()
 _PARSED_TRANSCRIPT_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
@@ -592,26 +596,37 @@ def _resolve_worktree_main_repo(cand: pathlib.Path, max_ascend: int = 6) -> Opti
     return None
 
 
-def _precompute_ws_entries(workspaces: Sequence[WorkspaceNode]) -> List[Tuple[WorkspaceNode, str, str]]:
+def _cached_realpath(raw_path: str, cache: Optional[Dict[str, str]] = None) -> str:
+    if cache is not None:
+        hit = cache.get(raw_path)
+        if hit is not None:
+            return hit
+        try:
+            val = os.path.realpath(raw_path)
+        except OSError:
+            val = raw_path
+        cache[raw_path] = val
+        return val
+    try:
+        return os.path.realpath(raw_path)
+    except OSError:
+        return raw_path
+
+
+def _precompute_ws_entries(workspaces: Sequence[WorkspaceNode], realpath_cache: Optional[Dict[str, str]] = None) -> List[Tuple[WorkspaceNode, str, str]]:
     out = []
     for ws in workspaces:
         wr = ws["fullPath"].rstrip("/")
-        try:
-            wreal = os.path.realpath(wr).rstrip("/")
-        except OSError:
-            wreal = wr
+        wreal = _cached_realpath(wr, realpath_cache).rstrip("/")
         out.append((ws, wr, wreal))
     return out
 
 
-def _best_prefix_ws(paths: Sequence[pathlib.Path], ws_entries: Sequence[Tuple[WorkspaceNode, str, str]]) -> Optional[WorkspaceNode]:
+def _best_prefix_ws(paths: Sequence[pathlib.Path], ws_entries: Sequence[Tuple[WorkspaceNode, str, str]], realpath_cache: Optional[Dict[str, str]] = None) -> Optional[WorkspaceNode]:
     best, best_len = None, -1
     for p in paths:
         cr = str(p).rstrip("/")
-        try:
-            creal = os.path.realpath(cr).rstrip("/")
-        except OSError:
-            creal = cr
+        creal = _cached_realpath(cr, realpath_cache).rstrip("/")
         for ws, wr, wreal in ws_entries:
             for cs, ws_s in ((cr, wr), (creal, wreal)):
                 if ws_s and (cs == ws_s or cs.startswith(ws_s + "/")) and len(ws_s) > best_len:
@@ -619,13 +634,13 @@ def _best_prefix_ws(paths: Sequence[pathlib.Path], ws_entries: Sequence[Tuple[Wo
     return best
 
 
-def _match_workspace(uri_or_paths: Sequence[str], workspaces: Sequence[WorkspaceNode], _ws_entries: Optional[Sequence[Tuple[WorkspaceNode, str, str]]] = None) -> Tuple[Optional[WorkspaceNode], str, str]:
+def _match_workspace(uri_or_paths: Sequence[str], workspaces: Sequence[WorkspaceNode], _ws_entries: Optional[Sequence[Tuple[WorkspaceNode, str, str]]] = None, realpath_cache: Optional[Dict[str, str]] = None) -> Tuple[Optional[WorkspaceNode], str, str]:
     cands = [p for raw in uri_or_paths if (p := uri_to_path(raw)) is not None]
-    ws_entries = _ws_entries if _ws_entries is not None else _precompute_ws_entries(workspaces)
-    if (best := _best_prefix_ws(cands, ws_entries)) is not None:
+    ws_entries = _ws_entries if _ws_entries is not None else _precompute_ws_entries(workspaces, realpath_cache)
+    if (best := _best_prefix_ws(cands, ws_entries, realpath_cache)) is not None:
         return best, best["id"], best.get("label") or best["id"]
     wt_mains = [mr for c in cands if (mr := _resolve_worktree_main_repo(c)) is not None]
-    if (best := _best_prefix_ws(wt_mains, ws_entries)) is not None:
+    if (best := _best_prefix_ws(wt_mains, ws_entries, realpath_cache)) is not None:
         return best, best["id"], best.get("label") or best["id"]
     for cand in cands:
         try:
@@ -2701,26 +2716,67 @@ def _read_ledger_gate_runs_ro(eff_home: pathlib.Path, repo_hash: str, bounty_id:
     return _query_ledger_ro(eff_home, "SELECT * FROM gate_runs WHERE repo_hash = ? AND bounty_id = ? ORDER BY run_id ASC", (repo_hash, bounty_id))
 
 
+def _read_ledger_gate_runs_batch_ro(eff_home: pathlib.Path, keys: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+    unique_keys = list(dict.fromkeys((str(rh).strip(), str(bid).strip()) for rh, bid in keys if str(rh).strip() and str(bid).strip()))
+    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {k: [] for k in unique_keys}
+    if not unique_keys:
+        return grouped
+    db_path = eff_home / "ledger.db"
+    try:
+        if not db_path.is_file():
+            return grouped
+    except OSError:
+        return grouped
+    by_repo: Dict[str, List[str]] = {}
+    for rh, bid in unique_keys:
+        by_repo.setdefault(rh, []).append(bid)
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=5000;")
+        chunk_size = 400
+        for rh, bids in by_repo.items():
+            for i in range(0, len(bids), chunk_size):
+                chunk = bids[i : i + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                sql = f"SELECT * FROM gate_runs WHERE repo_hash = ? AND bounty_id IN ({placeholders}) ORDER BY run_id ASC"
+                for r in con.execute(sql, (rh, *chunk)).fetchall():
+                    row_dict = dict(r)
+                    k = (rh, str(row_dict.get("bounty_id") or "").strip())
+                    if k in grouped:
+                        grouped[k].append(row_dict)
+        return grouped
+    except (sqlite3.Error, OSError):
+        return grouped
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                con = None
+
+
 def _read_all_ledger_bounties_ro(eff_home: pathlib.Path, repo_hash: Optional[str] = None) -> List[Dict[str, Any]]:
     if repo_hash:
         return _query_ledger_ro(eff_home, "SELECT * FROM bounties WHERE repo_hash = ? ORDER BY updated_at DESC, created_at DESC, id ASC", (repo_hash,))
     return _query_ledger_ro(eff_home, "SELECT * FROM bounties ORDER BY updated_at DESC, created_at DESC, id ASC")
 
 
-def _discover_bounty_worktree_workspaces(eff_home: pathlib.Path, repo_hash: str, home_dir: pathlib.Path, existing: Sequence[WorkspaceNode]) -> List[WorkspaceNode]:
+def _discover_bounty_worktree_workspaces(eff_home: pathlib.Path, repo_hash: str, home_dir: pathlib.Path, existing: Sequence[WorkspaceNode], realpath_cache: Optional[Dict[str, str]] = None) -> List[WorkspaceNode]:
     wt_root = eff_home / "worktrees" / repo_hash
     try:
         entries = sorted(wt_root.iterdir(), key=lambda p: p.name) if wt_root.is_dir() else []
     except OSError:
         return []
-    seen_real = {os.path.realpath(ws["fullPath"]) for ws in existing if ws.get("fullPath")}
+    seen_real = {_cached_realpath(ws["fullPath"], realpath_cache) for ws in existing if ws.get("fullPath")}
     used_ids = {ws["id"] for ws in existing}
     out = []
     for e in entries:
         if e.name.startswith("."):
             continue
         try:
-            if not e.is_dir() or (rwt := os.path.realpath(str(e))) in seen_real:
+            if not e.is_dir() or (rwt := _cached_realpath(str(e), realpath_cache)) in seen_real:
                 continue
         except OSError:
             continue
@@ -2745,8 +2801,40 @@ def _norm_realpath(raw_path: str) -> str:
     return n.casefold() if sys.platform == "darwin" else n
 
 
-def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    bid, base_c, head_c = str(brow.get("id") or "").strip(), str(brow.get("base_commit") or "").strip(), str(brow.get("head_commit") or "").strip()
+def _cached_norm_realpath(raw_path: str, cache: Optional[Dict[str, str]] = None) -> str:
+    t = str(raw_path or "").strip()
+    if not t:
+        return ""
+    r = _cached_realpath(t, cache)
+    n = r.replace("\\", "/").rstrip("/")
+    return n.casefold() if sys.platform == "darwin" else n
+
+
+def _iter_path_prefixes(norm_path: str) -> Iterable[str]:
+    cur = norm_path
+    while cur:
+        yield cur
+        slash = cur.rfind("/")
+        if slash <= 0:
+            break
+        cur = cur[:slash]
+
+
+def _build_ledger_bounty_index(ledger_bounties: Sequence[Mapping[str, Any]], realpath_cache: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, List[Tuple[int, Mapping[str, Any]]]]]:
+    by_session_id: Dict[str, List[Tuple[int, Mapping[str, Any]]]] = {}
+    by_worktree_path: Dict[str, List[Tuple[int, Mapping[str, Any]]]] = {}
+    for idx, brow in enumerate(ledger_bounties):
+        bsid = str(brow.get("session_id") or "").strip()
+        if bsid:
+            by_session_id.setdefault(bsid, []).append((idx, brow))
+        wt_n = _cached_norm_realpath(str(brow.get("worktree_path") or ""), realpath_cache)
+        if wt_n:
+            by_worktree_path.setdefault(wt_n, []).append((idx, brow))
+    return {"by_session_id": by_session_id, "by_worktree_path": by_worktree_path}
+
+
+def _worktree_diff_cache_key(brow: Mapping[str, Any]) -> Optional[Tuple[Tuple[str, str, str, int], List[str]]]:
+    base_c, head_c = str(brow.get("base_commit") or "").strip(), str(brow.get("head_commit") or "").strip()
     if not base_c:
         return None
     wt_p = pathlib.Path(s) if (s := str(brow.get("worktree_path") or "").strip()) else None
@@ -2761,16 +2849,34 @@ def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[
         git_dir = None
     if git_dir is None:
         return None
-    ck = (str(git_dir), base_c, head_c, mtime_ns)
-    if ck in _WORKTREE_DIFF_CACHE:
-        return dict(_WORKTREE_DIFF_CACHE[ck]) if _WORKTREE_DIFF_CACHE[ck] is not None else None  # type: ignore[arg-type]
+    return (str(git_dir), base_c, head_c, mtime_ns), diff_args
+
+
+def _store_worktree_diff_cache(ck: Tuple[str, str, str, int], val: Optional[Dict[str, Any]]) -> None:
+    with _WORKTREE_DIFF_CACHE_LOCK:
+        if ck not in _WORKTREE_DIFF_CACHE:
+            while len(_WORKTREE_DIFF_CACHE) >= _MAX_WORKTREE_DIFF_CACHE and _WORKTREE_DIFF_CACHE:
+                _WORKTREE_DIFF_CACHE.pop(next(iter(_WORKTREE_DIFF_CACHE)))
+        _WORKTREE_DIFF_CACHE[ck] = val
+
+
+def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    bid = str(brow.get("id") or "").strip()
+    key_info = _worktree_diff_cache_key(brow)
+    if key_info is None:
+        return None
+    ck, diff_args = key_info
+    with _WORKTREE_DIFF_CACHE_LOCK:
+        if ck in _WORKTREE_DIFF_CACHE:
+            cached = _WORKTREE_DIFF_CACHE[ck]
+            return dict(cached) if cached is not None else None
     try:
         proc = subprocess.run(diff_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0)
     except (OSError, subprocess.TimeoutExpired):
-        _WORKTREE_DIFF_CACHE[ck] = None
+        _store_worktree_diff_cache(ck, None)
         return None
     if proc.returncode != 0:
-        _WORKTREE_DIFF_CACHE[ck] = None
+        _store_worktree_diff_cache(ck, None)
         return None
     fc = ta = td = 0
     for ln in proc.stdout.splitlines():
@@ -2779,8 +2885,38 @@ def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[
             ta += int(p[0]) if p[0].isdigit() else 0
             td += int(p[1]) if p[1].isdigit() else 0
     obj = {"bountyId": bid, "filesChanged": fc, "totalAdditions": ta, "totalDeletions": td, "truncated": False}
-    _WORKTREE_DIFF_CACHE[ck] = obj
+    _store_worktree_diff_cache(ck, obj)
     return dict(obj)
+
+
+def _prefetch_worktree_diffs_ro(bounties: Sequence[Mapping[str, Any]], max_workers: int = _WORKTREE_DIFF_MAX_WORKERS) -> None:
+    if not bounties:
+        return
+    cold: List[Mapping[str, Any]] = []
+    seen_keys: Set[Tuple[str, str, str, int]] = set()
+    for brow in bounties:
+        key_info = _worktree_diff_cache_key(brow)
+        if key_info is None:
+            continue
+        ck = key_info[0]
+        if ck in seen_keys:
+            continue
+        seen_keys.add(ck)
+        with _WORKTREE_DIFF_CACHE_LOCK:
+            if ck in _WORKTREE_DIFF_CACHE:
+                continue
+        cold.append(brow)
+    if not cold:
+        return
+    if len(cold) == 1 or max_workers <= 1:
+        for brow in cold:
+            _compute_worktree_diff_summary_ro(brow)
+        return
+    workers = max(1, min(int(max_workers), len(cold)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_compute_worktree_diff_summary_ro, brow) for brow in cold]
+        for fut in futs:
+            fut.result()
 
 
 def _is_exec_strike_run(gr: Mapping[str, Any]) -> bool:
@@ -2855,17 +2991,43 @@ def _build_human_outcome(status: str, anomaly_severity: str, *, last_turn_has_er
     return {"kind": "error", "label": "Ended with error"} if (anomaly_severity == "danger" or last_turn_has_error) else {"kind": "idle", "label": "Completed"}
 
 
-def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequence[str], session_start_ts: Optional[float], session_end_ts: Optional[float], ledger_bounties: Sequence[Mapping[str, Any]], eff_home: Optional[pathlib.Path]) -> Optional[Tuple[Mapping[str, Any], List[Dict[str, Any]]]]:
+def _join_session_to_ledger(
+    summary: Mapping[str, Any],
+    candidate_paths: Sequence[str],
+    session_start_ts: Optional[float],
+    session_end_ts: Optional[float],
+    ledger_bounties: Sequence[Mapping[str, Any]],
+    eff_home: Optional[pathlib.Path],
+    *,
+    bounty_index: Optional[Mapping[str, Mapping[str, Sequence[Tuple[int, Mapping[str, Any]]]]]] = None,
+    gate_runs_by_key: Optional[Mapping[Tuple[str, str], Sequence[Mapping[str, Any]]]] = None,
+    realpath_cache: Optional[Dict[str, str]] = None,
+) -> Optional[Tuple[Mapping[str, Any], List[Dict[str, Any]]]]:
     if not ledger_bounties:
         return None
     sid = str(summary.get("id") or "").strip()
-    norm_cands = {_norm_realpath(p) for p in candidate_paths if p} - {""}
-    matched = []
-    for brow in ledger_bounties:
-        wt_n, bsid = _norm_realpath(str(brow.get("worktree_path") or "")), str(brow.get("session_id") or "").strip()
-        exp = bool(sid and bsid and sid == bsid)
-        if exp or (wt_n and any(c == wt_n or c.startswith(wt_n + "/") for c in norm_cands)):
-            matched.append((exp, brow))
+    norm_cands = {_cached_norm_realpath(p, realpath_cache) for p in dict.fromkeys(candidate_paths) if p} - {""}
+    matched: List[Tuple[bool, Mapping[str, Any]]] = []
+    if bounty_index is not None:
+        matched_by_idx: Dict[int, Tuple[bool, Mapping[str, Any]]] = {}
+        by_sid = bounty_index.get("by_session_id") or {}
+        by_wt = bounty_index.get("by_worktree_path") or {}
+        if sid and sid in by_sid:
+            for idx, brow in by_sid[sid]:
+                matched_by_idx[idx] = (True, brow)
+        for c in norm_cands:
+            for prefix in _iter_path_prefixes(c):
+                if prefix in by_wt:
+                    for idx, brow in by_wt[prefix]:
+                        if idx not in matched_by_idx:
+                            matched_by_idx[idx] = (False, brow)
+        matched = [matched_by_idx[idx] for idx in sorted(matched_by_idx)]
+    else:
+        for brow in ledger_bounties:
+            wt_n, bsid = _cached_norm_realpath(str(brow.get("worktree_path") or ""), realpath_cache), str(brow.get("session_id") or "").strip()
+            exp = bool(sid and bsid and sid == bsid)
+            if exp or (wt_n and any(c == wt_n or c.startswith(wt_n + "/") for c in norm_cands)):
+                matched.append((exp, brow))
     if not matched:
         return None
     s_end = session_end_ts if (session_end_ts and session_end_ts > 0) else None
@@ -2875,7 +3037,16 @@ def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequenc
 
     for exp, brow in matched:
         bid, rh = str(brow.get("id") or "").strip(), str(brow.get("repo_hash") or "").strip()
-        exec_runs = [gr for gr in (_read_ledger_gate_runs_ro(eff_home, rh, bid) if (eff_home and rh and bid) else ()) if _is_exec_strike_run(gr)]
+        if rh and bid:
+            if gate_runs_by_key is not None and (rh, bid) in gate_runs_by_key:
+                raw_runs = gate_runs_by_key[(rh, bid)]
+            elif eff_home:
+                raw_runs = _read_ledger_gate_runs_ro(eff_home, rh, bid)
+            else:
+                raw_runs = ()
+        else:
+            raw_runs = ()
+        exec_runs = [gr for gr in raw_runs if _is_exec_strike_run(gr)]
         m_runs = []
         if s_start is not None and s_end is not None:
             for gr in exec_runs:
@@ -2899,19 +3070,49 @@ def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequenc
     return None
 
 
-def _apply_ledger_outcome(target: Dict[str, Any], *, row_meta: Optional[Mapping[str, Any]], ws_hints: Sequence[str], matched_ws: Optional[WorkspaceNode], start_ts: Optional[float], ledger_bounties: Sequence[Mapping[str, Any]], eff_home: Optional[pathlib.Path], direct_edits: int, subagent_edits: int, last_turn_err: bool, unres_cat: str) -> None:
-    cands = [str(up) for u in ((row_meta or {}).get("workspace_uris") or ()) if (up := uri_to_path(u)) is not None] + [h for h in ws_hints if h]
+def _apply_ledger_outcome(
+    target: Dict[str, Any],
+    *,
+    row_meta: Optional[Mapping[str, Any]],
+    ws_hints: Sequence[str],
+    matched_ws: Optional[WorkspaceNode],
+    start_ts: Optional[float],
+    ledger_bounties: Sequence[Mapping[str, Any]],
+    eff_home: Optional[pathlib.Path],
+    direct_edits: int,
+    subagent_edits: int,
+    last_turn_err: bool,
+    unres_cat: str,
+    bounty_index: Optional[Mapping[str, Mapping[str, Sequence[Tuple[int, Mapping[str, Any]]]]]] = None,
+    gate_runs_by_key: Optional[Mapping[Tuple[str, str], Sequence[Mapping[str, Any]]]] = None,
+    realpath_cache: Optional[Dict[str, str]] = None,
+    pending_diffs: Optional[List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]]] = None,
+) -> None:
+    raw_cands = [str(up) for u in ((row_meta or {}).get("workspace_uris") or ()) if (up := uri_to_path(u)) is not None] + [h for h in ws_hints if h]
     if matched_ws is not None and matched_ws.get("domain") == "Bounty Worktree":
-        cands.append(str(matched_ws.get("fullPath") or ""))
+        raw_cands.append(str(matched_ws.get("fullPath") or ""))
+    cands = list(dict.fromkeys(p for p in raw_cands if p))
     end_ts = parse_iso_timestamp(target.get("lastModifiedIso"))
-    joined = _join_session_to_ledger(target, cands, start_ts if isinstance(start_ts, (int, float)) else end_ts, end_ts, ledger_bounties, eff_home)
+    joined = _join_session_to_ledger(
+        target,
+        cands,
+        start_ts if isinstance(start_ts, (int, float)) else end_ts,
+        end_ts,
+        ledger_bounties,
+        eff_home,
+        bounty_index=bounty_index,
+        gate_runs_by_key=gate_runs_by_key,
+        realpath_cache=realpath_cache,
+    )
     if joined is not None:
         brow, mruns = joined
         bo = _build_bounty_outcome(brow, mruns, session_status=str(target.get("status") or ""))
         target.update({"outcome": bo, "bountyObjective": str(brow.get("objective") or brow.get("title") or "").strip()[:140], "attemptStrike": int(bo.get("strike") or 0), "attemptMaxStrikes": int(bo.get("maxStrikes") or brow.get("max_strikes") or 2)})
         if not target.get("linkedCardId") and brow.get("id"):
             target["linkedCardId"] = str(brow["id"])
-        if (wd := _annotate_worktree_diff_attribution(_compute_worktree_diff_summary_ro(brow), session_direct_edits=direct_edits, subagent_edits=subagent_edits)) is not None:
+        if pending_diffs is not None:
+            pending_diffs.append((target, brow, direct_edits, subagent_edits))
+        elif (wd := _annotate_worktree_diff_attribution(_compute_worktree_diff_summary_ro(brow), session_direct_edits=direct_edits, subagent_edits=subagent_edits)) is not None:
             target["worktreeDiffSummary"] = wd
     elif target.get("sessionKind") == "bounty_exec":
         target["outcome"] = {"kind": "unlinked", "label": "Unlinked"}
@@ -2919,9 +3120,21 @@ def _apply_ledger_outcome(target: Dict[str, Any], *, row_meta: Optional[Mapping[
         target["outcome"] = _build_human_outcome(str(target.get("status") or "idle"), str(target.get("anomalySeverity") or "none"), last_turn_has_error=last_turn_err, issue_category=unres_cat)
 
 
-def _build_synthetic_bounty_summary(brow: Mapping[str, Any], gate_runs: Sequence[Mapping[str, Any]], workspaces: Sequence[WorkspaceNode]) -> Tuple[float, SessionSummary, Optional[WorkspaceNode]]:
+def _build_synthetic_bounty_summary(
+    brow: Mapping[str, Any],
+    gate_runs: Sequence[Mapping[str, Any]],
+    workspaces: Sequence[WorkspaceNode],
+    *,
+    gate_runs_by_key: Optional[Mapping[Tuple[str, str], Sequence[Mapping[str, Any]]]] = None,
+    _ws_entries: Optional[Sequence[Tuple[WorkspaceNode, str, str]]] = None,
+    realpath_cache: Optional[Dict[str, str]] = None,
+) -> Tuple[float, SessionSummary, Optional[WorkspaceNode]]:
     bid, wt_s, st_raw = str(brow.get("id") or "").strip(), str(brow.get("worktree_path") or "").strip(), str(brow.get("status") or "").upper()
-    ws_obj, ws_id, ws_lbl = _match_workspace([wt_s] if wt_s else [], workspaces)
+    if not gate_runs and gate_runs_by_key is not None:
+        brh = str(brow.get("repo_hash") or "").strip()
+        if brh and bid and (brh, bid) in gate_runs_by_key:
+            gate_runs = gate_runs_by_key[(brh, bid)]
+    ws_obj, ws_id, ws_lbl = _match_workspace([wt_s] if wt_s else [], workspaces, _ws_entries=_ws_entries, realpath_cache=realpath_cache)
     if ws_obj is None and not wt_s:
         ws_lbl = f"Bounty · {bid}"
     is_run = st_raw in ("PENDING", "RUNNING")
@@ -3127,12 +3340,12 @@ class SessionStore:
                 extra[sdir.name] = built
         return extra
 
-    def _build_session_index(self, workspaces: Sequence[WorkspaceNode], include_system: bool = False) -> Tuple[bool, List[str], List[SessionSummary], Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]], int]:
+    def _build_session_index(self, workspaces: Sequence[WorkspaceNode], include_system: bool = False, *, _ws_entries: Optional[Sequence[Tuple[WorkspaceNode, str, str]]] = None, realpath_cache: Optional[Dict[str, str]] = None) -> Tuple[bool, List[str], List[SessionSummary], Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]], int]:
         broots_p = self._discover_brain_roots()
         db_conn, rows_by_id = self._query_db_rows()
         rows_by_id.update(self._scan_fs_brain_rows(set(rows_by_id), broots_p))
         root_ids, children_by_root = _group_root_children(rows_by_id)
-        ws_by_id, ws_entries = {ws["id"]: ws for ws in workspaces}, _precompute_ws_entries(workspaces)
+        ws_by_id, ws_entries = {ws["id"]: ws for ws in workspaces}, (_ws_entries if _ws_entries is not None else _precompute_ws_entries(workspaces, realpath_cache))
         for ws in workspaces:
             ws["sessionCount"] = ws["runningSessionCount"] = 0
 
@@ -3188,7 +3401,24 @@ class SessionStore:
         cand = resolve_agent_lens_home(None) if (os.environ.get("AGENT_LENS_HOME", "").strip() or self.home_dir.resolve() == pathlib.Path.home().resolve()) else (self.home_dir / ".local" / "share" / "agent-lens").resolve()
         return (None, cand, _read_all_ledger_bounties_ro(cand)) if (cand / "ledger.db").is_file() else (None, None, [])
 
-    def _enrich_summary_signals(self, summary: SessionSummary, matched_ws: Optional[WorkspaceNode], global_items: Sequence[GlobalItem], audit_findings: Sequence[Dict[str, Any]], *, workspaces: Sequence[WorkspaceNode] = (), row_meta: Optional[Mapping[str, Any]] = None, children: Sequence[Mapping[str, Any]] = (), ledger_bounties: Sequence[Mapping[str, Any]] = (), eff_lens_home: Optional[pathlib.Path] = None) -> SessionSummary:
+    def _enrich_summary_signals(
+        self,
+        summary: SessionSummary,
+        matched_ws: Optional[WorkspaceNode],
+        global_items: Sequence[GlobalItem],
+        audit_findings: Sequence[Dict[str, Any]],
+        *,
+        workspaces: Sequence[WorkspaceNode] = (),
+        row_meta: Optional[Mapping[str, Any]] = None,
+        children: Sequence[Mapping[str, Any]] = (),
+        ledger_bounties: Sequence[Mapping[str, Any]] = (),
+        eff_lens_home: Optional[pathlib.Path] = None,
+        bounty_index: Optional[Mapping[str, Mapping[str, Sequence[Tuple[int, Mapping[str, Any]]]]]] = None,
+        gate_runs_by_key: Optional[Mapping[Tuple[str, str], Sequence[Mapping[str, Any]]]] = None,
+        realpath_cache: Optional[Dict[str, str]] = None,
+        pending_diffs: Optional[List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]]] = None,
+        _ws_entries: Optional[Sequence[Tuple[WorkspaceNode, str, str]]] = None,
+    ) -> SessionSummary:
         if summary.get("sourceApp") in ("bounty-ledger", "codex", "claude", "pi"):
             return dict(summary)
         sdir = self._find_brain_dir(summary["id"], summary["sourceApp"])
@@ -3214,7 +3444,7 @@ class SessionStore:
                 if matched_ws is None and workspaces:
                     c_hints = list(dict.fromkeys([*(metrics.get("workspaceHints") or []), *(metrics.get("toolPathHints") or [])]))
                     if c_hints:
-                        rws, rwid, rwlbl = _match_workspace(c_hints, workspaces)
+                        rws, rwid, rwlbl = _match_workspace(c_hints, workspaces, _ws_entries=_ws_entries)
                         if rws is not None:
                             rec_ws_tuple = (rws, rwid, rwlbl)
                             if _find_duplicate_skill_slugs(rws, global_items) or _find_workspace_scoped_findings(rws, audit_findings):
@@ -3225,7 +3455,7 @@ class SessionStore:
                 if eff_ws is None and workspaces:
                     p_hints = list(dict.fromkeys([*(parsed.get("workspaceHints") or []), *(parsed.get("toolPathHints") or [])]))
                     if p_hints:
-                        rws, rwid, rwlbl = _match_workspace(p_hints, workspaces)
+                        rws, rwid, rwlbl = _match_workspace(p_hints, workspaces, _ws_entries=_ws_entries)
                         if rws is not None:
                             eff_ws = rws
                             rec_ws_tuple = (rws, rwid, rwlbl)
@@ -3257,7 +3487,7 @@ class SessionStore:
         rec_hints = list(dict.fromkeys([*ws_hints, *(h for h in metrics["toolPathHints"] if isinstance(h, str) and h)]))
         if matched_ws is None and workspaces:
             if rec_ws_tuple is None and rec_hints:
-                rws, rwid, rwlbl = _match_workspace(rec_hints, workspaces)
+                rws, rwid, rwlbl = _match_workspace(rec_hints, workspaces, _ws_entries=_ws_entries)
                 if rws is not None:
                     rec_ws_tuple = (rws, rwid, rwlbl)
             if rec_ws_tuple is not None:
@@ -3271,7 +3501,23 @@ class SessionStore:
                 if (mw := _CONTROL_PLANE_WORKTREE_URI_RE.search(h.replace("\\", "/"))):
                     enr["linkedCardId"] = mw.group(1)
                     break
-        _apply_ledger_outcome(enr, row_meta=row_meta, ws_hints=ws_hints, matched_ws=matched_ws, start_ts=metrics.get("firstTs"), ledger_bounties=ledger_bounties, eff_home=eff_lens_home, direct_edits=int(metrics["directEditCount"]), subagent_edits=0, last_turn_err=bool(metrics["lastTurnErr"]), unres_cat=str(metrics["unresolvedCategory"]))
+        _apply_ledger_outcome(
+            enr,
+            row_meta=row_meta,
+            ws_hints=ws_hints,
+            matched_ws=matched_ws,
+            start_ts=metrics.get("firstTs"),
+            ledger_bounties=ledger_bounties,
+            eff_home=eff_lens_home,
+            direct_edits=int(metrics["directEditCount"]),
+            subagent_edits=0,
+            last_turn_err=bool(metrics["lastTurnErr"]),
+            unres_cat=str(metrics["unresolvedCategory"]),
+            bounty_index=bounty_index,
+            gate_runs_by_key=gate_runs_by_key,
+            realpath_cache=realpath_cache,
+            pending_diffs=pending_diffs,
+        )
         return enr
 
     def find_bounty_exec_sessions(self) -> Dict[str, Dict[str, Any]]:
@@ -3406,25 +3652,43 @@ class SessionStore:
         workspaces = list(user_ws)
         bctx, eff_home, ledger_bounties = self._resolve_ledger_home_and_bounties(repo_path, agent_lens_home)
         def_rh = bctx[1] if bctx else ""
+        realpath_cache: Dict[str, str] = {}
+        bounty_index = _build_ledger_bounty_index(ledger_bounties, realpath_cache) if ledger_bounties else None
+        gate_runs_by_key: Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]] = None
+        if eff_home is not None and ledger_bounties:
+            gr_keys = [
+                (brh, bid)
+                for brow in ledger_bounties
+                if (bid := str(brow.get("id") or "").strip())
+                and (brh := str(brow.get("repo_hash") or def_rh).strip())
+            ]
+            gate_runs_by_key = _read_ledger_gate_runs_batch_ro(eff_home, gr_keys)
 
         if eff_home is not None and include_system:
             for rh in dict.fromkeys([*([def_rh] if def_rh else []), *(str(b.get("repo_hash") or "").strip() for b in ledger_bounties if str(b.get("repo_hash") or "").strip())]):
-                workspaces.extend(_discover_bounty_worktree_workspaces(eff_home, rh, self.home_dir, workspaces))
+                workspaces.extend(_discover_bounty_worktree_workspaces(eff_home, rh, self.home_dir, workspaces, realpath_cache))
 
-        db_conn, broots, sessions, rows_by_id, ch_by_root, hidden = self._build_session_index(workspaces, include_system=include_system)
+        ws_entries = _precompute_ws_entries(workspaces, realpath_cache)
+        db_conn, broots, sessions, rows_by_id, ch_by_root, hidden = self._build_session_index(workspaces, include_system=include_system, _ws_entries=ws_entries, realpath_cache=realpath_cache)
         if eff_home is not None and include_system and ledger_bounties:
             cov_bids, ex_ids, added = {s["linkedCardId"] for s in sessions if s.get("linkedCardId")}, {s["id"] for s in sessions}, False
+            uncovered_bounties: List[Tuple[Mapping[str, Any], str, str, str]] = []
             for brow in ledger_bounties:
                 if not (bid := str(brow.get("id") or "").strip()) or bid in cov_bids or (sid := f"bounty-run-{bid}") in ex_ids:
                     continue
                 brh = str(brow.get("repo_hash") or def_rh).strip()
-                _, ssum, ws_obj = _build_synthetic_bounty_summary(brow, _read_ledger_gate_runs_ro(eff_home, brh, bid) if brh else [], workspaces)
-                if ws_obj is not None and ws_obj.get("domain") == "Bounty Worktree":
-                    ws_obj["sessionCount"] += 1
-                    ws_obj["runningSessionCount"] += 1 if ssum["status"] == "running" else 0
-                sessions.append(ssum)
+                uncovered_bounties.append((brow, bid, sid, brh))
                 ex_ids.add(sid)
-                added = True
+            if uncovered_bounties:
+                _prefetch_worktree_diffs_ro([b for b, _, _, _ in uncovered_bounties])
+                for brow, bid, sid, brh in uncovered_bounties:
+                    b_runs = gate_runs_by_key.get((brh, bid), []) if (gate_runs_by_key is not None and brh) else []
+                    _, ssum, ws_obj = _build_synthetic_bounty_summary(brow, b_runs, workspaces, gate_runs_by_key=gate_runs_by_key, _ws_entries=ws_entries, realpath_cache=realpath_cache)
+                    if ws_obj is not None and ws_obj.get("domain") == "Bounty Worktree":
+                        ws_obj["sessionCount"] += 1
+                        ws_obj["runningSessionCount"] += 1 if ssum["status"] == "running" else 0
+                    sessions.append(ssum)
+                    added = True
             if added:
                 sessions.sort(key=lambda s: (1 if s["status"] == "running" else 0, parse_iso_timestamp(s["lastModifiedIso"]) or 0.0), reverse=True)
 
@@ -3473,7 +3737,31 @@ class SessionStore:
                     extra_b += 1
 
         ws_by_id = {ws["id"]: ws for ws in workspaces}
-        enriched = [self._enrich_summary_signals(s, ws_by_id.get(s["workspaceId"]), gb["items"], audit_f, workspaces=workspaces, row_meta=rows_by_id.get(s["id"]), children=ch_by_root.get(s["id"], ()), ledger_bounties=ledger_bounties, eff_lens_home=eff_home) for s in selected]
+        pending_diffs: List[Tuple[Dict[str, Any], Mapping[str, Any], int, int]] = []
+        enriched = [
+            self._enrich_summary_signals(
+                s,
+                ws_by_id.get(s["workspaceId"]),
+                gb["items"],
+                audit_f,
+                workspaces=workspaces,
+                row_meta=rows_by_id.get(s["id"]),
+                children=ch_by_root.get(s["id"], ()),
+                ledger_bounties=ledger_bounties,
+                eff_lens_home=eff_home,
+                bounty_index=bounty_index,
+                gate_runs_by_key=gate_runs_by_key,
+                realpath_cache=realpath_cache,
+                pending_diffs=pending_diffs,
+                _ws_entries=ws_entries,
+            )
+            for s in selected
+        ]
+        if pending_diffs:
+            _prefetch_worktree_diffs_ro([brow for _, brow, _, _ in pending_diffs])
+            for target, brow, direct_edits, subagent_edits in pending_diffs:
+                if (wd := _annotate_worktree_diff_attribution(_compute_worktree_diff_summary_ro(brow), session_direct_edits=direct_edits, subagent_edits=subagent_edits)) is not None:
+                    target["worktreeDiffSummary"] = wd
         payload = {"schemaVersion": SCHEMA_VERSION, "scannedAt": now_scanned_at(), "dataSource": {"dbConnected": db_conn, "brainRoots": broots, "sessionTotal": len(sessions), "runningCount": sum(1 for s in sessions if s["status"] == "running"), "hiddenSystemCount": hidden}, "globalBaseline": gb, "workspaces": workspaces, "sessions": enriched, "auditFindings": audit_f}
         watched = list(dict.fromkeys([*self._ws_watch_paths(user_ws), *(str(ed / ".system_generated" / "logs" / "transcript.jsonl") for es in enriched[:24] if (ed := self._find_brain_dir(str(es["id"]), str(es.get("sourceApp") or ""))))]))
         with _STORE_CACHE_LOCK:

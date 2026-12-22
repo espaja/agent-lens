@@ -8,8 +8,10 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from urllib.parse import quote
@@ -1095,6 +1097,259 @@ class TestLensData(unittest.TestCase):
             # Fallback clamping when no exec runs exist: strike=5 with maxStrikes=5 clamps to 4 (Strike 5/5)
             clamped = _build_bounty_outcome(brow, [])
             self.assertEqual(clamped["strike"], 4)
+
+    def test_snapshot_batches_ledger_reads_caps_realpath_calls_and_preserves_parity(self) -> None:
+        from unittest import mock
+
+        from lens_data import session_store as ss
+        from lens_data.bounty.ledger import BountyLedger
+        from lens_data.bounty.models import compute_repo_hash
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            env = _build_fixture_env(root)
+            lens_home = root / "lens-home"
+            repo = env["ws_lens"]
+            rhash = compute_repo_hash(repo)
+            wt_root = lens_home / "worktrees" / rhash
+            wt_root.mkdir(parents=True, exist_ok=True)
+
+            ledger = BountyLedger(lens_home)
+            num_bounties = 50
+            num_sessions = 40
+            wt_paths = []
+            for i in range(num_bounties):
+                bid = f"bty-{i:03d}"
+                wt = wt_root / bid
+                wt.mkdir(parents=True, exist_ok=True)
+                wt_paths.append(wt)
+                ledger.create_bounty(
+                    repo_hash=rhash,
+                    repo_path=str(repo),
+                    bounty_id=bid,
+                    bounty_file=str(repo / ".bounties" / f"{bid}.bounty.md"),
+                    title=f"Bounty {bid}",
+                    mode="deliver",
+                    status="READY_TO_MERGE" if i % 2 == 0 else "GATE_BLOCKED",
+                    strikes=2,
+                    max_strikes=3,
+                    worktree_path=str(wt),
+                    base_commit="deadbeef",
+                    head_commit="deadbeef",
+                    objective=f"Deliver {bid}",
+                    hard_invariants=(),
+                )
+                if i < num_sessions:
+                    ledger.update_bounty(rhash, bid, session_id=f"sess-{i:03d}")
+                # Leave bounty 49 with 0 gate_runs to ensure empty-runs bounties do not fallback to per-bounty SQLite reads
+                if i < num_bounties - 1:
+                    for r in range(4):
+                        passed = (r == 3) and (i % 2 == 0)
+                        ledger.record_gate_run(
+                            repo_hash=rhash,
+                            bounty_id=bid,
+                            strike=r,
+                            stage="merge_gate" if passed else "unit_tests",
+                            command="./.harness/merge_gate.sh",
+                            exit_code=0 if passed else 1,
+                            passed=passed,
+                            reason="passed" if passed else "failed",
+                            duration_ms=250 + r * 50,
+                            diagnostics="",
+                            raw_stdout="",
+                            raw_stderr="",
+                            stack_trace="",
+                            transcript=f"[strike {r}/3]",
+                            report_json="{}",
+                            started_at=f"2026-12-05T10:{r:02d}:00Z",
+                            created_at=f"2026-12-05T10:{r:02d}:30Z",
+                        )
+
+            brain_root = env["gemini"] / "antigravity" / "brain"
+            now_ts = time.time() + 60.0
+            for i in range(num_sessions):
+                sid = f"sess-{i:03d}"
+                logs_dir = brain_root / sid / ".system_generated" / "logs"
+                logs_dir.mkdir(parents=True, exist_ok=True)
+                wt = wt_paths[i]
+                tp = logs_dir / "transcript.jsonl"
+                tp.write_text(
+                    json.dumps({
+                        "step_index": 0,
+                        "timestamp": "2026-12-05T10:03:10Z",
+                        "type": "user_input",
+                        "content": f"Work on bty-{i:03d}",
+                        "workspace_uris": [wt.as_uri(), wt.as_uri()],
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(tp, (now_ts + i, now_ts + i))
+                os.utime(brain_root / sid, (now_ts + i, now_ts + i))
+
+            store = SessionStore(
+                home_dir=env["home"],
+                code_root=env["code"],
+                gemini_dir=env["gemini"],
+                global_agents_dir=env["agents"],
+            )
+
+            with ss._WORKTREE_DIFF_CACHE_LOCK:
+                ss._WORKTREE_DIFF_CACHE.clear()
+            with ss._STORE_CACHE_LOCK:
+                ss._SNAPSHOT_CACHE.clear()
+                ss._PARSED_TRANSCRIPT_CACHE.clear()
+                ss._FS_BRAIN_ROW_CACHE.clear()
+            ss._TRANSCRIPT_SIGNAL_CACHE.clear()
+
+            orig_connect = sqlite3.connect
+            orig_realpath = os.path.realpath
+            orig_subproc_run = subprocess.run
+            counts = {"ledger_connects": 0, "realpath_calls": 0, "git_diffs": 0}
+
+            def counted_connect(database, *args, **kwargs):
+                if "ledger.db" in str(database):
+                    counts["ledger_connects"] += 1
+                return orig_connect(database, *args, **kwargs)
+
+            def counted_realpath(path, *args, **kwargs):
+                counts["realpath_calls"] += 1
+                return orig_realpath(path, *args, **kwargs)
+
+            def fake_git_diff(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "diff" in cmd and "--numstat" in cmd:
+                    counts["git_diffs"] += 1
+                    return subprocess.CompletedProcess(cmd, 0, stdout="3\t1\tREADME.md\n", stderr="")
+                return orig_subproc_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch("lens_data.session_store.sqlite3.connect", side_effect=counted_connect),
+                mock.patch("lens_data.session_store.os.path.realpath", side_effect=counted_realpath),
+                mock.patch("lens_data.session_store.subprocess.run", side_effect=fake_git_diff),
+            ):
+                snap = store.get_snapshot(
+                    limit=50,
+                    include_system=True,
+                    repo_path=repo,
+                    agent_lens_home=lens_home,
+                )
+
+            self.assertLessEqual(
+                counts["ledger_connects"],
+                2,
+                f"Expected <= 2 read-only connections to ledger.db, got {counts['ledger_connects']}",
+            )
+            self.assertLess(
+                counts["realpath_calls"],
+                250,
+                f"Expected < 250 os.path.realpath calls, got {counts['realpath_calls']}",
+            )
+            self.assertEqual(counts["git_diffs"], num_bounties)
+
+            # Verify indexed/batched outcome & worktreeDiffSummary parity against direct unindexed lookup
+            bounties = ss._read_all_ledger_bounties_ro(lens_home)
+            bounty_index = ss._build_ledger_bounty_index(bounties, {})
+            gate_runs_by_key = ss._read_ledger_gate_runs_batch_ro(
+                lens_home, [(str(b["repo_hash"]), str(b["id"])) for b in bounties]
+            )
+            # Missing ledger.db returns empty lists for each key without raising
+            missing_batch = ss._read_ledger_gate_runs_batch_ro(root / "nonexistent-home", [(rhash, "bty-000")])
+            self.assertEqual(missing_batch, {(rhash, "bty-000"): []})
+
+            with mock.patch("lens_data.session_store.subprocess.run", side_effect=fake_git_diff):
+                for idx in (0, 1, 15, 39):
+                    base_target = {
+                        "id": f"sess-{idx:03d}",
+                        "status": "idle",
+                        "anomalySeverity": "none",
+                        "lastModifiedIso": "2026-12-05T10:03:20Z",
+                    }
+                    t_direct = dict(base_target)
+                    t_indexed = dict(base_target)
+                    wt_str = str(wt_paths[idx])
+                    ss._apply_ledger_outcome(
+                        t_direct,
+                        row_meta={"workspace_uris": [wt_paths[idx].as_uri()]},
+                        ws_hints=[wt_str],
+                        matched_ws=None,
+                        start_ts=None,
+                        ledger_bounties=bounties,
+                        eff_home=lens_home,
+                        direct_edits=1,
+                        subagent_edits=0,
+                        last_turn_err=False,
+                        unres_cat="none",
+                    )
+                    ss._apply_ledger_outcome(
+                        t_indexed,
+                        row_meta={"workspace_uris": [wt_paths[idx].as_uri()]},
+                        ws_hints=[wt_str],
+                        matched_ws=None,
+                        start_ts=None,
+                        ledger_bounties=bounties,
+                        eff_home=lens_home,
+                        direct_edits=1,
+                        subagent_edits=0,
+                        last_turn_err=False,
+                        unres_cat="none",
+                        bounty_index=bounty_index,
+                        gate_runs_by_key=gate_runs_by_key,
+                        realpath_cache={},
+                    )
+                    self.assertEqual(t_indexed, t_direct)
+                    self.assertEqual(t_indexed["linkedCardId"], f"bty-{idx:03d}")
+                    self.assertEqual(t_indexed["worktreeDiffSummary"]["filesChanged"], 1)
+
+            # Verify snapshot sessions contain expected linkedCardId, outcome, and worktreeDiffSummary
+            snap_by_id = {s["id"]: s for s in snap["sessions"]}
+            self.assertIn("sess-000", snap_by_id)
+            self.assertEqual(snap_by_id["sess-000"]["linkedCardId"], "bty-000")
+            self.assertEqual(snap_by_id["sess-000"]["outcome"]["bountyId"], "bty-000")
+            self.assertEqual(snap_by_id["sess-000"]["worktreeDiffSummary"]["filesChanged"], 1)
+
+    def test_worktree_diff_cache_thread_safety_and_size_cap(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        from lens_data import session_store as ss
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            brows = []
+            for i in range(12):
+                wt = root / f"wt-{i:02d}"
+                wt.mkdir(parents=True)
+                brows.append({
+                    "id": f"bty-{i:02d}",
+                    "base_commit": "abc123",
+                    "head_commit": "def456",
+                    "worktree_path": str(wt),
+                })
+
+            def fake_diff(cmd, *args, **kwargs):
+                time.sleep(0.002)
+                return subprocess.CompletedProcess(cmd, 0, stdout="2\t1\ta.py\n", stderr="")
+
+            with ss._WORKTREE_DIFF_CACHE_LOCK:
+                ss._WORKTREE_DIFF_CACHE.clear()
+
+            with (
+                mock.patch.object(ss, "_MAX_WORKTREE_DIFF_CACHE", 4),
+                mock.patch("lens_data.session_store.subprocess.run", side_effect=fake_diff),
+            ):
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futs = [pool.submit(ss._compute_worktree_diff_summary_ro, brow) for brow in brows * 3]
+                    results = [f.result() for f in futs]
+
+                for res in results:
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    self.assertEqual(res["filesChanged"], 1)
+                    self.assertEqual(res["totalAdditions"], 2)
+                    self.assertEqual(res["totalDeletions"], 1)
+
+                with ss._WORKTREE_DIFF_CACHE_LOCK:
+                    self.assertLessEqual(len(ss._WORKTREE_DIFF_CACHE), 4)
+                    self.assertGreater(len(ss._WORKTREE_DIFF_CACHE), 0)
 
 
 if __name__ == "__main__":
