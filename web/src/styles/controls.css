@@ -128,7 +128,6 @@ button:disabled {
 .obsidian-input:focus,
 .obsidian-select:focus,
 .bundle-textarea:focus {
-  outline: none;
   border-color: var(--border-strong);
 }
 

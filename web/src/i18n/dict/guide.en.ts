@@ -1,6 +1,7 @@
 export const GUIDE_EN: Record<string, string> = {
   "guide.aria": "Agent Lens User Guide",
   "guide.navAria": "Guide sections",
+  "guide.contentAria": "Guide content",
   "guide.title": "Agent Lens Guide",
   "guide.subtitle": "Run isolated agent tasks, inspect real execution traces, and keep local agent configuration clean.",
   "guide.section.quickStart": "Quick Start",

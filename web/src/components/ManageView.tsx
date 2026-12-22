@@ -32,6 +32,7 @@ import { ManagePatchbay } from "./manage/ManagePatchbay";
 import { SkillInstallWizard } from "./manage/SkillInstallWizard";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
+import { useRovingTablist } from "./useRovingTablist";
 
 export interface ManageViewProps {
   active: boolean;
@@ -333,6 +334,17 @@ export function ManageView({
     [inventory],
   );
 
+  const findings = useMemo(() => inventory?.auditFindings || [], [inventory]);
+  const selectedFinding =
+    findings.find((f) => f.id === selectedFindingId) || findings[0] || null;
+  const findingTabIds = useMemo(() => findings.map((f) => f.id), [findings]);
+  const findingTabs = useRovingTablist({
+    tabs: findingTabIds,
+    activeTab: selectedFinding?.id ?? null,
+    onSelect: setSelectedFindingId,
+    idPrefix: "manage-findings",
+  });
+
   if (loading && !inventory) {
     return (
       <div data-slot="manage-view" className="manage-shell">
@@ -366,9 +378,6 @@ export function ManageView({
   if (!inventory) return null;
 
   const workspaces = inventory.workspaces || [];
-  const findings = inventory.auditFindings || [];
-  const selectedFinding =
-    findings.find((f) => f.id === selectedFindingId) || findings[0] || null;
   const backupDisplayPath = inventory.configInfo?.backupDisplayPath ?? "~/.tmp/agent-lens-backups";
 
   const modalTitle =
@@ -505,7 +514,11 @@ export function ManageView({
               {modalMode === "health" && (
                 <>
                   {findings.length > 1 && (
-                    <div className="wb-finding-pills" role="tablist">
+                    <div
+                      className="wb-finding-pills"
+                      role="tablist"
+                      aria-label={tx("manage.health.findingsTabsAria")}
+                    >
                       {findings.map((f) => {
                         const plain = formatFindingPlainCopy(f);
                         const isSel = selectedFinding?.id === f.id;
@@ -513,8 +526,7 @@ export function ManageView({
                           <button
                             key={f.id}
                             type="button"
-                            role="tab"
-                            aria-selected={isSel}
+                            {...findingTabs.getTabProps(f.id)}
                             data-finding-id={f.id}
                             className={`wb-filter-pill${isSel ? " is-active" : ""}`}
                             onClick={() => setSelectedFindingId(f.id)}
@@ -525,18 +537,24 @@ export function ManageView({
                       })}
                     </div>
                   )}
-                  <HealthDetailPanel
-                    selectedFinding={selectedFinding}
-                    allFindings={findings}
-                    search=""
-                    backupDisplayPath={backupDisplayPath}
-                    copiedKey={copiedKey}
-                    onCopy={handleCopyText}
-                    onClearSearch={() => setSearch("")}
-                    onReloadInventory={loadInventory}
-                    onMutated={onMutated}
-                    panelKeyHandlerRef={panelKeyHandlerRef}
-                  />
+                  <div
+                    {...(findings.length > 1 && selectedFinding
+                      ? findingTabs.getPanelProps(selectedFinding.id)
+                      : {})}
+                  >
+                    <HealthDetailPanel
+                      selectedFinding={selectedFinding}
+                      allFindings={findings}
+                      search=""
+                      backupDisplayPath={backupDisplayPath}
+                      copiedKey={copiedKey}
+                      onCopy={handleCopyText}
+                      onClearSearch={() => setSearch("")}
+                      onReloadInventory={loadInventory}
+                      onMutated={onMutated}
+                      panelKeyHandlerRef={panelKeyHandlerRef}
+                    />
+                  </div>
                 </>
               )}
             </div>

@@ -21,6 +21,7 @@ export const SESSIONS_EN = {
   "sessions.rail.hideEmptyRepos": "Hide empty repos ({count})",
   "sessions.rail.noRuns": "No runs match this filter.",
   "sessions.detail.tabsAria": "Session inspection sections",
+  "sessions.osc.agentFilterAria": "Filter timeline by agent",
   "sessions.detail.tabSubagents": "Subagents",
   "sessions.detail.tabChangedFiles": "Changed Files",
   "sessions.detail.tabLoadedConfig": "Loaded Config",

@@ -136,6 +136,12 @@
   border-bottom: 1px solid var(--border-hairline);
 }
 
+.wb-popover-search:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-bottom-color: var(--border-strong);
+}
+
 .wb-popover-search-icon {
   color: var(--text-muted);
   margin-right: var(--space-2);
@@ -146,6 +152,7 @@
   width: 100%;
   height: 26px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-primary);
   font-size: var(--text-caption);
@@ -155,7 +162,7 @@
   color: var(--text-muted);
 }
 
-.wb-popover-input:focus {
+.wb-popover-input:focus-visible {
   outline: none;
 }
 
@@ -278,7 +285,6 @@
 }
 
 .pb-search-input:focus {
-  outline: none;
   border-color: var(--border-strong);
 }
 
@@ -1012,7 +1018,6 @@
 }
 
 .wb-adder-input:focus {
-  outline: none;
   border-style: solid;
   border-color: var(--border-strong);
 }

@@ -68,7 +68,7 @@
   --surface-backdrop: rgba(17, 17, 16, 0.34);
   --surface-beam: rgba(24, 24, 23, 0.032);
   --surface-beam-strong: rgba(24, 24, 23, 0.058);
-  --focus-ring: rgba(24, 24, 23, 0.34);
+  --focus-ring: #575550;
 
   /* Semantic Signal Tokens (WCAG AA >= 4.5:1 text, >= 3.0:1 UI border) */
   --status-ready-ink: #116B49;
@@ -168,7 +168,7 @@ html.dark-film {
   --surface-backdrop: rgba(0, 0, 0, 0.64);
   --surface-beam: rgba(255, 255, 255, 0.036);
   --surface-beam-strong: rgba(255, 255, 255, 0.068);
-  --focus-ring: rgba(243, 242, 238, 0.36);
+  --focus-ring: #9E9B94;
 
   /* Semantic Signal Tokens (WCAG AA >= 4.5:1 text, >= 3.0:1 UI border) */
   --status-ready-ink: #5DD39E;
@@ -295,6 +295,7 @@ kbd,
   --text-primary: #171717;
   --text-secondary: #424242;
   --text-muted: #656565;
+  --focus-ring: #525252;
   --status-blocked-ink: var(--text-primary);
   --status-blocked-solid: var(--text-primary);
   --status-blocked-soft: var(--surface-subtle);
@@ -312,6 +313,7 @@ html.dark-film .mt-shell {
   --text-primary: #f3f3f3;
   --text-secondary: #dedede;
   --text-muted: #b4b4b4;
+  --focus-ring: #A3A3A3;
 }
 
 @media (max-width: 959px) {

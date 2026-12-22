@@ -56,6 +56,11 @@
   border-color: var(--border-strong);
 }
 
+.mt-composer:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .mt-composer-file-input {
   display: none;
 }
@@ -126,7 +131,7 @@
   color: var(--text-muted);
 }
 
-.mt-composer-input:focus {
+.mt-shell .mt-composer-input:focus-visible {
   outline: none;
 }
 
@@ -238,9 +243,8 @@
 }
 
 .mt-search:focus {
-  outline: none;
   background: var(--surface-card);
-  border-color: var(--border-subtle);
+  border-color: var(--border-strong);
 }
 
 /* Inline Import Card & Notice Strip */
@@ -1190,7 +1194,6 @@
 }
 
 .mt-discover-input:focus {
-  outline: none;
   border-color: var(--border-strong);
 }
 
@@ -1302,7 +1305,6 @@
 
 .mt-field-textarea:focus,
 .mt-field-input:focus {
-  outline: none;
   border-color: var(--border-strong);
 }
 
@@ -1489,7 +1491,7 @@
 }
 
 .mt-shell :is(button, input, textarea, select, summary, a):focus-visible {
-  outline: 2px solid var(--border-strong);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -1569,7 +1571,6 @@
 
 .sw-turn-attach-input:focus,
 .sw-turn-attach-select:focus {
-  outline: none;
   border-color: var(--border-strong);
 }
 

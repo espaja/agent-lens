@@ -4,12 +4,14 @@ import { addReviewAnnotation, dismissReviewAnnotation, fetchBountyInspect, fetch
 import { t, useLocale } from "../../i18n/locale";
 import type { BountyActionResponse, BountyInspectResponse, BountyLinkageResponse, BountyListItem, ConcreteExecutionBackend } from "../../types/bounty";
 import { useClipboardCopy } from "../manage/useClipboardCopy";
+import { useRovingTablist } from "../useRovingTablist";
 import { DiffViewerPanel, type DiffAnchorTarget } from "./DiffViewerPanel";
 import { GateReportPanel } from "./GateReportPanel";
 import { LogViewerPanel } from "./LogViewerPanel";
 import { TranscriptTimelinePanel } from "./TranscriptTimelinePanel";
 
 type DrawerTab = "overview" | "diff" | "logs" | "transcript";
+const DRAWER_TABS: readonly DrawerTab[] = ["overview", "diff", "logs", "transcript"];
 type BusyKey = "open" | "verify" | "resume" | "pause" | "impossible" | "merge" | "purge" | "revert";
 
 export interface BountyLogDrawerProps {
@@ -44,6 +46,12 @@ export function BountyLogDrawer({
 }: BountyLogDrawerProps) {
   const locale = useLocale(), isZh = locale === "zh-CN";
   const [tab, setTab] = useState<DrawerTab>(initialTab);
+  const drawerTabs = useRovingTablist({
+    tabs: DRAWER_TABS,
+    activeTab: tab,
+    onSelect: setTab,
+    idPrefix: "bounty-drawer",
+  });
   const [dataState, setDataState] = useState<{ id: string; payload: BountyInspectResponse } | null>(null);
   const [linkageState, setLinkageState] = useState<{ id: string; payload: BountyLinkageResponse } | null>(null);
   const [activeAnchor, setActiveAnchor] = useState<DiffAnchorTarget | null>(null);
@@ -260,7 +268,7 @@ export function BountyLogDrawer({
           )}
           <div className="tp-well bh-drawer-tabs" role="tablist" aria-label={t("bounty.drawer.tabsAria")}>
             {([["overview", "bounty.drawer.tabOverview"], ["diff", "bounty.drawer.tabDiff"], ["logs", "bounty.drawer.tabLogs"], ["transcript", "bounty.drawer.tabTranscript"]] as const).map(([k, lk]) => (
-              <button key={k} type="button" role="tab" data-drawer-tab={k} aria-selected={tab === k} className={`bh-tab-btn${tab === k ? " is-active" : ""}`} onClick={() => setTab(k)}>{t(lk)}</button>
+              <button key={k} type="button" data-drawer-tab={k} {...drawerTabs.getTabProps(k)} className={`bh-tab-btn${tab === k ? " is-active" : ""}`} onClick={() => setTab(k)}>{t(lk)}</button>
             ))}
           </div>
         </div>
@@ -350,7 +358,7 @@ export function BountyLogDrawer({
           </div>
         )}
 
-        <div className="tp-sheet-body">
+        <div className="tp-sheet-body" {...drawerTabs.getPanelProps(tab)}>
           {!activeId ? <p className="tp-popover-meta">{t("bounty.drawer.noBounties")}</p>
             : loading && !data ? <p className="tp-popover-meta tp-mono">{t("bounty.drawer.loadingInspect")}</p>
             : error ? <p className="bh-form-error" role="alert">{error}</p>

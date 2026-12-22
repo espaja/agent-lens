@@ -70,7 +70,14 @@ export function GuideView(_props: GuideViewProps) {
           </button>
         ))}
       </nav>
-      <div ref={contentRef} className="guide-content" onScroll={handleContentScroll}>
+      <div
+        ref={contentRef}
+        className="guide-content"
+        tabIndex={0}
+        role="region"
+        aria-label={tx("guide.contentAria")}
+        onScroll={handleContentScroll}
+      >
         <div className="guide-prose">
           <header className="guide-header"><h1 className="guide-h1">{tx("guide.title")}</h1><p className="guide-lead">{tx("guide.subtitle")}</p></header>
           <article className="guide-section" data-guide-section="quick-start">

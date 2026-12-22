@@ -60,7 +60,6 @@
 }
 
 .sw-search-input:focus {
-  outline: none;
   border-color: var(--border-strong);
   background: var(--surface-card);
 }
@@ -163,7 +162,14 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  margin: 0;
   padding: var(--space-2) 0;
+  list-style: none;
+}
+
+.sw-rail-list-item {
+  margin: 0;
+  padding: 0;
 }
 
 .sw-rail-item {
@@ -588,6 +594,15 @@
   line-height: var(--leading-relaxed);
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+.sw-turn-select-btn {
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
 }
 
 .sw-turn-idx {

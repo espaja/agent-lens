@@ -8,6 +8,7 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.status.outOfSync": "未同步 ({count})",
   "manage.rail.ariaLabel": "技能、规则、钩子与配置清理列表",
   "manage.rail.tabsAriaLabel": "配置分类",
+  "manage.health.findingsTabsAria": "健康检查问题",
   "manage.rail.searchAriaLabel": "筛选技能、规则、钩子或配置清理项",
   "manage.rail.searchSkillsPlaceholder": "筛选技能...",
   "manage.rail.searchRulesPlaceholder": "筛选规则...",

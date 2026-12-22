@@ -8,6 +8,7 @@ export const MANAGE_EN: Record<string, string> = {
   "manage.status.outOfSync": "Out of sync ({count})",
   "manage.rail.ariaLabel": "Skills, rules, hooks, and config cleanup",
   "manage.rail.tabsAriaLabel": "Config sections",
+  "manage.health.findingsTabsAria": "Health check findings",
   "manage.rail.searchAriaLabel": "Filter skills, rules, hooks, and config cleanup",
   "manage.rail.searchSkillsPlaceholder": "Filter skills...",
   "manage.rail.searchRulesPlaceholder": "Filter rules...",

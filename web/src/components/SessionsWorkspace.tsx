@@ -30,6 +30,7 @@ import { DeliverablesBay } from "./DeliverablesBay";
 import { EquipmentLensBay } from "./EquipmentLensBay";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { RunCardiogramModule } from "./RunCardiogramModule";
+import { useRovingTablist } from "./useRovingTablist";
 
 export interface SessionsWorkspaceProps {
   mockState: string | null;
@@ -685,6 +686,14 @@ export function SessionsWorkspace({
     return tabs;
   }, [activeDetail, repoReadRows.length, filesReadList.length, changedFilesCount, activeConfigCount, isMultiAgent, tx]);
 
+  const tabIds = useMemo(() => tabItems.map(([tabId]) => tabId), [tabItems]);
+  const sessionTabs = useRovingTablist({
+    tabs: tabIds,
+    activeTab,
+    onSelect: setActiveTab,
+    idPrefix: "session-detail",
+  });
+
   const visibleTools = showAllTools
     ? footprint.tools
     : footprint.tools.slice(0, MAX_INLINE_TOOLS);
@@ -779,7 +788,7 @@ export function SessionsWorkspace({
           </select>
         </div>
 
-        <div className="sw-rail-list" role="list">
+        <ul className="sw-rail-list">
           {visibleSessions.map((s) => {
             const isSel = s.id === effectiveSelectedId;
             const live = isRunningStatus(s.status);
@@ -795,36 +804,37 @@ export function SessionsWorkspace({
             const durCompact = formatDurationCompact(s.durationSec);
             const fullTip = agoStr ? `${agoStr} · ${formatDurationShort(s.durationSec)}` : formatDurationShort(s.durationSec);
             return (
-              <button
-                key={s.id}
-                type="button"
-                data-session-item={s.id}
-                title={fullTip}
-                className={`sw-rail-item${isSel ? " is-selected" : ""}`}
-                onClick={() => setSelectedId(s.id)}
-              >
-                <span className="sw-rail-row-top">
-                  <span className="sw-rail-title-wrap">
-                    <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
-                    <span className="sw-rail-title">{s.title}</span>
-                  </span>
-                  {anomCount > 0 && (
-                    <span
-                      data-session-anomalies={anomCount}
-                      className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
-                    >
-                      {anomCount}
+              <li key={s.id} className="sw-rail-list-item">
+                <button
+                  type="button"
+                  data-session-item={s.id}
+                  title={fullTip}
+                  className={`sw-rail-item${isSel ? " is-selected" : ""}`}
+                  onClick={() => setSelectedId(s.id)}
+                >
+                  <span className="sw-rail-row-top">
+                    <span className="sw-rail-title-wrap">
+                      <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
+                      <span className="sw-rail-title">{s.title}</span>
                     </span>
-                  )}
-                </span>
-                <span className="sw-rail-row-sub">
-                  <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
-                  <span className="sw-rail-dur">{durCompact}</span>
-                </span>
-              </button>
+                    {anomCount > 0 && (
+                      <span
+                        data-session-anomalies={anomCount}
+                        className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
+                      >
+                        {anomCount}
+                      </span>
+                    )}
+                  </span>
+                  <span className="sw-rail-row-sub">
+                    <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
+                    <span className="sw-rail-dur">{durCompact}</span>
+                  </span>
+                </button>
+              </li>
             );
           })}
-        </div>
+        </ul>
       </aside>
 
       <div className="sw-canvas">
@@ -1036,14 +1046,17 @@ export function SessionsWorkspace({
                     </>
                   )}
 
-                  <nav className="sw-tabs-nav" role="tablist">
+                  <div
+                    className="sw-tabs-nav"
+                    role="tablist"
+                    aria-label={tx("sessions.detail.tabsAria")}
+                  >
                     {tabItems.map(([tabId, label, count]) => (
                       <button
                         key={tabId}
                         type="button"
-                        role="tab"
                         data-session-tab={tabId}
-                        aria-selected={activeTab === tabId}
+                        {...sessionTabs.getTabProps(tabId)}
                         className={`sw-tab-trigger${activeTab === tabId ? " is-active" : ""}`}
                         onClick={() => setActiveTab(tabId)}
                       >
@@ -1051,10 +1064,14 @@ export function SessionsWorkspace({
                         <span className="sw-tab-count">{count}</span>
                       </button>
                     ))}
-                  </nav>
+                  </div>
 
                   {activeTab === "timeline" && (
-                    <div className="sw-section-list" data-slot="session-turns-list">
+                    <div
+                      className="sw-section-list"
+                      data-slot="session-turns-list"
+                      {...sessionTabs.getPanelProps("timeline")}
+                    >
                       {(activeDetail.turns ?? []).map((turn) => {
                         const isFocused =
                           focusedTurn?.sessionId === activeDetail.id &&
@@ -1074,44 +1091,32 @@ export function SessionsWorkspace({
                         return (
                           <div
                             key={turn.id}
-                            role="button"
-                            tabIndex={0}
                             data-turn-index={turn.turnIndex}
                             className={`sw-turn-row is-interactive${isFocused ? " is-focused" : ""}${!matchesTool ? " is-dimmed" : ""}`}
-                            onClick={() =>
-                              setFocusedTurn({
-                                sessionId: activeDetail.id,
-                                turnIndex: turn.turnIndex,
-                                seq: Date.now(),
-                              })
-                            }
-                            onKeyDown={(e) => {
-                              if (e.target !== e.currentTarget) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                setFocusedTurn({
-                                  sessionId: activeDetail.id,
-                                  turnIndex: turn.turnIndex,
-                                  seq: Date.now(),
-                                });
-                              }
-                            }}
                           >
                             <div className="sw-turn-head">
-                              <span className="sw-turn-title">
+                              <button
+                                type="button"
+                                className="sw-turn-title sw-turn-select-btn"
+                                aria-pressed={isFocused}
+                                onClick={() =>
+                                  setFocusedTurn({
+                                    sessionId: activeDetail.id,
+                                    turnIndex: turn.turnIndex,
+                                    seq: Date.now(),
+                                  })
+                                }
+                              >
                                 <span className="sw-turn-idx">{`#${turn.turnIndex}`}</span>
                                 <span>{turn.userPrompt || activeDetail.title}</span>
-                              </span>
+                              </button>
                               <span className="sw-turn-head-right">
                                 {savedBadge && onJumpToMatter && (
                                   <button
                                     type="button"
                                     className="sw-pill"
                                     data-action="jump-attached-matter"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onJumpToMatter(savedBadge.code);
-                                    }}
+                                    onClick={() => onJumpToMatter(savedBadge.code)}
                                   >
                                     <span>{savedBadge.label}</span>
                                     <ExternalLink size={10} aria-hidden="true" />
@@ -1121,14 +1126,13 @@ export function SessionsWorkspace({
                                   type="button"
                                   data-action="attach-turn-matter"
                                   className={`sw-turn-matter-trigger${isAttaching ? " is-open" : ""}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
+                                  onClick={() =>
                                     openTurnAttach(
                                       turn.turnIndex,
                                       turn.userPrompt || activeDetail.title,
                                       (turn.errorSummaries?.length ?? 0) > 0,
-                                    );
-                                  }}
+                                    )
+                                  }
                                 >
                                   {isZh ? "+ 事项" : "+ Matter"}
                                 </button>
@@ -1262,7 +1266,11 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "read" && (
-                    <div className="dlv-list" data-slot="read-files-list">
+                    <div
+                      className="dlv-list"
+                      data-slot="read-files-list"
+                      {...sessionTabs.getPanelProps("read")}
+                    >
                       {repoReadRows.length === 0 && artReadRows.length === 0 ? (
                         <div className="sw-empty">—</div>
                       ) : (
@@ -1323,7 +1331,11 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "swarm" && isMultiAgent && (
-                    <div className="sw-section-list" data-slot="swarm-members-list">
+                    <div
+                      className="sw-section-list"
+                      data-slot="swarm-members-list"
+                      {...sessionTabs.getPanelProps("swarm")}
+                    >
                       {(activeDetail.roster ?? []).map((rm) => (
                         <div key={rm.id} className="sw-member-row">
                           <div className="sw-member-head">
@@ -1341,22 +1353,26 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "files" && (
-                    <DeliverablesBay
-                      deliverables={activeDetail.deliverables}
-                      filesModified={activeDetail.filesModified}
-                      onInspectFile={inspectFile}
-                    />
+                    <div {...sessionTabs.getPanelProps("files")}>
+                      <DeliverablesBay
+                        deliverables={activeDetail.deliverables}
+                        filesModified={activeDetail.filesModified}
+                        onInspectFile={inspectFile}
+                      />
+                    </div>
                   )}
 
                   {activeTab === "config" && (
-                    <EquipmentLensBay
-                      equipment={activeDetail.equipment}
-                      awakened={activeDetail.awakened}
-                      tokenBudget={activeDetail.tokenBudget}
-                      onInspectConfig={(cfg) =>
-                        inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
-                      }
-                    />
+                    <div {...sessionTabs.getPanelProps("config")}>
+                      <EquipmentLensBay
+                        equipment={activeDetail.equipment}
+                        awakened={activeDetail.awakened}
+                        tokenBudget={activeDetail.tokenBudget}
+                        onInspectConfig={(cfg) =>
+                          inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
+                        }
+                      />
+                    </div>
                   )}
                 </>
               ) : (

@@ -1709,12 +1709,13 @@ export function ManagePatchbay({
               className="wb-scope-btn"
               aria-haspopup="listbox"
               aria-expanded={scopeOpen}
-              aria-label={tx("manage.wb.scopeAria")}
+              title={tx("manage.wb.scopeAria")}
               onClick={() => {
                 setScopeOpen((p) => !p);
                 setScopeQuery("");
               }}
             >
+              <span className="sr-only">{tx("manage.wb.scopeAria")}: </span>
               {activeWorkspace ? (
                 <Folder size={14} className="icon-shrink" aria-hidden="true" />
               ) : (

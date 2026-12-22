@@ -1,6 +1,7 @@
 export const GUIDE_ZH_CN: Record<string, string> = {
   "guide.aria": "Agent Lens 使用指南",
   "guide.navAria": "指南目录",
+  "guide.contentAria": "使用指南内容",
   "guide.title": "Agent Lens 使用指南",
   "guide.subtitle": "在隔离工作树中运行智能体任务、排查真实执行轨迹，并安全维护本地智能体配置。",
   "guide.section.quickStart": "快速开始",

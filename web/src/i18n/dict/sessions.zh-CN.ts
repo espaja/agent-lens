@@ -24,6 +24,7 @@ const translated = {
   "sessions.rail.hideEmptyRepos": "隐藏无运行记录的空仓库 ({count})",
   "sessions.rail.noRuns": "当前筛选条件下没有运行记录。",
   "sessions.detail.tabsAria": "会话详情标签页",
+  "sessions.osc.agentFilterAria": "按智能体筛选时间轴",
   "sessions.detail.tabSubagents": "子代理视图",
   "sessions.detail.tabChangedFiles": "改动文件",
   "sessions.detail.tabLoadedConfig": "已加载配置",
