@@ -43,11 +43,17 @@ All colors, font sizes, radii, shadows, and motion tokens live exclusively in `w
 
 ### 2.2 Typography & Layout Rhythm
 - **Typefaces**: `Inter` (UI prose) + `JetBrains Mono` (telemetry, timestamps, counts, paths, `tabular-nums`).
-- **Four Canonical Sizes** (zero raw `font-size` literals outside `tokens.css`):
-  - `--text-caption`: `0.75rem` (12px) — micro overlines, metadata, matrix column headers, mono badges.
-  - `--text-body`: `0.8125rem` (13px) — primary UI copy, table/matrix rows, session titles.
-  - `--text-title`: `0.9375rem` (15px) — elevated card titles, session headlines, inspector titles.
-  - `--text-display`: `1.25rem` (20px) — Focus section focal headers and empty-state statements.
+- **Four Canonical UI & Telemetry Sizes** (zero raw `font-size` literals outside `tokens.css`):
+  - `--text-caption`: `12px` — micro overlines, metadata, matrix column headers, mono badges, topbar & rail chrome.
+  - `--text-body`: `13px` — primary UI copy, table/matrix rows, rail item titles, form controls.
+  - `--text-title`: `15px` — elevated card titles, session headlines, inspector titles.
+  - `--text-display`: `20px` — Focus section focal headers and empty-state statements.
+- **Explicit Reading Typography Scale (`Matters` & `Sessions` prose only)**:
+  - `--text-reading-caption`: `13px` — reading metadata, briefing eyebrows, step timestamps, inline prose code.
+  - `--text-reading-body`: `15px` — long-form briefing prose, checklist/takeaway copy, conversation transcript messages.
+  - `--text-reading-title`: `17px` — briefing card headings, section headings, transcript markdown headings.
+  - `--text-reading-display`: `24px` (`22px` below `960px`) — `Matters` hero & calm empty-state headings.
+  - **Scope Boundary**: `--text-reading-*` tokens apply exclusively to reading-surface prose and headings in `web/src/styles/matters.css` (`/matters` briefings and `/sessions` transcripts). Telemetry views (`Focus`, `Config`) and shared chrome (topbar, left rails, filter pills, buttons) must remain on the canonical `--text-*` scale.
 - **Zero-Jitter Bilingual (`EN` / `中文`)**: Topbar navigation uses fixed-width pill slots (`min-width`), `white-space: nowrap`, and balanced concise labels (`Focus / 焦点`, `Sessions / 会话`, `Config / 配置`) so toggling language causes zero horizontal shift.
 - **Zero-Chrome Principle**: No nested card-inside-card boxes, no raw HTML `<select>` dropdowns in visible chrome (use custom tactile pills or command triggers; keep hidden/compact accessible pickers only where automated DOM contracts require them), no `transition: all`.
 

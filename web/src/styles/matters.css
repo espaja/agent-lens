@@ -238,9 +238,12 @@
 }
 
 .mt-search:focus {
-  outline: none;
   background: var(--surface-card);
-  border-color: var(--border-subtle);
+  border-color: var(--border-strong);
+}
+
+.mt-search:focus:not(:focus-visible) {
+  outline: none;
 }
 
 /* Inline Import Card & Notice Strip */
@@ -371,7 +374,7 @@
   width: 6px;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: var(--action-mono-bg);
+  background: var(--status-blocked-solid);
 }
 
 .mt-dot-row-title {
@@ -510,7 +513,7 @@
 .mt-hero-title {
   margin: 0;
   max-width: 100%;
-  font-size: var(--text-display);
+  font-size: var(--text-reading-display);
   font-weight: 600;
   letter-spacing: -0.025em;
   line-height: var(--leading-tight);
@@ -528,7 +531,7 @@
 
 .mt-hero-status {
   margin: 0;
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-muted);
 }
 
@@ -539,14 +542,14 @@
 
 .mt-lead-prose {
   margin: var(--space-1) 0 0;
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
 }
 
 .mt-done-line {
   margin: 0;
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   line-height: var(--leading-normal);
   color: var(--text-secondary);
 }
@@ -563,19 +566,19 @@
 }
 
 .mt-ui-eyebrow {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   font-weight: 550;
   color: var(--text-muted);
 }
 
 .mt-ui-progress {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-muted);
 }
 
 .mt-ui-headline {
   margin: 0;
-  font-size: var(--text-title);
+  font-size: var(--text-reading-title);
   font-weight: 600;
   line-height: var(--leading-normal);
   color: var(--text-primary);
@@ -583,14 +586,14 @@
 
 .mt-ui-context {
   margin: 0;
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
 }
 
 .mt-ui-stale-note {
   margin: 0;
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-muted);
 }
 
@@ -650,7 +653,7 @@
 }
 
 .mt-ui-check-label {
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   font-weight: 500;
   line-height: var(--leading-normal);
   color: var(--text-primary);
@@ -662,7 +665,7 @@
 }
 
 .mt-ui-check-sub {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-secondary);
 }
 
@@ -713,13 +716,13 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .mt-ui-decision-detail {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   line-height: var(--leading-normal);
   color: var(--text-secondary);
 }
@@ -748,7 +751,7 @@
 }
 
 .mt-ui-takeaway-item {
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   line-height: var(--leading-relaxed);
   color: var(--text-primary);
 }
@@ -794,7 +797,7 @@
   border: 0;
   background: transparent;
   text-align: left;
-  font-size: var(--text-title);
+  font-size: var(--text-reading-title);
   font-weight: 600;
   line-height: var(--leading-tight);
   color: var(--text-primary);
@@ -925,7 +928,7 @@
 
 .mt-section-heading {
   margin: 0;
-  font-size: var(--text-title);
+  font-size: var(--text-reading-title);
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -971,8 +974,8 @@
 }
 
 .mt-step-node.is-attention {
-  background: var(--action-mono-bg);
-  color: var(--action-mono-ink);
+  background: var(--status-blocked-solid);
+  color: var(--status-blocked-on-solid);
 }
 
 .mt-step-node.is-danger {
@@ -990,7 +993,7 @@
 
 .mt-step-headline {
   margin: 0;
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   font-weight: 550;
   line-height: var(--leading-normal);
   color: var(--text-primary);
@@ -999,7 +1002,7 @@
 
 .mt-step-detail {
   margin: 0;
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
   word-break: break-word;
@@ -1010,7 +1013,7 @@
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-muted);
 }
 
@@ -1022,7 +1025,7 @@
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   font-weight: 500;
   text-decoration: none;
   cursor: pointer;
@@ -1410,7 +1413,7 @@
 
 .mt-calm-title {
   margin: 0;
-  font-size: var(--text-display);
+  font-size: var(--text-reading-display);
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--text-primary);
@@ -1419,12 +1422,12 @@
 .mt-calm-hint {
   margin: 0;
   max-width: 420px;
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   color: var(--text-secondary);
 }
 
 .mt-original {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   color: var(--text-muted);
 }
 
@@ -1636,7 +1639,7 @@
 }
 
 .chat-message {
-  font-size: var(--text-body);
+  font-size: var(--text-reading-body);
   color: var(--text-primary);
   line-height: 1.75;
   white-space: pre-wrap;
@@ -1704,7 +1707,7 @@
 }
 
 .chat-prose :is(h1, h2, h3, h4, h5, h6) {
-  font-size: var(--text-title);
+  font-size: var(--text-reading-title);
   margin: 1.2em 0 0.4em;
 }
 
@@ -1729,7 +1732,7 @@
 }
 
 .chat-prose code {
-  font-size: var(--text-caption);
+  font-size: var(--text-reading-caption);
   background: var(--surface-subtle);
   border-radius: var(--radius-sm);
   padding: 2px 4px;

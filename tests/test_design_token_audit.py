@@ -8,12 +8,21 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STYLES_DIR = REPO_ROOT / "web" / "src" / "styles"
+WEB_SRC_DIR = REPO_ROOT / "web" / "src"
+STYLES_DIR = WEB_SRC_DIR / "styles"
 TOKENS_CSS = STYLES_DIR / "tokens.css"
-MAIN_TSX = REPO_ROOT / "web" / "src" / "main.tsx"
+MAIN_TSX = WEB_SRC_DIR / "main.tsx"
 
 ALLOWED_FONT_SIZE_RE = re.compile(
-    r"^(?:var\(--text-(?:caption|body|title|display)\)|inherit)$"
+    r"^(?:var\(--text-(?:(?:reading-)?(?:caption|body|title|display))\)|inherit)$"
+)
+READING_FONT_SIZE_RE = re.compile(
+    r"var\(--text-reading-(?:caption|body|title|display)\)"
+)
+FORBIDDEN_SCOPED_TOKEN_RE = re.compile(
+    r"^--(?:surface-|border-|status-|signal-|accent|action-mono-|tp-|"
+    r"text-(?:primary|secondary|muted|on-ink|inverse|caption|body|title|display)$|"
+    r"ink-inverse$|focus-ring$|active$|muted$|danger$|warn$)"
 )
 
 
@@ -56,6 +65,39 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
 def _rgb_chroma(hex_color: str) -> int:
     r, g, b = _hex_to_rgb(hex_color)
     return max(r, g, b) - min(r, g, b)
+
+
+def _iter_css_rule_blocks(css_text: str) -> List[Tuple[str, str]]:
+    """Return (selector, declaration_body) pairs for all leaf CSS rule blocks, including inside @media."""
+    stripped = _strip_css_comments(css_text)
+    blocks: List[Tuple[str, str]] = []
+
+    def _walk(text: str) -> None:
+        idx = 0
+        length = len(text)
+        while idx < length:
+            open_idx = text.find("{", idx)
+            if open_idx == -1:
+                break
+            header = text[idx:open_idx].strip()
+            depth = 1
+            pos = open_idx + 1
+            while pos < length and depth > 0:
+                ch = text[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            body = text[open_idx + 1 : pos - 1]
+            if header.startswith("@"):
+                _walk(body)
+            else:
+                blocks.append((header, body))
+            idx = pos
+
+    _walk(stripped)
+    return blocks
 
 
 def _parse_theme_hex_tokens(tokens_text: str) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -115,11 +157,80 @@ class DesignTokenAuditTests(unittest.TestCase):
                     raw_val = match.group(1).strip()
                     if not ALLOWED_FONT_SIZE_RE.match(raw_val):
                         violations.append(f"{css_file.name}:{lineno}: font-size: {raw_val}")
+                    elif css_file.name != "matters.css" and READING_FONT_SIZE_RE.search(raw_val):
+                        violations.append(
+                            f"{css_file.name}:{lineno}: reading typography token restricted to matters.css: {raw_val}"
+                        )
 
         self.assertEqual(
             violations,
             [],
             "Found raw or non-canonical font-size values outside tokens.css:\n"
+            + "\n".join(violations[:20]),
+        )
+
+    def test_zero_scoped_color_status_or_canonical_text_overrides(self) -> None:
+        violations: List[str] = []
+        prop_re = re.compile(r"(--[\w-]+)\s*:")
+        allowed_theme_selectors = {":root", "html.dark-film"}
+
+        for css_file in sorted(STYLES_DIR.glob("*.css")):
+            for selector, body in _iter_css_rule_blocks(css_file.read_text(encoding="utf-8")):
+                normalized = re.sub(r"\s+", " ", selector.strip())
+                if css_file.name == "tokens.css" and normalized in allowed_theme_selectors:
+                    continue
+                for prop_name in prop_re.findall(body):
+                    if FORBIDDEN_SCOPED_TOKEN_RE.match(prop_name):
+                        violations.append(f"{css_file.name} ({normalized}): {prop_name}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found forbidden scoped color, status, or canonical typography overrides:\n"
+            + "\n".join(violations[:20]),
+        )
+
+    def test_reading_typography_and_control_tokens_defined_in_root(self) -> None:
+        root_blocks = [
+            body
+            for selector, body in _iter_css_rule_blocks(TOKENS_CSS.read_text(encoding="utf-8"))
+            if re.sub(r"\s+", " ", selector.strip()) == ":root"
+        ]
+        self.assertTrue(root_blocks, "tokens.css must define a :root block")
+        root_props = set(re.findall(r"(--[\w-]+)\s*:", "\n".join(root_blocks)))
+        required = {
+            "--text-reading-caption",
+            "--text-reading-body",
+            "--text-reading-title",
+            "--text-reading-display",
+            "--control-h-sm",
+        }
+        missing = sorted(required - root_props)
+        self.assertEqual(missing, [], f"Missing required :root tokens in tokens.css: {missing}")
+
+    def test_all_css_var_references_resolve_in_web_src(self) -> None:
+        tokens_text = _strip_css_comments(TOKENS_CSS.read_text(encoding="utf-8"))
+        defined_tokens = set(re.findall(r"(--[\w-]+)\s*:", tokens_text))
+        var_ref_re = re.compile(r"var\(\s*(--[\w-]+)")
+        violations: List[str] = []
+
+        for src_file in sorted(WEB_SRC_DIR.rglob("*")):
+            if src_file.suffix not in {".css", ".ts", ".tsx"}:
+                continue
+            text = src_file.read_text(encoding="utf-8")
+            if src_file.suffix == ".css":
+                text = _strip_css_comments(text)
+            rel_path = src_file.relative_to(REPO_ROOT)
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                for match in var_ref_re.finditer(line):
+                    token_name = match.group(1)
+                    if token_name not in defined_tokens:
+                        violations.append(f"{rel_path}:{lineno}: undefined {token_name}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found undefined CSS custom property references in web/src/:\n"
             + "\n".join(violations[:20]),
         )
 

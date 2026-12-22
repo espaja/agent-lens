@@ -13,6 +13,12 @@
   --text-title: 15px;
   --text-display: 20px;
 
+  /* Explicit Reading Typography Scale (Matters briefings & Sessions transcripts only) */
+  --text-reading-caption: 13px;
+  --text-reading-body: 15px;
+  --text-reading-title: 17px;
+  --text-reading-display: 24px;
+
   /* Line Heights */
   --leading-tight: 1.3;
   --leading-normal: 1.5;
@@ -36,6 +42,7 @@
 
   /* Shell Geometry */
   --topbar-height: 48px;
+  --control-h-sm: 28px;
   --focus-max-width: 760px;
   --sessions-rail-width: 252px;
 
@@ -275,46 +282,10 @@ kbd,
 .mt-shell {
   --reader-width: 752px;
   --reader-rail: clamp(336px, 26vw, 384px);
-  --text-caption: 13px;
-  --text-body: 15px;
-  --text-title: 17px;
-  --text-display: 26px;
-  --radius-lg: 18px;
-  --radius-md: 12px;
   --radius-composer: 24px;
 }
 
-.al-shell:is([data-route="matters"], [data-route="sessions"]) > .bh-topbar,
-.mt-shell {
-  --surface-canvas: #f9f9f9;
-  --surface-topbar: var(--surface-card);
-  --surface-hover: #f1f1f1;
-  --surface-subtle: #ebebeb;
-  --border-hairline: #e7e7e7;
-  --border-subtle: #dedede;
-  --text-primary: #171717;
-  --text-secondary: #424242;
-  --text-muted: #656565;
-  --status-blocked-ink: var(--text-primary);
-  --status-blocked-solid: var(--text-primary);
-  --status-blocked-soft: var(--surface-subtle);
-  --status-danger-solid: var(--text-secondary);
-}
-
-html.dark-film .al-shell:is([data-route="matters"], [data-route="sessions"]) > .bh-topbar,
-html.dark-film .mt-shell {
-  --surface-canvas: #171717;
-  --surface-card: #212121;
-  --surface-hover: #292929;
-  --surface-subtle: #303030;
-  --border-hairline: #383838;
-  --border-subtle: #484848;
-  --text-primary: #f3f3f3;
-  --text-secondary: #dedede;
-  --text-muted: #b4b4b4;
-}
-
 @media (max-width: 959px) {
-  .mt-shell { --text-display: 22px; }
-  .mt-shell :is(input, textarea) { --text-body: 16px; }
+  .mt-shell { --text-reading-display: 22px; }
+  .mt-shell :is(input, textarea) { font-size: 16px; }
 }
