@@ -379,6 +379,7 @@ export const BOUNTY_ZH_CN: Record<string, string> = {
   "bounty.dock.placeholder": "新建任务...",
   "bounty.dock.policy": "门禁",
   "bounty.dock.bundle": "批量",
+  "bounty.dock.more": "更多操作",
   "bounty.launch.label": "启动方式",
   "bounty.launch.openAppTitle": "在 Antigravity 应用中打开",
   "bounty.launch.openAppDesc": "创建隔离 worktree 与 HANDOFF.md 并直接拉起应用",

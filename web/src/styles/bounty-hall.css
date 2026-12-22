@@ -420,6 +420,65 @@
   flex-shrink: 0;
 }
 
+.bh-dock-overflow {
+  position: relative;
+  display: none;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.bh-dock-overflow-btn {
+  width: var(--target-dock-min);
+  height: var(--target-dock-min);
+  min-width: var(--target-dock-min);
+  min-height: var(--target-dock-min);
+  padding: 0;
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  border-color: var(--border-subtle);
+  box-shadow: var(--shadow-elevated);
+}
+
+.bh-dock-overflow-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--space-2));
+  min-width: 176px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-floating);
+  overflow: hidden;
+  z-index: 35;
+}
+
+.bh-dock-overflow-item {
+  width: 100%;
+  min-height: var(--target-dock-min);
+  height: var(--target-dock-min);
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-body);
+  font-weight: 500;
+}
+
+.bh-dock-overflow-item:last-child {
+  border-bottom: 0;
+}
+
+.bh-dock-overflow-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-hairline);
+}
+
 /* Dual-Mode New Task / Launch Modal */
 .bh-modal {
   width: min(600px, calc(100vw - 32px));
@@ -828,6 +887,24 @@
 
   .bh-command-dock {
     padding: var(--space-2) var(--space-3) var(--space-3);
+  }
+
+  .bh-command-dock-inner {
+    flex-wrap: nowrap;
+  }
+
+  .bh-command-trigger {
+    height: var(--target-dock-min);
+    min-height: var(--target-dock-min);
+  }
+
+  .bh-command-trigger .bh-kbd,
+  .bh-dock-utilities {
+    display: none;
+  }
+
+  .bh-dock-overflow {
+    display: inline-flex;
   }
 
   .bh-launch-grid,

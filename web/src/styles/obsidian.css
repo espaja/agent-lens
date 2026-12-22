@@ -360,8 +360,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 28px;
-  min-height: 28px;
+  min-width: var(--target-control-min);
+  min-height: var(--target-control-min);
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -402,9 +402,10 @@
 
 
   .bh-nav-tab {
-    min-width: 38px;
-    height: 30px;
-    padding: 0 5px;
+    min-width: var(--target-touch-min);
+    min-height: var(--target-touch-min);
+    height: var(--target-touch-min);
+    padding: 0 6px;
     gap: 0;
     font-size: var(--text-caption);
   }
@@ -422,13 +423,20 @@
   }
 
   .bh-theme-toggle {
-    min-width: 30px;
-    height: 30px;
+    min-width: 36px;
+    min-height: var(--target-touch-min);
+    height: var(--target-touch-min);
     padding: 0 6px;
   }
 
+  .bh-locale-switch {
+    min-height: var(--target-touch-min);
+  }
+
   .bh-locale-btn {
-    min-width: 30px;
+    min-width: 32px;
+    min-height: 36px;
+    height: 36px;
     padding: 0 5px;
   }
 

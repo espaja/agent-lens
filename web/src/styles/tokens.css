@@ -39,6 +39,12 @@
   --focus-max-width: 760px;
   --sessions-rail-width: 252px;
 
+  /* Pointer & Touch Target Tokens (WCAG 2.2 SC 2.5.8) */
+  --target-inline-min: 24px;
+  --target-control-min: 30px;
+  --target-touch-min: 40px;
+  --target-dock-min: 44px;
+
   /* Warm Gallery Paper Neutral Ramp (chroma <= 15, WCAG AA >= 4.5:1) */
   --surface-canvas: #FAF9F6;
   --surface-card: #FFFFFF;
@@ -317,4 +323,28 @@ html.dark-film .mt-shell {
 @media (max-width: 959px) {
   .mt-shell { --text-display: 22px; }
   .mt-shell :is(input, textarea) { --text-body: 16px; }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  :root {
+    --target-inline-min: 40px;
+    --target-control-min: 40px;
+    --target-touch-min: 40px;
+  }
+}
+
+@media (max-width: 720px) {
+  :root {
+    --topbar-height: 52px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }

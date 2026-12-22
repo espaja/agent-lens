@@ -21,15 +21,15 @@
   outline-offset: 2px;
 }
 
-/* Tactile Buttons — All >= 28x28px */
+/* Tactile Buttons — Shared Target Token (30px desktop, >= 40px mobile/touch) */
 .bh-keycap-primary,
 .primary-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 30px;
-  min-width: 30px;
+  min-height: var(--target-control-min);
+  min-width: var(--target-control-min);
   padding: 0 var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -55,8 +55,8 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 30px;
-  min-width: 30px;
+  min-height: var(--target-control-min);
+  min-width: var(--target-control-min);
   padding: 0 var(--space-3);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -80,8 +80,8 @@
 .bh-icon-keycap,
 .bh-icon-compact,
 .icon-btn.is-square {
-  min-width: 30px;
-  min-height: 30px;
+  min-width: var(--target-control-min);
+  min-height: var(--target-control-min);
   padding: 0 6px;
 }
 

@@ -379,6 +379,7 @@ export const BOUNTY_EN: Record<string, string> = {
   "bounty.dock.placeholder": "New task...",
   "bounty.dock.policy": "Policy",
   "bounty.dock.bundle": "Batch",
+  "bounty.dock.more": "More actions",
   "bounty.launch.label": "Launch Mode",
   "bounty.launch.openAppTitle": "Open in Antigravity App",
   "bounty.launch.openAppDesc": "Prepare isolated worktree & HANDOFF.md, then hand off directly",

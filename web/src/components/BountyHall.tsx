@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Layers, Lock, ShieldCheck, X } from "lucide-react";
+import { Layers, Lock, MoreHorizontal, ShieldCheck, X } from "lucide-react";
 import type { BountyDraftIntent, BountyInspectIntent } from "../App";
 import {
   archiveImpossibleBounty,
@@ -100,6 +100,7 @@ export function BountyHall({
   const [modalLaunchMode, setModalLaunchMode] = useState<"open_app" | "background">("background");
   const [bundleOpen, setBundleOpen] = useState<boolean>(false);
   const [policyOpen, setPolicyOpen] = useState<boolean>(false);
+  const [dockMenuOpen, setDockMenuOpen] = useState<boolean>(false);
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -110,6 +111,8 @@ export function BountyHall({
   const loadSeqRef = useRef<number>(0);
   const busyIdsRef = useRef<Set<string>>(new Set());
   const toastSeqRef = useRef<number>(0);
+  const dockOverflowRef = useRef<HTMLDivElement | null>(null);
+  const dockOverflowBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -219,6 +222,29 @@ export function BountyHall({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [entryLocked, modalOpen, bundleOpen, policyOpen, drawerOpen]);
+
+  useEffect(() => {
+    if (!dockMenuOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDockMenuOpen(false);
+        dockOverflowBtnRef.current?.focus();
+      }
+    };
+    const handleOutsideClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (target && dockOverflowRef.current?.contains(target)) return;
+      setDockMenuOpen(false);
+      dockOverflowBtnRef.current?.focus();
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("click", handleOutsideClick);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("click", handleOutsideClick);
+    };
+  }, [dockMenuOpen]);
 
   const reconcileMutationResponse = useCallback(
     async (res?: BountyActionResponse | void) => {
@@ -425,6 +451,7 @@ export function BountyHall({
             disabled={entryLocked}
             className="bh-command-trigger"
             onClick={() => {
+              setDockMenuOpen(false);
               setModalLaunchMode("open_app");
               setModalOpen(true);
             }}
@@ -452,6 +479,58 @@ export function BountyHall({
             >
               <ShieldCheck size={13} className="icon-shrink" aria-hidden="true" />
               <span>{tx("bounty.dock.policy")}</span>
+            </button>
+          </div>
+
+          <div ref={dockOverflowRef} className="bh-dock-overflow">
+            {dockMenuOpen && (
+              <div
+                id="bh-dock-overflow-menu"
+                role="menu"
+                aria-label={tx("bounty.dock.more")}
+                className="bh-dock-overflow-menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="open-bundle-mobile"
+                  disabled={entryLocked}
+                  className="bh-keycap-quiet bh-dock-overflow-item"
+                  onClick={() => {
+                    setDockMenuOpen(false);
+                    setBundleOpen(true);
+                  }}
+                >
+                  <Layers size={15} className="icon-shrink" aria-hidden="true" />
+                  <span>{tx("bounty.dock.bundle")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="open-policy-mobile"
+                  className="bh-keycap-quiet bh-dock-overflow-item"
+                  onClick={() => {
+                    setDockMenuOpen(false);
+                    setPolicyOpen(true);
+                  }}
+                >
+                  <ShieldCheck size={15} className="icon-shrink" aria-hidden="true" />
+                  <span>{tx("bounty.dock.policy")}</span>
+                </button>
+              </div>
+            )}
+            <button
+              ref={dockOverflowBtnRef}
+              type="button"
+              data-action="dock-overflow"
+              aria-label={tx("bounty.dock.more")}
+              aria-haspopup="menu"
+              aria-expanded={dockMenuOpen}
+              aria-controls="bh-dock-overflow-menu"
+              className="bh-keycap-quiet bh-dock-overflow-btn"
+              onClick={() => setDockMenuOpen((open) => !open)}
+            >
+              <MoreHorizontal size={18} className="icon-shrink" aria-hidden="true" />
             </button>
           </div>
         </div>

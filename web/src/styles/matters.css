@@ -790,6 +790,10 @@
 }
 
 .mt-briefing-title-btn {
+  display: inline-flex;
+  align-items: center;
+  min-width: var(--target-inline-min);
+  min-height: var(--target-inline-min);
   padding: 0;
   border: 0;
   background: transparent;
@@ -1018,6 +1022,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: var(--target-inline-min);
+  min-height: var(--target-inline-min);
   padding: 0;
   border: 0;
   background: transparent;
@@ -1859,11 +1865,5 @@
 
   .chat-message.is-user {
     max-width: 92%;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mt-shell * {
-    transition: none;
   }
 }
