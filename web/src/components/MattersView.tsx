@@ -44,6 +44,7 @@ import {
   waitMatter,
 } from "../api/mattersClient";
 import { t, useLocale, type Locale } from "../i18n/locale";
+import { useRovingTabs } from "./ui/useRovingTabs";
 import type {
   BilingualPair,
   MatterAdaptiveBlock,
@@ -1755,6 +1756,81 @@ export function MattersView({
     );
   };
 
+  const railTabIds = useMemo(
+    () =>
+      summary.unassignedTraceCount > 0
+        ? (["briefing", "active", "unassigned", "resolved"] as const)
+        : (["briefing", "active", "resolved"] as const),
+    [summary.unassignedTraceCount],
+  );
+  const selectedRailTab: "briefing" | "active" | "unassigned" | "resolved" =
+    viewMode === "briefing" ? "briefing" : activeTab;
+
+  const selectRailTab = useCallback(
+    (next: "briefing" | "active" | "unassigned" | "resolved") => {
+      if (next === "briefing") {
+        setViewMode("briefing");
+        setActiveTab("active");
+        setMobileDetailOpen(true);
+        if (initialMatterCode) onClearInitialMatter?.();
+      } else if (next === "active") {
+        setActiveTab("active");
+        setViewMode("matter");
+        const first =
+          needsMeList[0] ?? pinnedList[0] ?? activeList[0] ?? waitingList[0] ?? proposedList[0];
+        if (first) {
+          if (initialMatterCode) onClearInitialMatter?.();
+          void openDetail(first.code);
+        }
+      } else if (next === "unassigned") {
+        setActiveTab("unassigned");
+        setViewMode("matter");
+      } else {
+        setActiveTab("resolved");
+        setViewMode("matter");
+        if (resolvedList[0] && resolvedList[0].code !== selectedCode) {
+          if (initialMatterCode) onClearInitialMatter?.();
+          void openDetail(resolvedList[0].code);
+        }
+      }
+    },
+    [
+      initialMatterCode,
+      onClearInitialMatter,
+      needsMeList,
+      pinnedList,
+      activeList,
+      waitingList,
+      proposedList,
+      resolvedList,
+      selectedCode,
+      openDetail,
+    ],
+  );
+
+  const railTabs = useRovingTabs<"briefing" | "active" | "unassigned" | "resolved">({
+    tabs: railTabIds,
+    activeTab: selectedRailTab,
+    onSelect: selectRailTab,
+    idPrefix: "mt-rail",
+  });
+
+  const detailTabIds = useMemo(
+    () =>
+      inlineDrawer !== null
+        ? (["files", "sessions", "customize", "activity"] as const)
+        : (["files", "sessions", "customize"] as const),
+    [inlineDrawer],
+  );
+  const detailTabs = useRovingTabs<"files" | "sessions" | "customize" | "activity">({
+    tabs: detailTabIds,
+    activeTab: inlineDrawer,
+    onSelect: (next) => {
+      setInlineDrawer(next === "activity" ? null : next);
+    },
+    idPrefix: "mt-detail",
+  });
+
   return (
     <section
       className={`mt-shell${railCollapsed ? " is-rail-collapsed" : ""}`}
@@ -1864,38 +1940,23 @@ export function MattersView({
 
           {hasAnyRecords && (
             <div className="mt-rail-filters">
-              <div className="mt-pills" role="tablist">
+              <div className="mt-pills" {...railTabs.tablistProps}>
                 <button
                   type="button"
-                  role="tab"
+                  {...railTabs.getTabProps("briefing")}
                   data-matters-tab="briefing"
-                  aria-selected={viewMode === "briefing"}
                   className={`mt-pill${viewMode === "briefing" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewMode("briefing");
-                    setActiveTab("active");
-                    setMobileDetailOpen(true);
-                    if (initialMatterCode) onClearInitialMatter?.();
-                  }}
+                  onClick={() => selectRailTab("briefing")}
                 >
                   <span>{t("matters.filter.briefing", undefined, locale)}</span>
                 </button>
 
                 <button
                   type="button"
-                  role="tab"
+                  {...railTabs.getTabProps("active")}
                   data-matters-tab="active"
-                  aria-selected={viewMode === "matter" && activeTab === "active"}
                   className={`mt-pill${viewMode === "matter" && activeTab === "active" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setActiveTab("active");
-                    const first =
-                      needsMeList[0] ?? pinnedList[0] ?? activeList[0] ?? waitingList[0] ?? proposedList[0];
-                    if (first) {
-                      if (initialMatterCode) onClearInitialMatter?.();
-                      void openDetail(first.code);
-                    }
-                  }}
+                  onClick={() => selectRailTab("active")}
                 >
                   <span>{t("matters.filter.active", undefined, locale)}</span>
                 </button>
@@ -1903,14 +1964,10 @@ export function MattersView({
                 {summary.unassignedTraceCount > 0 && (
                   <button
                     type="button"
-                    role="tab"
+                    {...railTabs.getTabProps("unassigned")}
                     data-matters-tab="unassigned"
-                    aria-selected={activeTab === "unassigned"}
                     className={`mt-pill${activeTab === "unassigned" ? " is-active" : ""}`}
-                    onClick={() => {
-                      setActiveTab("unassigned");
-                      setViewMode("matter");
-                    }}
+                    onClick={() => selectRailTab("unassigned")}
                   >
                     <span>{t("matters.filter.unassigned", undefined, locale)}</span>
                     <span className="mt-pill-num">{summary.unassignedTraceCount}</span>
@@ -1919,18 +1976,10 @@ export function MattersView({
 
                 <button
                   type="button"
-                  role="tab"
+                  {...railTabs.getTabProps("resolved")}
                   data-matters-tab="resolved"
-                  aria-selected={activeTab === "resolved"}
                   className={`mt-pill${activeTab === "resolved" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setActiveTab("resolved");
-                    setViewMode("matter");
-                    if (resolvedList[0] && resolvedList[0].code !== selectedCode) {
-                      if (initialMatterCode) onClearInitialMatter?.();
-                      void openDetail(resolvedList[0].code);
-                    }
-                  }}
+                  onClick={() => selectRailTab("resolved")}
                 >
                   <span>{t("matters.filter.resolved", undefined, locale)}</span>
                 </button>
@@ -2028,7 +2077,12 @@ export function MattersView({
           </div>
         )}
 
-        <div className="mt-rail-scroll">
+        <div
+          className="mt-rail-scroll"
+          {...(hasAnyRecords && selectedRailTab !== "briefing"
+            ? railTabs.getPanelProps(selectedRailTab)
+            : {})}
+        >
           {loading && !snapshot ? (
             <div className="mt-calm-empty">
               <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>
@@ -2297,7 +2351,11 @@ export function MattersView({
           </div>
         )}
 
-        <div className="mt-detail-scroll" key={viewMode === "briefing" ? "briefing" : selectedCode || "none"}>
+        <div
+          className="mt-detail-scroll"
+          key={viewMode === "briefing" ? "briefing" : selectedCode || "none"}
+          {...(hasAnyRecords && viewMode === "briefing" ? railTabs.getPanelProps("briefing") : {})}
+        >
           {viewMode === "briefing" ? (
             loading && !snapshot ? (
               <div className="mt-calm-empty">
@@ -2372,12 +2430,11 @@ export function MattersView({
                 {renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
 
                 {/* Quiet Inline Context Pills (Zero mandatory tab switching) */}
-                <div className="mt-dot-tabs" role="tablist">
+                <div className="mt-dot-tabs" {...detailTabs.tablistProps}>
                   <button
                     type="button"
-                    role="tab"
+                    {...detailTabs.getTabProps("files")}
                     data-detail-tab="files"
-                    aria-selected={inlineDrawer === "files"}
                     className={`mt-dot-tab${inlineDrawer === "files" ? " is-active" : ""}`}
                     onClick={() => setInlineDrawer((prev) => (prev === "files" ? null : "files"))}
                   >
@@ -2389,9 +2446,8 @@ export function MattersView({
 
                   <button
                     type="button"
-                    role="tab"
+                    {...detailTabs.getTabProps("sessions")}
                     data-detail-tab="sessions"
-                    aria-selected={inlineDrawer === "sessions"}
                     className={`mt-dot-tab${inlineDrawer === "sessions" ? " is-active" : ""}`}
                     onClick={() => setInlineDrawer((prev) => (prev === "sessions" ? null : "sessions"))}
                   >
@@ -2403,9 +2459,8 @@ export function MattersView({
 
                   <button
                     type="button"
-                    role="tab"
+                    {...detailTabs.getTabProps("customize")}
                     data-detail-tab="customize"
-                    aria-selected={inlineDrawer === "customize"}
                     className={`mt-dot-tab${inlineDrawer === "customize" ? " is-active" : ""}`}
                     onClick={() => setInlineDrawer((prev) => (prev === "customize" ? null : "customize"))}
                   >
@@ -2415,9 +2470,8 @@ export function MattersView({
                   {inlineDrawer !== null && (
                     <button
                       type="button"
-                      role="tab"
+                      {...detailTabs.getTabProps("activity")}
                       data-detail-tab="activity"
-                      aria-selected={false}
                       className="mt-dot-tab"
                       onClick={() => setInlineDrawer(null)}
                     >
@@ -2428,7 +2482,11 @@ export function MattersView({
 
                 {/* Inline Drawer: Files & Local Branch Scan */}
                 {inlineDrawer === "files" && (
-                  <section className="mt-inline-drawer" data-slot="matter-sources-section">
+                  <section
+                    className="mt-inline-drawer"
+                    data-slot="matter-sources-section"
+                    {...detailTabs.getPanelProps("files")}
+                  >
                     <div className="mt-section-head">
                       <h2 className="mt-section-heading">
                         {t("matters.drawer.sourcesTitle", undefined, locale)}
@@ -2657,7 +2715,11 @@ export function MattersView({
 
                 {/* Inline Drawer: Linked Conversations & External Web Chats */}
                 {inlineDrawer === "sessions" && (
-                  <section className="mt-inline-drawer" data-slot="matter-linked-sessions-section">
+                  <section
+                    className="mt-inline-drawer"
+                    data-slot="matter-linked-sessions-section"
+                    {...detailTabs.getPanelProps("sessions")}
+                  >
                     <div className="mt-section-head">
                       <h2 className="mt-section-heading">
                         {t("matters.drawer.linkedSessionsTitle", undefined, locale)}
@@ -2810,6 +2872,7 @@ export function MattersView({
                   <form
                     className="mt-inline-drawer mt-customize-form"
                     data-slot="matter-status-card"
+                    {...detailTabs.getPanelProps("customize")}
                     onSubmit={(e) => void handleSaveCustomize(e)}
                   >
                     <label className="mt-field">
@@ -2906,7 +2969,12 @@ export function MattersView({
                 <hr className="mt-hairline" />
 
                 {/* Compact Chronological Context History */}
-                <section className="mt-progress-section" data-slot="matter-progress-stepper">
+                <section
+                  className="mt-progress-section"
+                  data-slot="matter-progress-stepper"
+                  id={detailTabs.getPanelId("activity")}
+                  role={inlineDrawer === null ? "tabpanel" : undefined}
+                >
                   <div className="mt-section-head">
                     <h2 className="mt-section-heading">
                       {t("matters.drawer.timelineTitle", undefined, locale)}

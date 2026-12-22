@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
 import type { BountyDraftIntent } from "../App";
 import { createBounty } from "../api/bountyClient";
@@ -9,6 +9,7 @@ import type {
   BountyMode,
   BountyRepoOption,
 } from "../types/bounty";
+import { AccessibleListbox, type AccessibleListboxOption } from "./ui/AccessibleListbox";
 
 export interface NewBountyModalProps {
   open: boolean;
@@ -49,6 +50,17 @@ export function NewBountyModal({
 
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
   const prevOpenRef = useRef<boolean>(false);
+
+  const repoListboxOptions = useMemo<AccessibleListboxOption<BountyRepoOption>[]>(
+    () =>
+      repos.map((r) => ({
+        id: r.repoPath,
+        label: r.repoName,
+        value: r,
+        selected: repoPath === r.repoPath,
+      })),
+    [repos, repoPath],
+  );
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -207,46 +219,38 @@ export function NewBountyModal({
           {repos.length > 1 && (
             <div className="bh-field-group">
               <span className="bh-field-label">{tx("bounty.bundle.defaultRepo")}</span>
-              <div className="bh-repo-picker">
-                <button
-                  type="button"
-                  disabled={busy}
-                  aria-expanded={repoMenuOpen}
-                  aria-haspopup="listbox"
-                  className="bh-repo-trigger"
-                  onClick={() => setRepoMenuOpen((v) => !v)}
-                >
-                  <span className="bh-repo-trigger-name">
-                    {repos.find((r) => r.repoPath === repoPath)?.repoName ||
-                      repos[0]?.repoName ||
-                      repoPath}
-                  </span>
-                  <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
-                </button>
-                {repoMenuOpen && (
-                  <div className="bh-repo-popover" role="listbox">
-                    {repos.map((r) => {
-                      const isSel = repoPath === r.repoPath;
-                      return (
-                        <button
-                          key={r.repoPath}
-                          type="button"
-                          role="option"
-                          aria-selected={isSel}
-                          className={`bh-repo-option${isSel ? " is-selected" : ""}`}
-                          onClick={() => {
-                            setRepoPath(r.repoPath);
-                            setRepoMenuOpen(false);
-                          }}
-                        >
-                          <span className="bh-repo-option-name">{r.repoName}</span>
-                          {isSel && <Check size={12} className="icon-shrink" aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
+              <AccessibleListbox
+                mode="trigger"
+                idPrefix="bh-repo"
+                options={repoListboxOptions}
+                open={repoMenuOpen}
+                onOpenChange={setRepoMenuOpen}
+                onSelect={(opt) => setRepoPath(opt.value.repoPath)}
+                wrapperClassName="bh-repo-picker"
+                triggerClassName="bh-repo-trigger"
+                triggerDisabled={busy}
+                popoverClassName="bh-repo-popover"
+                listboxAriaLabel={tx("bounty.bundle.defaultRepo")}
+                renderTriggerContent={() => (
+                  <>
+                    <span className="bh-repo-trigger-name">
+                      {repos.find((r) => r.repoPath === repoPath)?.repoName ||
+                        repos[0]?.repoName ||
+                        repoPath}
+                    </span>
+                    <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
+                  </>
                 )}
-              </div>
+                optionClassName={(_, { isActive, isSelected }) =>
+                  `bh-repo-option${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`
+                }
+                renderOption={(opt, { isSelected }) => (
+                  <>
+                    <span className="bh-repo-option-name">{opt.value.repoName}</span>
+                    {isSelected && <Check size={12} className="icon-shrink" aria-hidden="true" />}
+                  </>
+                )}
+              />
             </div>
           )}
 

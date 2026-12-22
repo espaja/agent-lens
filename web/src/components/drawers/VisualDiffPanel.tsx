@@ -3,6 +3,7 @@ import { Camera, ChevronDown, ChevronRight, SlidersHorizontal } from "lucide-rea
 import { captureVisualDiff } from "../../api/bountyClient";
 import { t, useLocale } from "../../i18n/locale";
 import type { VisualArtifactItem } from "../../types/bounty";
+import { useRovingTabs } from "../ui/useRovingTabs";
 
 export interface VisualDiffPanelProps {
   bountyId: string; artifacts: VisualArtifactItem[]; changedFilePaths?: string[];
@@ -45,6 +46,16 @@ export function VisualDiffPanel({ bountyId, artifacts, changedFilePaths, probeAv
   const [expanded, setExpanded] = useState(false);
   const [userToggled, setUserToggled] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const vpTabIds = useMemo(
+    () => artifacts.map((_, idx) => String(idx)),
+    [artifacts],
+  );
+  const vpTabs = useRovingTabs<string>({
+    tabs: vpTabIds,
+    activeTab: vpTabIds[selectedIdx] ?? null,
+    onSelect: (id) => setSelectedIdx(Number(id)),
+    idPrefix: "bh-visual-vp",
+  });
   const [splitPct, setSplitPct] = useState(50);
   const [capturing, setCapturing] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
@@ -107,14 +118,14 @@ export function VisualDiffPanel({ bountyId, artifacts, changedFilePaths, probeAv
           {!active ? <p className="bh-visual-empty-hint">{disabledReason || tx("bounty.visual.emptyHint")}</p> : (
             <>
               <div className="bh-visual-meta-bar">
-                <div className="tp-well bh-visual-vp-tabs" role="tablist" aria-label={locale === "zh-CN" ? "已采集视口" : "Captured viewports"}>
+                <div className="tp-well bh-visual-vp-tabs" {...vpTabs.tablistProps} aria-label={locale === "zh-CN" ? "已采集视口" : "Captured viewports"}>
                   {artifacts.map((item, idx) => (
-                    <button key={`${item.attemptId}-${item.viewport}-${item.route}-${idx}`} type="button" role="tab" aria-selected={idx === selectedIdx} className={`bh-visual-vp-btn tp-mono${idx === selectedIdx ? " is-active" : ""}`} onClick={() => setSelectedIdx(idx)}>{item.viewport}</button>
+                    <button key={`${item.attemptId}-${item.viewport}-${item.route}-${idx}`} type="button" {...vpTabs.getTabProps(String(idx))} className={`bh-visual-vp-btn tp-mono${idx === selectedIdx ? " is-active" : ""}`} onClick={() => setSelectedIdx(idx)}>{item.viewport}</button>
                   ))}
                 </div>
                 <span className="bh-visual-route tp-mono" title={active.route}>{active.route}</span>
               </div>
-              <div className="bh-visual-stage">
+              <div className="bh-visual-stage" {...vpTabs.getPanelProps(String(selectedIdx))}>
                 <img src={active.baseUrl} alt={`${tx("bounty.visual.before")} (${active.viewport})`} className="bh-visual-img bh-visual-img-base" />
                 <div className="bh-visual-head-overlay" style={{ clipPath: `inset(0 0 0 ${splitPct}%)` }}>
                   <img src={active.headUrl} alt={`${tx("bounty.visual.after")} (${active.viewport})`} className="bh-visual-img bh-visual-img-head" />

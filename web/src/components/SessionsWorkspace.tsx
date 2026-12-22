@@ -30,6 +30,8 @@ import { DeliverablesBay } from "./DeliverablesBay";
 import { EquipmentLensBay } from "./EquipmentLensBay";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { RunCardiogramModule } from "./RunCardiogramModule";
+import { AccessibleListbox, type AccessibleListboxOption } from "./ui/AccessibleListbox";
+import { useRovingTabs } from "./ui/useRovingTabs";
 
 export interface SessionsWorkspaceProps {
   mockState: string | null;
@@ -685,6 +687,37 @@ export function SessionsWorkspace({
     return tabs;
   }, [activeDetail, repoReadRows.length, filesReadList.length, changedFilesCount, activeConfigCount, isMultiAgent, tx]);
 
+  const tabIds = useMemo<readonly SessionDetailTab[]>(
+    () => tabItems.map(([tabId]) => tabId),
+    [tabItems],
+  );
+  const sessionTabs = useRovingTabs<SessionDetailTab>({
+    tabs: tabIds,
+    activeTab,
+    onSelect: setActiveTab,
+    idPrefix: "sw-detail",
+  });
+
+  const wsFilterListboxOptions = useMemo<
+    AccessibleListboxOption<{ id: string; count: number }>[]
+  >(
+    () => [
+      {
+        id: "all",
+        label: tx("sessions.rail.allWorkspaces"),
+        value: { id: "all", count: nonProbeSessions.length },
+        selected: workspaceFilterId === "all",
+      },
+      ...workspaceOptions.map((ws) => ({
+        id: ws.id,
+        label: ws.label,
+        value: { id: ws.id, count: ws.sessionCount },
+        selected: workspaceFilterId === ws.id,
+      })),
+    ],
+    [workspaceOptions, workspaceFilterId, nonProbeSessions.length, tx],
+  );
+
   const visibleTools = showAllTools
     ? footprint.tools
     : footprint.tools.slice(0, MAX_INLINE_TOOLS);
@@ -719,50 +752,33 @@ export function SessionsWorkspace({
             )}
           </div>
 
-          <div className="sw-ws-filter-wrap">
-            <button
-              type="button"
-              aria-expanded={wsMenuOpen}
-              className="sw-ws-filter-btn"
-              onClick={() => setWsMenuOpen((v) => !v)}
-            >
-              <span className="sw-ws-filter-label">{activeWorkspaceLabel}</span>
-              <ChevronDown size={12} className="icon-shrink" aria-hidden="true" />
-            </button>
-            {wsMenuOpen && (
-              <div className="sw-ws-popover" role="listbox">
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={workspaceFilterId === "all"}
-                  className={`sw-ws-option${workspaceFilterId === "all" ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setWorkspaceFilterId("all");
-                    setWsMenuOpen(false);
-                  }}
-                >
-                  <span>{tx("sessions.rail.allWorkspaces")}</span>
-                  <span>{nonProbeSessions.length}</span>
-                </button>
-                {workspaceOptions.map((ws) => (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    role="option"
-                    aria-selected={workspaceFilterId === ws.id}
-                    className={`sw-ws-option${workspaceFilterId === ws.id ? " is-selected" : ""}`}
-                    onClick={() => {
-                      setWorkspaceFilterId(ws.id);
-                      setWsMenuOpen(false);
-                    }}
-                  >
-                    <span>{ws.label}</span>
-                    <span>{ws.sessionCount}</span>
-                  </button>
-                ))}
-              </div>
+          <AccessibleListbox
+            mode="trigger"
+            idPrefix="sw-ws-filter"
+            options={wsFilterListboxOptions}
+            open={wsMenuOpen}
+            onOpenChange={setWsMenuOpen}
+            onSelect={(opt) => setWorkspaceFilterId(opt.value.id)}
+            wrapperClassName="sw-ws-filter-wrap"
+            triggerClassName="sw-ws-filter-btn"
+            popoverClassName="sw-ws-popover"
+            listboxAriaLabel={tx("sessions.rail.allWorkspaces")}
+            renderTriggerContent={() => (
+              <>
+                <span className="sw-ws-filter-label">{activeWorkspaceLabel}</span>
+                <ChevronDown size={12} className="icon-shrink" aria-hidden="true" />
+              </>
             )}
-          </div>
+            optionClassName={(_, { isActive, isSelected }) =>
+              `sw-ws-option${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`
+            }
+            renderOption={(opt) => (
+              <>
+                <span>{opt.label}</span>
+                <span>{opt.value.count}</span>
+              </>
+            )}
+          />
 
           <select
             aria-hidden="true"
@@ -779,7 +795,7 @@ export function SessionsWorkspace({
           </select>
         </div>
 
-        <div className="sw-rail-list" role="list">
+        <ul className="sw-rail-list">
           {visibleSessions.map((s) => {
             const isSel = s.id === effectiveSelectedId;
             const live = isRunningStatus(s.status);
@@ -795,36 +811,38 @@ export function SessionsWorkspace({
             const durCompact = formatDurationCompact(s.durationSec);
             const fullTip = agoStr ? `${agoStr} · ${formatDurationShort(s.durationSec)}` : formatDurationShort(s.durationSec);
             return (
-              <button
-                key={s.id}
-                type="button"
-                data-session-item={s.id}
-                title={fullTip}
-                className={`sw-rail-item${isSel ? " is-selected" : ""}`}
-                onClick={() => setSelectedId(s.id)}
-              >
-                <span className="sw-rail-row-top">
-                  <span className="sw-rail-title-wrap">
-                    <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
-                    <span className="sw-rail-title">{s.title}</span>
-                  </span>
-                  {anomCount > 0 && (
-                    <span
-                      data-session-anomalies={anomCount}
-                      className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
-                    >
-                      {anomCount}
+              <li key={s.id} className="sw-rail-list-item">
+                <button
+                  type="button"
+                  data-session-item={s.id}
+                  aria-current={isSel ? "true" : undefined}
+                  title={fullTip}
+                  className={`sw-rail-item${isSel ? " is-selected" : ""}`}
+                  onClick={() => setSelectedId(s.id)}
+                >
+                  <span className="sw-rail-row-top">
+                    <span className="sw-rail-title-wrap">
+                      <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
+                      <span className="sw-rail-title">{s.title}</span>
                     </span>
-                  )}
-                </span>
-                <span className="sw-rail-row-sub">
-                  <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
-                  <span className="sw-rail-dur">{durCompact}</span>
-                </span>
-              </button>
+                    {anomCount > 0 && (
+                      <span
+                        data-session-anomalies={anomCount}
+                        className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
+                      >
+                        {anomCount}
+                      </span>
+                    )}
+                  </span>
+                  <span className="sw-rail-row-sub">
+                    <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
+                    <span className="sw-rail-dur">{durCompact}</span>
+                  </span>
+                </button>
+              </li>
             );
           })}
-        </div>
+        </ul>
       </aside>
 
       <div className="sw-canvas">
@@ -1036,14 +1054,13 @@ export function SessionsWorkspace({
                     </>
                   )}
 
-                  <nav className="sw-tabs-nav" role="tablist">
+                  <nav className="sw-tabs-nav" {...sessionTabs.tablistProps}>
                     {tabItems.map(([tabId, label, count]) => (
                       <button
                         key={tabId}
                         type="button"
-                        role="tab"
+                        {...sessionTabs.getTabProps(tabId)}
                         data-session-tab={tabId}
-                        aria-selected={activeTab === tabId}
                         className={`sw-tab-trigger${activeTab === tabId ? " is-active" : ""}`}
                         onClick={() => setActiveTab(tabId)}
                       >
@@ -1054,7 +1071,11 @@ export function SessionsWorkspace({
                   </nav>
 
                   {activeTab === "timeline" && (
-                    <div className="sw-section-list" data-slot="session-turns-list">
+                    <div
+                      className="sw-section-list"
+                      data-slot="session-turns-list"
+                      {...sessionTabs.getPanelProps("timeline")}
+                    >
                       {(activeDetail.turns ?? []).map((turn) => {
                         const isFocused =
                           focusedTurn?.sessionId === activeDetail.id &&
@@ -1074,34 +1095,25 @@ export function SessionsWorkspace({
                         return (
                           <div
                             key={turn.id}
-                            role="button"
-                            tabIndex={0}
                             data-turn-index={turn.turnIndex}
                             className={`sw-turn-row is-interactive${isFocused ? " is-focused" : ""}${!matchesTool ? " is-dimmed" : ""}`}
-                            onClick={() =>
-                              setFocusedTurn({
-                                sessionId: activeDetail.id,
-                                turnIndex: turn.turnIndex,
-                                seq: Date.now(),
-                              })
-                            }
-                            onKeyDown={(e) => {
-                              if (e.target !== e.currentTarget) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                setFocusedTurn({
-                                  sessionId: activeDetail.id,
-                                  turnIndex: turn.turnIndex,
-                                  seq: Date.now(),
-                                });
-                              }
-                            }}
                           >
                             <div className="sw-turn-head">
-                              <span className="sw-turn-title">
+                              <button
+                                type="button"
+                                className="sw-turn-title"
+                                aria-pressed={isFocused}
+                                onClick={() =>
+                                  setFocusedTurn({
+                                    sessionId: activeDetail.id,
+                                    turnIndex: turn.turnIndex,
+                                    seq: Date.now(),
+                                  })
+                                }
+                              >
                                 <span className="sw-turn-idx">{`#${turn.turnIndex}`}</span>
                                 <span>{turn.userPrompt || activeDetail.title}</span>
-                              </span>
+                              </button>
                               <span className="sw-turn-head-right">
                                 {savedBadge && onJumpToMatter && (
                                   <button
@@ -1262,7 +1274,11 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "read" && (
-                    <div className="dlv-list" data-slot="read-files-list">
+                    <div
+                      className="dlv-list"
+                      data-slot="read-files-list"
+                      {...sessionTabs.getPanelProps("read")}
+                    >
                       {repoReadRows.length === 0 && artReadRows.length === 0 ? (
                         <div className="sw-empty">—</div>
                       ) : (
@@ -1323,7 +1339,11 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "swarm" && isMultiAgent && (
-                    <div className="sw-section-list" data-slot="swarm-members-list">
+                    <div
+                      className="sw-section-list"
+                      data-slot="swarm-members-list"
+                      {...sessionTabs.getPanelProps("swarm")}
+                    >
                       {(activeDetail.roster ?? []).map((rm) => (
                         <div key={rm.id} className="sw-member-row">
                           <div className="sw-member-head">
@@ -1341,22 +1361,26 @@ export function SessionsWorkspace({
                   )}
 
                   {activeTab === "files" && (
-                    <DeliverablesBay
-                      deliverables={activeDetail.deliverables}
-                      filesModified={activeDetail.filesModified}
-                      onInspectFile={inspectFile}
-                    />
+                    <div {...sessionTabs.getPanelProps("files")}>
+                      <DeliverablesBay
+                        deliverables={activeDetail.deliverables}
+                        filesModified={activeDetail.filesModified}
+                        onInspectFile={inspectFile}
+                      />
+                    </div>
                   )}
 
                   {activeTab === "config" && (
-                    <EquipmentLensBay
-                      equipment={activeDetail.equipment}
-                      awakened={activeDetail.awakened}
-                      tokenBudget={activeDetail.tokenBudget}
-                      onInspectConfig={(cfg) =>
-                        inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
-                      }
-                    />
+                    <div {...sessionTabs.getPanelProps("config")}>
+                      <EquipmentLensBay
+                        equipment={activeDetail.equipment}
+                        awakened={activeDetail.awakened}
+                        tokenBudget={activeDetail.tokenBudget}
+                        onInspectConfig={(cfg) =>
+                          inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
+                        }
+                      />
+                    </div>
                   )}
                 </>
               ) : (

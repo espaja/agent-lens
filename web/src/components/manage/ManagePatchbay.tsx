@@ -1,10 +1,10 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
 } from "react";
 import {
@@ -59,6 +59,10 @@ import type {
 import { normalizeManageError, sanitizeServerMessage } from "../../utils/errorMessages";
 import { ConfirmCallout } from "./ConfirmCallout";
 import { FeedbackBanner } from "./FeedbackBanner";
+import {
+  AccessibleListbox,
+  type AccessibleListboxOption,
+} from "../ui/AccessibleListbox";
 import {
   formatSkillSourceSemantics,
   resolveEntryDisplayName,
@@ -430,18 +434,6 @@ function InlineSkillDetail({
   const [removeStoreOnUninstall, setRemoveStoreOnUninstall] = useState(skill.storeManaged);
   const [uninstalling, setUninstalling] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
-  const adderBoxRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!wsAdderOpen) return;
-    const onDocDown = (e: MouseEvent) => {
-      if (adderBoxRef.current && !adderBoxRef.current.contains(e.target as Node)) {
-        setWsAdderOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
-  }, [wsAdderOpen]);
 
   const curPayload = useMemo(() => deriveSkillMountPayload(skill), [skill]);
   const wsById = useMemo(() => new Map(workspaces.map((w) => [w.id, w])), [workspaces]);
@@ -578,6 +570,17 @@ function InlineSkillDetail({
   const preTok = skill.preloadTokens ?? Math.min(48, skill.tokens ?? 24);
   const bodyTok = skill.bodyTokens ?? skill.tokens ?? 0;
   const isBusy = busyKey !== null || upgrading || uninstalling;
+
+  const unmountedWorkspaceOptions = useMemo<AccessibleListboxOption<WorkspaceRef>[]>(
+    () =>
+      unmountedWorkspaces.map((w) => ({
+        id: w.id,
+        label: w.label,
+        value: w,
+        disabled: isBusy,
+      })),
+    [unmountedWorkspaces, isBusy],
+  );
   const isBundled = isHostBundledSkill(skill);
 
   const uniqueWsMounts = useMemo(() => {
@@ -897,68 +900,53 @@ function InlineSkillDetail({
               )}
 
             {skill.storeManaged && workspaces.length > curPayload.wsIds.length && (
-              <div className="wb-inline-adder" ref={adderBoxRef}>
-                <input
-                  type="text"
-                  className="wb-adder-input"
-                  value={wsQuery}
-                  placeholder={tx("manage.wb.addWsPlaceholder")}
-                  aria-label={tx("manage.scope.searchWorkspacesAria")}
-                  onFocus={() => setWsAdderOpen(true)}
-                  onChange={(e) => {
-                    setWsQuery(e.target.value);
-                    setWsAdderOpen(true);
-                  }}
-                  onKeyDown={(e: ReactKeyboardEvent<HTMLInputElement>) => {
-                    if (e.key === "Escape") {
-                      e.stopPropagation();
-                      setWsAdderOpen(false);
-                      setWsQuery("");
-                    } else if (e.key === "Enter" && unmountedWorkspaces[0]) {
-                      e.preventDefault();
-                      const pick = unmountedWorkspaces[0];
-                      setWsQuery("");
-                      setWsAdderOpen(false);
-                      void onToggleWorkspaceMount(skill, pick.id, true);
-                    }
-                  }}
-                />
-                {wsAdderOpen && (
-                  <div className="wb-popover is-adder" role="listbox">
-                    {unmountedWorkspaces.length === 0 ? (
-                      <div className="wb-popover-empty">
-                        {tx("manage.scope.noWorkspaceMatches", { query: wsQuery.trim() })}
-                      </div>
-                    ) : (
-                      unmountedWorkspaces.map((w) => (
-                        <button
-                          key={w.id}
-                          type="button"
-                          className="wb-popover-item"
-                          disabled={isBusy}
-                          onClick={() => {
-                            setWsQuery("");
-                            setWsAdderOpen(false);
-                            void onToggleWorkspaceMount(skill, w.id, true);
-                          }}
-                        >
-                          <span className="wb-popover-item-main">
-                            <Folder size={12} aria-hidden="true" />
-                            <span className="wb-popover-name">{w.label}</span>
-                            <span className="wb-popover-path">{w.relPath}</span>
-                          </span>
-                          <span className="wb-popover-meta">
-                            {tx("manage.wb.scopeRowMeta", {
-                              sessions: w.sessionCount || 0,
-                              mounts: w.mountedCount || 0,
-                            })}
-                          </span>
-                        </button>
-                      ))
-                    )}
+              <AccessibleListbox
+                mode="combobox"
+                idPrefix="wb-ws-adder"
+                options={unmountedWorkspaceOptions}
+                open={wsAdderOpen}
+                onOpenChange={setWsAdderOpen}
+                onSelect={(opt) => {
+                  setWsQuery("");
+                  void onToggleWorkspaceMount(skill, opt.value.id, true);
+                }}
+                query={wsQuery}
+                onQueryChange={setWsQuery}
+                openOnInputFocus
+                clearQueryOnEscape
+                wrapperClassName="wb-inline-adder"
+                inputClassName="wb-adder-input"
+                inputPlaceholder={tx("manage.wb.addWsPlaceholder")}
+                inputAriaLabel={tx("manage.scope.searchWorkspacesAria")}
+                popoverClassName="wb-popover is-adder"
+                listboxClassName="wb-popover-list"
+                emptyContent={
+                  <div className="wb-popover-empty">
+                    {tx("manage.scope.noWorkspaceMatches", { query: wsQuery.trim() })}
                   </div>
-                )}
-              </div>
+                }
+                optionClassName={(_, { isActive }) =>
+                  `wb-popover-item${isActive ? " is-active" : ""}`
+                }
+                renderOption={(opt) => {
+                  const w = opt.value;
+                  return (
+                    <>
+                      <span className="wb-popover-item-main">
+                        <Folder size={12} aria-hidden="true" />
+                        <span className="wb-popover-name">{w.label}</span>
+                        <span className="wb-popover-path">{w.relPath}</span>
+                      </span>
+                      <span className="wb-popover-meta">
+                        {tx("manage.wb.scopeRowMeta", {
+                          sessions: w.sessionCount || 0,
+                          mounts: w.mountedCount || 0,
+                        })}
+                      </span>
+                    </>
+                  );
+                }}
+              />
             )}
           </div>
         </div>
@@ -1058,9 +1046,8 @@ export function ManagePatchbay({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [bannerErr, setBannerErr] = useState<string | null>(null);
 
-  const scopePickerRef = useRef<HTMLDivElement | null>(null);
+  const scopeDescId = useId();
   const scopeInputRef = useRef<HTMLInputElement | null>(null);
-  const mountSkillRef = useRef<HTMLDivElement | null>(null);
   const mountSkillInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const updateCheckSeqRef = useRef(0);
@@ -1076,30 +1063,6 @@ export function ManagePatchbay({
   useEffect(() => {
     setBundledOpen(false);
   }, [activeScopeId]);
-
-  useEffect(() => {
-    if (!scopeOpen) return;
-    scopeInputRef.current?.focus();
-    const onDown = (e: MouseEvent) => {
-      if (scopePickerRef.current && !scopePickerRef.current.contains(e.target as Node)) {
-        setScopeOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [scopeOpen]);
-
-  useEffect(() => {
-    if (!mountSkillOpen) return;
-    mountSkillInputRef.current?.focus();
-    const onDown = (e: MouseEvent) => {
-      if (mountSkillRef.current && !mountSkillRef.current.contains(e.target as Node)) {
-        setMountSkillOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [mountSkillOpen]);
 
   const workspaces = useMemo(() => inventory.workspaces || [], [inventory.workspaces]);
   const wsById = useMemo(() => new Map(workspaces.map((w) => [w.id, w])), [workspaces]);
@@ -1694,6 +1657,55 @@ export function ManagePatchbay({
   const globalHooksCount = (inventory.hooks || []).filter((h) => h.scope === "global").length;
   const showBundledList = Boolean(q) || bundledOpen;
 
+  const scopeListboxOptions = useMemo<
+    AccessibleListboxOption<
+      | { kind: "global" }
+      | { kind: "workspace"; workspace: WorkspaceRef }
+    >[]
+  >(() => {
+    const items: AccessibleListboxOption<
+      { kind: "global" } | { kind: "workspace"; workspace: WorkspaceRef }
+    >[] = [];
+    if (!scopeQuery.trim()) {
+      items.push({
+        id: "global",
+        label: tx("manage.wb.globalLibraryTitle"),
+        value: { kind: "global" },
+        selected: isGlobalMode,
+      });
+    }
+    for (const w of scopeDropdownItems) {
+      items.push({
+        id: w.id,
+        label: w.label,
+        value: { kind: "workspace", workspace: w },
+        selected: effectiveScopeId === w.id,
+        group: "workspaces",
+      });
+    }
+    return items;
+  }, [scopeQuery, scopeDropdownItems, isGlobalMode, effectiveScopeId, tx]);
+
+  const scopeGroupHeaders = useMemo(
+    () => ({
+      workspaces: scopeQuery.trim()
+        ? tx("manage.wb.scopeMatchesGroup", { count: scopeDropdownItems.length })
+        : tx("manage.wb.scopeActiveGroup"),
+    }),
+    [scopeQuery, scopeDropdownItems.length, tx],
+  );
+
+  const mountSkillListboxOptions = useMemo<AccessibleListboxOption<ManagedSkill>[]>(
+    () =>
+      mountableStoreSkills.map((sk) => ({
+        id: sk.id,
+        label: sk.name,
+        value: sk,
+        disabled: busyKey !== null,
+      })),
+    [mountableStoreSkills, busyKey],
+  );
+
   return (
     <section
       className="wb-stage"
@@ -1702,76 +1714,75 @@ export function ManagePatchbay({
     >
       <div className="wb-canvas">
         <header className="wb-topbar">
-          <div className="wb-scope-picker" ref={scopePickerRef}>
-            <button
-              type="button"
-              data-slot="scope-switcher-trigger"
-              className="wb-scope-btn"
-              aria-haspopup="listbox"
-              aria-expanded={scopeOpen}
-              aria-label={tx("manage.wb.scopeAria")}
-              onClick={() => {
-                setScopeOpen((p) => !p);
-                setScopeQuery("");
-              }}
-            >
-              {activeWorkspace ? (
-                <Folder size={14} className="icon-shrink" aria-hidden="true" />
-              ) : (
-                <Globe size={14} className="icon-shrink" aria-hidden="true" />
-              )}
-              <span className="wb-scope-btn-name">
-                {activeWorkspace
-                  ? activeWorkspace.label
-                  : tx("manage.wb.globalLibraryTitle")}
-              </span>
-              {activeWorkspace && isCurrentBoundWorkspace(activeWorkspace) && (
-                <span className="wb-repo-badge">{tx("manage.wb.currentRepoBadge")}</span>
-              )}
-              <span className="wb-scope-btn-sub">
-                {activeWorkspace
-                  ? activeWorkspace.relPath
-                  : tx("manage.wb.globalLibrarySub")}
-              </span>
-              <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
-            </button>
-
-            {scopeOpen && (
-              <div className="wb-popover is-scope" role="listbox">
-                <div className="wb-popover-search">
-                  <Search size={13} className="wb-popover-search-icon" aria-hidden="true" />
-                  <input
-                    ref={scopeInputRef}
-                    type="text"
-                    className="wb-popover-input"
-                    value={scopeQuery}
-                    placeholder={tx("manage.wb.scopeSearchPlaceholder")}
-                    aria-label={tx("manage.wb.scopeSearchAria")}
-                    onChange={(e) => setScopeQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setScopeOpen(false);
-                      } else if (e.key === "Enter" && scopeQuery.trim() && scopeDropdownItems[0]) {
-                        e.preventDefault();
-                        onScopeChange(scopeDropdownItems[0].id);
-                        setScopeOpen(false);
-                      }
-                    }}
-                  />
-                </div>
-
-                {!scopeQuery.trim() && (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={isGlobalMode}
-                    className={`wb-popover-item${isGlobalMode ? " is-selected" : ""}`}
-                    onClick={() => {
-                      onScopeChange("global");
-                      setScopeOpen(false);
-                    }}
-                  >
+          <span id={scopeDescId} className="sr-only">
+            {tx("manage.wb.scopeAria")}
+          </span>
+          <AccessibleListbox
+            mode="combobox"
+            hasTrigger
+            idPrefix="wb-scope"
+            options={scopeListboxOptions}
+            open={scopeOpen}
+            onOpenChange={(next) => {
+              setScopeOpen(next);
+              if (next) setScopeQuery("");
+            }}
+            onSelect={(opt) => {
+              if (opt.value.kind === "global") {
+                onScopeChange("global");
+              } else {
+                onScopeChange(opt.value.workspace.id);
+              }
+            }}
+            query={scopeQuery}
+            onQueryChange={setScopeQuery}
+            inputRef={scopeInputRef}
+            wrapperClassName="wb-scope-picker"
+            triggerClassName="wb-scope-btn"
+            triggerDataSlot="scope-switcher-trigger"
+            triggerAriaDescribedBy={scopeDescId}
+            popoverClassName="wb-popover is-scope"
+            searchWrapClassName="wb-popover-search"
+            searchIcon={
+              <Search size={13} className="wb-popover-search-icon" aria-hidden="true" />
+            }
+            inputClassName="wb-popover-input"
+            inputPlaceholder={tx("manage.wb.scopeSearchPlaceholder")}
+            inputAriaLabel={tx("manage.wb.scopeSearchAria")}
+            listboxClassName="wb-popover-list"
+            listboxAriaLabel={tx("manage.wb.scopeAria")}
+            groupHeaders={scopeGroupHeaders}
+            groupLabelClassName="wb-popover-group-label"
+            renderTriggerContent={() => (
+              <>
+                {activeWorkspace ? (
+                  <Folder size={14} className="icon-shrink" aria-hidden="true" />
+                ) : (
+                  <Globe size={14} className="icon-shrink" aria-hidden="true" />
+                )}
+                <span className="wb-scope-btn-name">
+                  {activeWorkspace
+                    ? activeWorkspace.label
+                    : tx("manage.wb.globalLibraryTitle")}
+                </span>
+                {activeWorkspace && isCurrentBoundWorkspace(activeWorkspace) && (
+                  <span className="wb-repo-badge">{tx("manage.wb.currentRepoBadge")}</span>
+                )}
+                <span className="wb-scope-btn-sub">
+                  {activeWorkspace
+                    ? activeWorkspace.relPath
+                    : tx("manage.wb.globalLibrarySub")}
+                </span>
+                <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
+              </>
+            )}
+            optionClassName={(_, { isActive, isSelected }) =>
+              `wb-popover-item${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`
+            }
+            renderOption={(opt) => {
+              if (opt.value.kind === "global") {
+                return (
+                  <>
                     <span className="wb-popover-item-main">
                       <Globe size={13} aria-hidden="true" />
                       <span className="wb-popover-name">
@@ -1787,72 +1798,52 @@ export function ManagePatchbay({
                         skills: userSkills.length,
                       })}
                     </span>
-                  </button>
-                )}
-
-                <div className="wb-popover-group-label">
-                  {scopeQuery.trim()
-                    ? tx("manage.wb.scopeMatchesGroup", { count: scopeDropdownItems.length })
-                    : tx("manage.wb.scopeActiveGroup")}
-                </div>
-
-                <div className="wb-popover-list">
-                  {scopeDropdownItems.length === 0 ? (
-                    <div className="wb-popover-empty">
-                      {tx("manage.wb.scopeNoMatch", { query: scopeQuery.trim() })}
-                    </div>
-                  ) : (
-                    scopeDropdownItems.map((w) => {
-                      const mCnt = Math.max(
-                        w.mountedCount || 0,
-                        wsSkillMountCounts.get(w.id) || 0,
-                      );
-                      const isCurr = isCurrentBoundWorkspace(w);
-                      return (
-                        <button
-                          key={w.id}
-                          type="button"
-                          role="option"
-                          aria-selected={effectiveScopeId === w.id}
-                          className={`wb-popover-item${effectiveScopeId === w.id ? " is-selected" : ""}`}
-                          onClick={() => {
-                            onScopeChange(w.id);
-                            setScopeOpen(false);
-                          }}
-                        >
-                          <span className="wb-popover-item-main">
-                            <Folder size={13} aria-hidden="true" />
-                            <span className="wb-popover-name">{w.label}</span>
-                            {isCurr && (
-                              <span className="wb-repo-badge">
-                                {tx("manage.wb.currentRepoBadge")}
-                              </span>
-                            )}
-                            <span className="wb-popover-path">{w.relPath}</span>
-                          </span>
-                          <span className="wb-popover-meta">
-                            {tx("manage.wb.scopeRowMeta", {
-                              sessions: w.sessionCount || 0,
-                              mounts: mCnt,
-                            })}
-                          </span>
-                        </button>
-                      );
-                    })
-                  )}
-                </div>
-
-                {!scopeQuery.trim() && workspaces.length > scopeDropdownItems.length && (
-                  <div className="wb-popover-footer">
-                    {tx("manage.wb.scopeMoreHint", {
-                      shown: scopeDropdownItems.length,
-                      total: workspaces.length,
+                  </>
+                );
+              }
+              const w = opt.value.workspace;
+              const mCnt = Math.max(
+                w.mountedCount || 0,
+                wsSkillMountCounts.get(w.id) || 0,
+              );
+              const isCurr = isCurrentBoundWorkspace(w);
+              return (
+                <>
+                  <span className="wb-popover-item-main">
+                    <Folder size={13} aria-hidden="true" />
+                    <span className="wb-popover-name">{w.label}</span>
+                    {isCurr && (
+                      <span className="wb-repo-badge">
+                        {tx("manage.wb.currentRepoBadge")}
+                      </span>
+                    )}
+                    <span className="wb-popover-path">{w.relPath}</span>
+                  </span>
+                  <span className="wb-popover-meta">
+                    {tx("manage.wb.scopeRowMeta", {
+                      sessions: w.sessionCount || 0,
+                      mounts: mCnt,
                     })}
-                  </div>
-                )}
+                  </span>
+                </>
+              );
+            }}
+            emptyContent={
+              <div className="wb-popover-empty">
+                {tx("manage.wb.scopeNoMatch", { query: scopeQuery.trim() })}
               </div>
-            )}
-          </div>
+            }
+            footerContent={
+              !scopeQuery.trim() && workspaces.length > scopeDropdownItems.length ? (
+                <div className="wb-popover-footer">
+                  {tx("manage.wb.scopeMoreHint", {
+                    shown: scopeDropdownItems.length,
+                    total: workspaces.length,
+                  })}
+                </div>
+              ) : null
+            }
+          />
 
           <div className="pb-actions">
             <div className="pb-search-box">
@@ -2229,80 +2220,72 @@ export function ManagePatchbay({
 
                 <div className="wb-section-controls">
                   {!isGlobalMode && (
-                    <div className="wb-mount-picker" ref={mountSkillRef}>
-                      <button
-                        type="button"
-                        className="wb-filter-pill is-mount-trigger"
-                        aria-expanded={mountSkillOpen}
-                        onClick={() => {
-                          setMountSkillOpen((p) => !p);
-                          setMountSkillQuery("");
-                        }}
-                      >
-                        <span>{tx("manage.wb.mountSkillBtn")}</span>
-                        <ChevronDown size={11} aria-hidden="true" />
-                      </button>
-
-                      {mountSkillOpen && (
-                        <div className="wb-popover is-mount-skill" role="listbox">
-                          <div className="wb-popover-search">
-                            <Search
-                              size={12}
-                              className="wb-popover-search-icon"
-                              aria-hidden="true"
-                            />
-                            <input
-                              ref={mountSkillInputRef}
-                              type="text"
-                              className="wb-popover-input"
-                              value={mountSkillQuery}
-                              placeholder={tx("manage.wb.mountSkillSearch")}
-                              aria-label={tx("manage.wb.mountSkillSearch")}
-                              onChange={(e) => setMountSkillQuery(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") {
-                                  e.stopPropagation();
-                                  setMountSkillOpen(false);
-                                }
-                              }}
-                            />
-                          </div>
-                          <div className="wb-popover-list">
-                            {mountableStoreSkills.length === 0 ? (
-                              <div className="wb-popover-empty">
-                                {tx("manage.wb.mountSkillEmpty")}
-                              </div>
-                            ) : (
-                              mountableStoreSkills.map((sk) => (
-                                <button
-                                  key={sk.id}
-                                  type="button"
-                                  className="wb-popover-item"
-                                  disabled={busyKey !== null}
-                                  onClick={() => {
-                                    setMountSkillOpen(false);
-                                    void handleToggleWorkspaceMount(
-                                      sk,
-                                      effectiveScopeId,
-                                      true,
-                                    );
-                                  }}
-                                >
-                                  <span className="wb-popover-item-main">
-                                    <Plus size={12} aria-hidden="true" />
-                                    <span className="wb-popover-name">{sk.name}</span>
-                                  </span>
-                                  <span className="wb-popover-meta">
-                                    {fmtInt(sk.preloadTokens ?? 24)} /{" "}
-                                    {fmtInt(sk.bodyTokens ?? sk.tokens)} tok
-                                  </span>
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        </div>
+                    <AccessibleListbox
+                      mode="combobox"
+                      hasTrigger
+                      idPrefix="wb-mount-skill"
+                      options={mountSkillListboxOptions}
+                      open={mountSkillOpen}
+                      onOpenChange={(next) => {
+                        setMountSkillOpen(next);
+                        if (next) setMountSkillQuery("");
+                      }}
+                      onSelect={(opt) => {
+                        void handleToggleWorkspaceMount(
+                          opt.value,
+                          effectiveScopeId,
+                          true,
+                        );
+                      }}
+                      query={mountSkillQuery}
+                      onQueryChange={setMountSkillQuery}
+                      inputRef={mountSkillInputRef}
+                      wrapperClassName="wb-mount-picker"
+                      triggerClassName="wb-filter-pill is-mount-trigger"
+                      popoverClassName="wb-popover is-mount-skill"
+                      searchWrapClassName="wb-popover-search"
+                      searchIcon={
+                        <Search
+                          size={12}
+                          className="wb-popover-search-icon"
+                          aria-hidden="true"
+                        />
+                      }
+                      inputClassName="wb-popover-input"
+                      inputPlaceholder={tx("manage.wb.mountSkillSearch")}
+                      inputAriaLabel={tx("manage.wb.mountSkillSearch")}
+                      listboxClassName="wb-popover-list"
+                      listboxAriaLabel={tx("manage.wb.mountSkillBtn")}
+                      renderTriggerContent={() => (
+                        <>
+                          <span>{tx("manage.wb.mountSkillBtn")}</span>
+                          <ChevronDown size={11} aria-hidden="true" />
+                        </>
                       )}
-                    </div>
+                      optionClassName={(_, { isActive }) =>
+                        `wb-popover-item${isActive ? " is-active" : ""}`
+                      }
+                      renderOption={(opt) => {
+                        const sk = opt.value;
+                        return (
+                          <>
+                            <span className="wb-popover-item-main">
+                              <Plus size={12} aria-hidden="true" />
+                              <span className="wb-popover-name">{sk.name}</span>
+                            </span>
+                            <span className="wb-popover-meta">
+                              {fmtInt(sk.preloadTokens ?? 24)} /{" "}
+                              {fmtInt(sk.bodyTokens ?? sk.tokens)} tok
+                            </span>
+                          </>
+                        );
+                      }}
+                      emptyContent={
+                        <div className="wb-popover-empty">
+                          {tx("manage.wb.mountSkillEmpty")}
+                        </div>
+                      }
+                    />
                   )}
 
                   {!q && isGlobalMode && userSkills.length > 0 && (

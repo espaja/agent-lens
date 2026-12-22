@@ -192,7 +192,8 @@
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.wb-popover-item:hover {
+.wb-popover-item:hover,
+.wb-popover-item.is-active {
   background: var(--surface-hover);
 }
 

@@ -585,6 +585,7 @@
 }
 
 .bh-repo-option:hover,
+.bh-repo-option.is-active,
 .bh-repo-option.is-selected {
   background: var(--surface-subtle);
   color: var(--text-primary);

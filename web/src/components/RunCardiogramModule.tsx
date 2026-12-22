@@ -13,6 +13,7 @@ import type {
   OscilloscopeStep,
   SessionDetailResponse,
 } from "../types/lens";
+import { useRovingTabs } from "./ui/useRovingTabs";
 
 export interface RunCardiogramModuleProps {
   detail: SessionDetailResponse;
@@ -135,6 +136,17 @@ export function RunCardiogramModule({
     const handles = Array.from(new Set((osc.lanes ?? []).map((l) => l.handle).filter(Boolean)));
     return handles.length > 1 ? handles : [];
   }, [osc.lanes]);
+
+  const agentTabIds = useMemo(
+    () => ["all", ...multiAgentHandles],
+    [multiAgentHandles],
+  );
+  const agentTabs = useRovingTabs<string>({
+    tabs: agentTabIds,
+    activeTab: agentFilter,
+    onSelect: setAgentFilter,
+    idPrefix: "osc-agent",
+  });
 
   const visibleSteps = useMemo<OscilloscopeStep[]>(() => {
     const base = osc.steps.length > 0 ? osc.steps : buildFallbackOscilloscope(detail).steps;
@@ -572,11 +584,10 @@ export function RunCardiogramModule({
       </div>
 
       {multiAgentHandles.length > 1 && (
-        <div className="osc-agent-pills" role="tablist">
+        <div className="osc-agent-pills" {...agentTabs.tablistProps}>
           <button
             type="button"
-            role="tab"
-            aria-selected={agentFilter === "all"}
+            {...agentTabs.getTabProps("all")}
             className={`osc-jump-pill${agentFilter === "all" ? " is-active" : ""}`}
             onClick={() => setAgentFilter("all")}
           >
@@ -586,8 +597,7 @@ export function RunCardiogramModule({
             <button
               key={h}
               type="button"
-              role="tab"
-              aria-selected={agentFilter === h}
+              {...agentTabs.getTabProps(h)}
               className={`osc-jump-pill${agentFilter === h ? " is-active" : ""}`}
               onClick={() => setAgentFilter(h)}
             >
@@ -597,6 +607,10 @@ export function RunCardiogramModule({
         </div>
       )}
 
+      <div
+        className="osc-agent-panel"
+        {...(multiAgentHandles.length > 1 ? agentTabs.getPanelProps(agentFilter) : {})}
+      >
       <div
         ref={trackRef}
         role="slider"
@@ -742,6 +756,7 @@ export function RunCardiogramModule({
             )}
           </div>
         )}
+      </div>
       </div>
     </section>
   );

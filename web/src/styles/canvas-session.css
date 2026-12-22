@@ -150,6 +150,7 @@
 }
 
 .sw-ws-option:hover,
+.sw-ws-option.is-active,
 .sw-ws-option.is-selected {
   background: var(--surface-hover);
   color: var(--text-primary);
@@ -163,7 +164,14 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  list-style: none;
+  margin: 0;
   padding: var(--space-2) 0;
+}
+
+.sw-rail-list-item {
+  margin: 0;
+  padding: 0;
 }
 
 .sw-rail-item {
@@ -588,6 +596,20 @@
   line-height: var(--leading-relaxed);
   color: var(--text-primary);
   overflow-wrap: anywhere;
+}
+
+button.sw-turn-title {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.sw-turn-title:focus-visible {
+  outline: 2px solid var(--focus-ring, currentColor);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 .sw-turn-idx {

@@ -32,6 +32,7 @@ import { ManagePatchbay } from "./manage/ManagePatchbay";
 import { SkillInstallWizard } from "./manage/SkillInstallWizard";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
+import { useRovingTabs } from "./ui/useRovingTabs";
 
 export interface ManageViewProps {
   active: boolean;
@@ -111,6 +112,21 @@ export function ManageView({
   const [selectedFindingId, setSelectedFindingId] = useState(
     () => initInv?.auditFindings?.[0]?.id || "",
   );
+  const findingTabIds = useMemo(
+    () => (inventory?.auditFindings ?? []).map((f) => f.id),
+    [inventory?.auditFindings],
+  );
+  const activeFindingTabId = useMemo(() => {
+    const list = inventory?.auditFindings ?? [];
+    if (list.length === 0) return null;
+    return list.find((f) => f.id === selectedFindingId)?.id ?? list[0].id;
+  }, [inventory?.auditFindings, selectedFindingId]);
+  const findingTabs = useRovingTabs<string>({
+    tabs: findingTabIds,
+    activeTab: activeFindingTabId,
+    onSelect: setSelectedFindingId,
+    idPrefix: "wb-findings",
+  });
   const [installResetNonce, setInstallResetNonce] = useState(0);
   const [bundleResetNonce, setBundleResetNonce] = useState(0);
   const [exportingBundle, setExportingBundle] = useState(false);
@@ -505,7 +521,7 @@ export function ManageView({
               {modalMode === "health" && (
                 <>
                   {findings.length > 1 && (
-                    <div className="wb-finding-pills" role="tablist">
+                    <div className="wb-finding-pills" {...findingTabs.tablistProps}>
                       {findings.map((f) => {
                         const plain = formatFindingPlainCopy(f);
                         const isSel = selectedFinding?.id === f.id;
@@ -513,8 +529,7 @@ export function ManageView({
                           <button
                             key={f.id}
                             type="button"
-                            role="tab"
-                            aria-selected={isSel}
+                            {...findingTabs.getTabProps(f.id)}
                             data-finding-id={f.id}
                             className={`wb-filter-pill${isSel ? " is-active" : ""}`}
                             onClick={() => setSelectedFindingId(f.id)}
@@ -525,18 +540,24 @@ export function ManageView({
                       })}
                     </div>
                   )}
-                  <HealthDetailPanel
-                    selectedFinding={selectedFinding}
-                    allFindings={findings}
-                    search=""
-                    backupDisplayPath={backupDisplayPath}
-                    copiedKey={copiedKey}
-                    onCopy={handleCopyText}
-                    onClearSearch={() => setSearch("")}
-                    onReloadInventory={loadInventory}
-                    onMutated={onMutated}
-                    panelKeyHandlerRef={panelKeyHandlerRef}
-                  />
+                  <div
+                    {...(findings.length > 1 && selectedFinding
+                      ? findingTabs.getPanelProps(selectedFinding.id)
+                      : {})}
+                  >
+                    <HealthDetailPanel
+                      selectedFinding={selectedFinding}
+                      allFindings={findings}
+                      search=""
+                      backupDisplayPath={backupDisplayPath}
+                      copiedKey={copiedKey}
+                      onCopy={handleCopyText}
+                      onClearSearch={() => setSearch("")}
+                      onReloadInventory={loadInventory}
+                      onMutated={onMutated}
+                      panelKeyHandlerRef={panelKeyHandlerRef}
+                    />
+                  </div>
                 </>
               )}
             </div>
