@@ -1193,3 +1193,297 @@ def get_mock_matters_discover_payload(query: str, mock_state: Optional[str] = No
             {"sessionId": "sess-repo-main-001", "agent": "Antigravity", "title": "Deterministic repo-hash via realpath", "workspace": "agent-lens", "updatedDate": "2026-12-02", "recommended": True},
         ],
     }
+
+
+def _build_mock_conversations() -> List[Dict[str, Any]]:
+    base_ts = 1764669600
+    return [
+        {
+            "id": "sess-dlv-ready-001",
+            "app": "Antigravity",
+            "title": "[dlv-ready-001] Linear cherry-pick fallback when repo HEAD advances",
+            "updated": base_ts + 720,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-ready-001 inside {_WT_BASE}/dlv-ready-001",
+                    "stamp": "2026-12-02T10:10:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Implemented linear cherry-pick fallback in lens_data/bounty/sandbox.py and verified merge_gate passes with 0 violations.",
+                    "stamp": "2026-12-02T10:12:00Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-exp-triage-002",
+            "app": "Antigravity",
+            "title": "[exp-triage-002] Spike compact 420px layout density tokens",
+            "updated": base_ts + 780,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty exp-triage-002 inside {_WT_BASE}/exp-triage-002",
+                    "stamp": "2026-12-02T10:11:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Captured compact 420px layout density token notes in notes.md and confirmed zero horizontal overflow.",
+                    "stamp": "2026-12-02T10:13:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-dlv-blocked-001",
+            "app": "Antigravity CLI",
+            "title": "[dlv-blocked-001] Strict schema validation for webhook payload decoders",
+            "updated": base_ts + 312,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-blocked-001 inside {_WT_BASE}/dlv-blocked-001",
+                    "stamp": "2026-12-02T10:02:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Added strict payload field checks in decoder.py and ran unit_tests.",
+                    "stamp": "2026-12-02T10:03:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Inspect the failing signature KeyError in test_decoder_strict_mode.",
+                    "stamp": "2026-12-02T10:04:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "Blocked on strike 2: AssertionError 500 != 400 due to missing signature guard in decoder.py.",
+                    "stamp": "2026-12-02T10:05:12Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-dlv-run-001",
+            "app": "Antigravity",
+            "title": "[dlv-run-001] Restore worktree read-only locks before removal",
+            "updated": base_ts + 895,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-run-001 inside {_WT_BASE}/dlv-run-001",
+                    "stamp": "2026-12-02T10:00:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Refactoring worktree cleanup path in lens_data/bounty/sandbox.py to restore read-only locks.",
+                    "stamp": "2026-12-02T10:14:55Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-exp-run-002",
+            "app": "Antigravity CLI",
+            "title": "[exp-run-002] Prototype zero-copy diff streamer",
+            "updated": base_ts + 880,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty exp-run-002 inside {_WT_BASE}/exp-run-002",
+                    "stamp": "2026-12-02T10:00:40Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Prototyping zero-copy diff chunk streaming for large worktree patches.",
+                    "stamp": "2026-12-02T10:14:40Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-repo-main-001",
+            "app": "Antigravity",
+            "title": "[dlv-merged-003] Deterministic repo-hash via realpath",
+            "updated": base_ts - 600,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Normalize repo root with realpath before hashing in lens_data/bounty/models.py.",
+                    "stamp": "2026-12-02T09:45:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Updated repo hash helper to resolve symlinks via os.path.realpath before SHA-256.",
+                    "stamp": "2026-12-02T09:47:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Run merge_gate and verify deterministic repo-hash unit tests.",
+                    "stamp": "2026-12-02T09:48:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "All checks passed and commit a1b2c3d4 merged cleanly into main.",
+                    "stamp": "2026-12-02T09:50:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-auto-audit-001",
+            "app": "Antigravity CLI",
+            "title": "Automated nightly config drift verification",
+            "updated": base_ts - 1800,
+            "turns": 1,
+            "system": 1,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Run automated read-only workspace config drift check.",
+                    "stamp": "2026-12-02T09:30:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Completed read-only scan with 1 informational copy check finding.",
+                    "stamp": "2026-12-02T09:30:18Z",
+                },
+            ],
+            "links": [],
+        },
+    ]
+
+
+def get_mock_conversations_payload(
+    *,
+    query: str = "",
+    app: str = "",
+    system: bool = False,
+    offset: int = 0,
+    sid: str = "",
+    turn: int = 1,
+) -> Dict[str, Any]:
+    rows = _build_mock_conversations()
+    if sid:
+        found = next((r for r in rows if r["id"] == sid), None)
+        if found is None:
+            return {"ready": True, "item": None}
+        total_turns = max(1, int(found["turns"]))
+        first = max(1, min(int(turn or 1), total_turns))
+        msgs = [
+            copy.deepcopy(m)
+            for m in found["messages"]
+            if first <= int(m["turn"]) < first + 20
+        ]
+        item = {
+            "id": found["id"],
+            "app": found["app"],
+            "title": found["title"],
+            "updated": found["updated"],
+            "turns": found["turns"],
+            "system": found["system"],
+            "partial": found["partial"],
+            "summaries": found["summaries"],
+        }
+        return {
+            "ready": True,
+            "item": item,
+            "first": first,
+            "messages": msgs,
+            "links": copy.deepcopy(found["links"]),
+        }
+
+    sys_flag = 1 if system else 0
+    scoped = [r for r in rows if r["system"] == sys_flag and r["turns"] > 0]
+    apps = sorted({r["app"] for r in scoped})
+    needle = (query or "").strip().lower()
+    matched: List[Dict[str, Any]] = []
+    for r in scoped:
+        if app and r["app"] != app:
+            continue
+        hit: Optional[int] = None
+        if needle:
+            title_hit = needle in r["title"].lower()
+            for m in r["messages"]:
+                if needle in m["body"].lower():
+                    hit = int(m["turn"])
+                    break
+            if not title_hit and hit is None:
+                continue
+        matched.append({
+            "id": r["id"],
+            "app": r["app"],
+            "title": r["title"],
+            "updated": r["updated"],
+            "turns": r["turns"],
+            "summaries": r["summaries"],
+            "hit": hit,
+        })
+    matched.sort(key=lambda item: (-int(item["updated"]), item["id"]))
+    start_idx = max(0, int(offset or 0))
+    page = matched[start_idx : start_idx + 60]
+    return {
+        "ready": True,
+        "items": page,
+        "total": len(matched),
+        "apps": apps,
+    }
+

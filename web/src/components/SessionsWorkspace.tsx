@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, ExternalLink, RefreshCw, Search, X } from "lucide-react";
+import { ExternalLink, RefreshCw, Search, X } from "lucide-react";
 import type { BountyDraftIntent } from "../App";
 import {
   fetchSessionDetail,
@@ -30,6 +30,7 @@ import { DeliverablesBay } from "./DeliverablesBay";
 import { EquipmentLensBay } from "./EquipmentLensBay";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { RunCardiogramModule } from "./RunCardiogramModule";
+import { TactilePicker } from "./TactilePicker";
 
 export interface SessionsWorkspaceProps {
   mockState: string | null;
@@ -236,7 +237,6 @@ export function SessionsWorkspace({
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [workspaceFilterId, setWorkspaceFilterId] = useState<string>("all");
-  const [wsMenuOpen, setWsMenuOpen] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [inspectorStack, setInspectorStack] = useState<InspectorPayload[]>([]);
 
@@ -390,13 +390,17 @@ export function SessionsWorkspace({
     [snapshot?.workspaces],
   );
 
-  const activeWorkspaceLabel = useMemo(() => {
-    if (workspaceFilterId === "all") return tx("sessions.rail.allWorkspaces");
-    return (
-      workspaceOptions.find((w) => w.id === workspaceFilterId)?.label ??
-      tx("sessions.rail.allWorkspaces")
-    );
-  }, [workspaceFilterId, workspaceOptions, tx]);
+  const workspacePickerOptions = useMemo(
+    () => [
+      { value: "all", label: tx("sessions.rail.allWorkspaces"), meta: nonProbeSessions.length },
+      ...workspaceOptions.map((ws) => ({
+        value: ws.id,
+        label: ws.label,
+        meta: ws.sessionCount,
+      })),
+    ],
+    [workspaceOptions, nonProbeSessions.length, tx],
+  );
 
   const selectedSummary = useMemo(
     () => visibleSessions.find((s) => s.id === effectiveSelectedId) ?? null,
@@ -720,48 +724,14 @@ export function SessionsWorkspace({
           </div>
 
           <div className="sw-ws-filter-wrap">
-            <button
-              type="button"
-              aria-expanded={wsMenuOpen}
-              className="sw-ws-filter-btn"
-              onClick={() => setWsMenuOpen((v) => !v)}
-            >
-              <span className="sw-ws-filter-label">{activeWorkspaceLabel}</span>
-              <ChevronDown size={12} className="icon-shrink" aria-hidden="true" />
-            </button>
-            {wsMenuOpen && (
-              <div className="sw-ws-popover" role="listbox">
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={workspaceFilterId === "all"}
-                  className={`sw-ws-option${workspaceFilterId === "all" ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setWorkspaceFilterId("all");
-                    setWsMenuOpen(false);
-                  }}
-                >
-                  <span>{tx("sessions.rail.allWorkspaces")}</span>
-                  <span>{nonProbeSessions.length}</span>
-                </button>
-                {workspaceOptions.map((ws) => (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    role="option"
-                    aria-selected={workspaceFilterId === ws.id}
-                    className={`sw-ws-option${workspaceFilterId === ws.id ? " is-selected" : ""}`}
-                    onClick={() => {
-                      setWorkspaceFilterId(ws.id);
-                      setWsMenuOpen(false);
-                    }}
-                  >
-                    <span>{ws.label}</span>
-                    <span>{ws.sessionCount}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            <TactilePicker
+              value={workspaceFilterId}
+              options={workspacePickerOptions}
+              onChange={setWorkspaceFilterId}
+              ariaLabel={tx("sessions.rail.allWorkspaces")}
+              triggerClassName="sw-ws-filter-btn"
+              popoverClassName="sw-ws-popover"
+            />
           </div>
 
           <select
@@ -1194,35 +1164,32 @@ export function SessionsWorkspace({
                                   void submitTurnAttach(e, activeDetail.id, turn.turnIndex)
                                 }
                               >
-                                <select
-                                  className="sw-turn-attach-select"
-                                  aria-label={tx("matters.unassigned.selectTarget")}
+                                <TactilePicker
                                   value={attachTargetCode}
-                                  onChange={(e) => setAttachTargetCode(e.target.value)}
-                                >
-                                  {matterChoices.map((m) => (
-                                    <option key={m.id} value={m.code}>
-                                      {localized(m, locale).displayTitle.slice(0, 24)}
-                                    </option>
-                                  ))}
-                                  <option value="__inbox__">
-                                    {tx("matters.filter.unassigned")}
-                                  </option>
-                                </select>
-                                <select
-                                  className="sw-turn-attach-select"
-                                  aria-label={isZh ? "记录类型" : "Record kind"}
+                                  options={[
+                                    ...matterChoices.map((m) => ({
+                                      value: m.code,
+                                      label: localized(m, locale).displayTitle.slice(0, 24),
+                                    })),
+                                    {
+                                      value: "__inbox__",
+                                      label: tx("matters.filter.unassigned"),
+                                    },
+                                  ]}
+                                  onChange={setAttachTargetCode}
+                                  ariaLabel={tx("matters.unassigned.selectTarget")}
+                                  triggerClassName="sw-turn-attach-select"
+                                />
+                                <TactilePicker
                                   value={attachKind}
-                                  onChange={(e) =>
-                                    setAttachKind(e.target.value as TurnAttachKind)
-                                  }
-                                >
-                                  {TURN_ATTACH_KINDS.map((k) => (
-                                    <option key={k} value={k}>
-                                      {tx(`matters.mode.${k}`)}
-                                    </option>
-                                  ))}
-                                </select>
+                                  options={TURN_ATTACH_KINDS.map((k) => ({
+                                    value: k,
+                                    label: tx(`matters.mode.${k}`),
+                                  }))}
+                                  onChange={(val) => setAttachKind(val as TurnAttachKind)}
+                                  ariaLabel={tx("sessions.archive.recordKind")}
+                                  triggerClassName="sw-turn-attach-select"
+                                />
                                 <input
                                   type="text"
                                   className="sw-turn-attach-input"

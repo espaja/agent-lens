@@ -894,7 +894,18 @@ def dispatch_request(
     if path == "/api/health":
         return _json_response(HTTPStatus.OK, {"ok": True, "status": "ok", "mockOnly": True} if mock_only else store.get_health(), origin=origin)
 
-    if path == "/api/conversations" and not mock_only:
+    if path == "/api/conversations":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_conversations_payload
+            result = get_mock_conversations_payload(
+                query=_q1(query, "q"),
+                app=_q1(query, "app"),
+                system=_q1(query, "system") == "1",
+                offset=_int_or(_q1(query, "offset"), 0) or 0,
+                sid=_q1(query, "id"),
+                turn=_int_or(_q1(query, "turn"), 1) or 1,
+            )
+            return _json_response(HTTPStatus.OK, result, origin=origin)
         from .session_archive import browse
         result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
                         system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
