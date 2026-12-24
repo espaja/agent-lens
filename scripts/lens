@@ -27,8 +27,9 @@ if [ -z "${LENS_PYTHON:-}" ] && [ "$(command -v python3)" = /usr/bin/python3 ] &
 fi
 
 case "${1:-}" in
-  replay|write-card|sync-sessions)
+  recent|replay|write-card|sync-sessions)
     case "$1" in
+      recent) module=lens_data.recent_work ;;
       replay) module=lens_data.matter_ledger.replay ;;
       write-card) module=lens_data.matter_ledger.card ;;
       sync-sessions) module=lens_data.session_archive ;;

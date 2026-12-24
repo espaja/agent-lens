@@ -2980,7 +2980,7 @@ def resolve_attention_inbox_batch(repo_root: pathlib.Path, *, bounty_ids: Sequen
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
+    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: recent, sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
     sub = parser.add_subparsers(dest="command")
 
     def _add(name: str, *, need_id: bool = False, with_json: bool = True) -> argparse.ArgumentParser:

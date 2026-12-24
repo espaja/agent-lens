@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
+import { LiveRecent } from "./RecentWork";
 import { fetchMatters } from "../api/mattersClient";
 import { useLocale } from "../i18n/locale";
 import type { MatterProfileItem } from "../types/matters";
@@ -44,6 +45,8 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
   const [source, setSource] = useState("");
   const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
   const [limit, setLimit] = useState(6);
+  const [activity, setActivity] = useState(false);
+  const reading = !mockState && !activity;
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -130,7 +133,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
             setBusy(true);
             setTick((x) => x + 1);
           }}
-          title={zh ? "页面可见时每 15 秒更新" : "Updates every 15 seconds while visible"}
+          title={reading ? (zh ? "重新读取本机会话" : "Recheck local sources") : zh ? "页面可见时每 15 秒更新" : "Updates every 15 seconds while visible"}
         >
           {busy
             ? zh
@@ -140,7 +143,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
               ? zh
                 ? "重试"
                 : "Retry"
-              : (zh ? "更新于 " : "Updated ") + timeOf(feed?.scannedAt || "", true)}
+              : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(feed?.scannedAt || "", true)}
           <RefreshCw size={14} />
         </button>
       </header>
@@ -156,6 +159,18 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
             (zh ? "，保留上一次结果。" : ". Showing previous results.")}
         </div>
       )}
+      {!mockState && (
+        <>
+          <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
+            <button aria-pressed={!activity} onClick={() => setActivity(false)}>{zh ? "近期工作" : "Recent work"}</button>
+            <button aria-pressed={activity} onClick={() => setActivity(true)}>{zh ? "活动记录" : "Activity"}</button>
+          </div>
+          <div hidden={activity}>
+            <LiveRecent tick={tick} jump={(id, turn) => onSession(id, false, undefined, turn)} />
+          </div>
+        </>
+      )}
+      <div hidden={reading}>
       {recent && (
         <button
           className="br-latest"
@@ -336,6 +351,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
           {zh ? "打开任务页" : "All tasks"}
           <ArrowRight size={14} />
         </button>
+      </div>
       </div>
     </div>
   );

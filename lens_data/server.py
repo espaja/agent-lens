@@ -900,6 +900,17 @@ def dispatch_request(
     if path == "/api/health":
         return _json_response(HTTPStatus.OK, {"ok": True, "status": "ok", "mockOnly": True} if mock_only else store.get_health(), origin=origin)
 
+    if path == "/api/recent-work":
+        if mock_only:
+            return _json_response(HTTPStatus.NOT_FOUND, {"error": "offline_only"}, origin=origin)
+        if not _is_localhost_host(host) or not _is_localhost_origin(origin):
+            return _json_response(HTTPStatus.FORBIDDEN, {"error": "local_only"})
+        from .recent_work import load
+        try:
+            return _json_response(HTTPStatus.OK, load(store.home_dir), origin=origin)
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            return _json_response(HTTPStatus.CONFLICT, {"error": "recent_work_unavailable"}, origin=origin)
+
     if path in ("/api/replay", "/api/replay/links", "/api/replay/source") and not mock_only:
         from .matter_ledger.replay import cited_source, published, session_links
         try:

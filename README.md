@@ -13,13 +13,13 @@ Open the address printed by the server, usually [localhost:4318](http://127.0.0.
 
 | View | What you can do |
 | --- | --- |
-| Overview `/` | See priorities, select a recent session and step through tool results. Filter by agent, project, tool or failure. |
+| Overview `/` | Read recent work and open the sessions behind each change. Switch to Activity to inspect priorities and tool calls. |
 | Matters `/matters` | Check the next action, inspect earlier decisions and sources, and copy a handoff. Replay citations stay separate from reviewed matters. |
 | Sessions `/sessions` | Sync and search local conversations. Link a turn to a matter or inspect diagnostics. |
 | Config `/manage` | Find rules, skills, hooks, plugins and MCP servers. Review scope and changes before writing. |
 | Tasks `/tasks` | Run work in isolated Git worktrees and review checks, logs and diffs before merging. |
 
-Overview reads recent events while open. The searchable archive updates when you choose Sync. Browsing and syncing do not invoke a model. [Data sources and replay](human/architecture.md)
+[Recent work](human/recent-work.md) supports local synthesis and private HTML exports. Overview reads recent events while open. The searchable archive updates when you choose Sync. Browsing and syncing do not invoke a model. [Data sources and replay](human/architecture.md)
 
 The previous name was Agent Lens. Existing settings, databases, `AGENT_LENS_*` variables, `scripts/lens` and the installed `agent-lens` command remain compatible. No data migration is required.
 

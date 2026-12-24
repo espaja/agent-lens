@@ -32,7 +32,7 @@ export type Feed = { scannedAt: string; sessions: Session[] };
 export type OverviewProps = {
   mockState: string | null;
   onMatter: (code?: string) => void;
-  onSession: (id?: string, diagnose?: boolean, event?: string) => void;
+  onSession: (id?: string, diagnose?: boolean, event?: string, turn?: number) => void;
   onTasks: () => void;
 };
 

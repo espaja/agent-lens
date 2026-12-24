@@ -405,8 +405,8 @@ export function App() {
                 <Overview
                   mockState={mockState}
                   onMatter={(matterCode) => navigate("matters", { matterCode })}
-                  onSession={(sessionId, diagnose, event) =>
-                    navigate("sessions", { sessionId, diagnose, event })
+                  onSession={(sessionId, diagnose, event, turn) =>
+                    navigate("sessions", { sessionId, diagnose, event, turn })
                   }
                   onTasks={() => navigate("tasks")}
                 />
