@@ -251,16 +251,9 @@ class TestContractParityAndInvariants(unittest.TestCase):
                 self.assertEqual(st, 403, f"Expected 403 for {endpoint} when mock_only=False")
                 self.assertEqual(json.loads(body.decode("utf-8"))["error"], "mock_mode_disabled")
 
-            # Verify release_host.sh excludes mock_fixtures.py from production host package
-            rel = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts" / "release_host.sh"), "--skip-build"],
-                cwd=str(REPO_ROOT),
-                env={**os.environ, "AGENT_LENS_HOME": str(home)},
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(rel.returncode, 0, rel.stderr)
+            # Exercise the real packaging step without recursively starting the release gate.
+            from scripts._package_host import stage_host
+            stage_host(REPO_ROOT, home / "host")
             self.assertFalse((home / "host" / "lens_data" / "bounty" / "mock_fixtures.py").exists())
 
     def test_bounded_liveness_stale_running_reconciled_and_failure_empty_diff_blocked(self) -> None:
@@ -390,6 +383,7 @@ class TestContractParityAndInvariants(unittest.TestCase):
             harness_dir = repo / ".harness"
             shutil.copy2(REPO_ROOT / ".harness" / "stage1_hook.sh", harness_dir / "stage1_hook.sh")
             shutil.copy2(REPO_ROOT / ".harness" / "merge_gate.sh", harness_dir / "merge_gate.sh")
+            shutil.copy2(REPO_ROOT / ".harness" / "repo_checks.py", harness_dir / "repo_checks.py")
             (harness_dir / "stage1_hook.sh").chmod(0o755)
             (harness_dir / "merge_gate.sh").chmod(0o755)
 

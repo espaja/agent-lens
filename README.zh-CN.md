@@ -27,4 +27,4 @@ npm --prefix web ci
 
 - [配置](human/zh/config-guide.md) · [清理与恢复](human/zh/health-guide.md) · [常见问题](human/zh/faq.md)
 - [界面设计](DESIGN.md) · [仓库规则](AGENTS.md)
-- 用 `./.harness/merge_gate.sh` 验证改动。用 `./scripts/backread --help` 查看命令。
+- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令。

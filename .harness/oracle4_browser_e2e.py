@@ -264,7 +264,7 @@ def _seed_environment(repo_root: Path, work_dir: Path) -> Dict[str, Path]:
         encoding="utf-8",
     )
 
-    for script_name in ("stage1_hook.sh", "merge_gate.sh"):
+    for script_name in ("stage1_hook.sh", "merge_gate.sh", "repo_checks.py"):
         src = repo_root / ".harness" / script_name
         dst = target_repo / ".harness" / script_name
         shutil.copy2(src, dst)
@@ -278,6 +278,7 @@ def _seed_environment(repo_root: Path, work_dir: Path) -> Dict[str, Path]:
                     ".harness/manifest.json",
                     ".harness/stage1_hook.sh",
                     ".harness/merge_gate.sh",
+                    ".harness/repo_checks.py",
                 ],
                 "spike_smoke_cmd": "python3 -c 'import app; assert app.get_status()'",
                 "fast_gate_cmd": "python3 -m unittest discover -s tests -p 'test_*.py'",

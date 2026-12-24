@@ -23,6 +23,20 @@ Select a session in Overview. Use the arrow buttons or drag the trace to check a
 
 Run `./scripts/backread doctor --repo /path/to/repo` to inspect execution prerequisites. Review the target repository's verification command and protected paths. Run `./scripts/backread preflight plan.md` to check a plan without launching it. Use `import plan.md --dry-run` to preview an import. [Example plan](../.agents/skills/bounty-author/SKILL.md)
 
+## Git checks
+
+Run `./scripts/install_hooks.sh` in a checkout to install or update the repository hooks. The installer backs up its previous hooks and refuses to replace unrelated hooks or custom hook paths. The checks use local web dependencies and `ast-grep`.
+
+| Operation | Checks |
+| --- | --- |
+| Local commit | Check protected paths, privacy and artifacts, Python syntax, static rules, both TypeScript projects and a small offline test suite. |
+| Push | Build the proposed trees and run broader regression tests. Identical trees are checked once. |
+| Merge or host release | Run `./.harness/merge_gate.sh` with the complete test suite and browser smoke checks. |
+
+Local checks read the staged tree. Ordinary unstaged edits stay out of the check. Protected paths are also checked for unstaged or untracked changes. A task cannot grant itself an exemption by staging a protected edit.
+
+For a merge commit, the hooks check the proposed result. A manual retry with `MERGE_HEAD` also requires full verification. Standard fast-forwards use Git’s prepared reference updates. They need a Git version with the `reference-transaction` hook. A Git host or another checkout needs its own enforcement. When loopback, OS sandboxing or browser automation is unavailable, full acceptance remains incomplete and blocks delivery. See `.gate_artifacts/last_gate_report.json`. Local checks leave that report intact.
+
 ## Standalone installation
 
-`./scripts/backread release:host` builds the UI and replaces the runtime under `${AGENT_LENS_HOME:-~/.agent-lens}/host`. To try a separate install, pass `--home /path/to/installation`. Start `host/bin/backread serve --repo /path/to/repo` under that directory. The release excludes sample fixtures.
+`./scripts/backread release:host` runs full acceptance, then installs the verified build under `${AGENT_LENS_HOME:-~/.agent-lens}/host`. To try a separate install, pass `--home /path/to/installation`. Start `host/bin/backread serve --repo /path/to/repo` under that directory. The release excludes sample fixtures. The legacy `--skip-build` option cannot skip verification.

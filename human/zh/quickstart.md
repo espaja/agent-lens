@@ -23,6 +23,20 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 用 `./scripts/backread doctor --repo /path/to/repo` 检查执行环境，并核对目标仓库的验证命令和保护路径。用 `./scripts/backread preflight plan.md` 检查计划，不会启动任务。用 `import plan.md --dry-run` 预览导入。[计划示例](../../.agents/skills/bounty-author/SKILL.md)
 
+## Git 检查
+
+运行 `./scripts/install_hooks.sh` 安装或更新本仓库的钩子。安装脚本备份原有的 Backread 钩子，遇到第三方钩子或自定义钩子路径会停止。检查需要本机已安装前端依赖和 `ast-grep`。
+
+| 操作 | 检查范围 |
+| --- | --- |
+| 本地提交 | 保护路径、隐私和构建产物、Python 语法、静态规则、两套 TypeScript 类型检查及少量离线测试。 |
+| 推送 | 对拟推送的代码执行构建和更广的回归测试，相同内容只检查一次。 |
+| 合并或发布 | 执行 `./.harness/merge_gate.sh`，包含全部测试和浏览器冒烟检查。 |
+
+本地提交检查暂存内容。普通文件的未暂存改动互不干扰。受保护路径还会检查未暂存和未跟踪的改动，自动任务不能靠暂存保护文件来免检。
+
+合并提交检查拟合并的结果。手动解决冲突后，带有 `MERGE_HEAD` 的提交仍须通过完整验收。常规快进合并通过 Git 的 `reference-transaction` 钩子检查，需使用支持该钩子的 Git。其他克隆和远程托管平台需独立配置。若本机端口、系统沙箱或浏览器不可用，完整验收仍会拦截交付。报告在 `.gate_artifacts/last_gate_report.json`，本地快速检查不会覆盖它。
+
 ## 独立安装
 
-`./scripts/backread release:host` 会构建网页，并替换 `${AGENT_LENS_HOME:-~/.agent-lens}/host` 下的程序。可以传入 `--home /path/to/installation` 单独试装。在对应目录下运行 `host/bin/backread serve --repo /path/to/repo`。安装版不含示例数据。
+`./scripts/backread release:host` 会先执行完整验收，通过后才替换 `${AGENT_LENS_HOME:-~/.agent-lens}/host` 下的程序。可以传入 `--home /path/to/installation` 单独试装。在对应目录下运行 `host/bin/backread serve --repo /path/to/repo`。安装版不含示例数据。旧参数 `--skip-build` 也不能跳过验收。

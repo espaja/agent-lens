@@ -27,4 +27,4 @@ The previous name was Agent Lens. Existing settings, databases, `AGENT_LENS_*` v
 
 - [Configuration](human/config-guide.md) · [Cleanup and recovery](human/health-guide.md) · [FAQ](human/faq.md)
 - [Interface](DESIGN.md) · [Repository instructions](AGENTS.md)
-- Run `./.harness/merge_gate.sh` to verify changes. Run `./scripts/backread --help` for CLI commands.
+- [Install the Git hooks](human/quickstart.md#git-checks) for fast local checks. Run `./.harness/merge_gate.sh` for full acceptance. Run `./scripts/backread --help` for CLI commands.
