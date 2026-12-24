@@ -1,4 +1,4 @@
-"""Stdlib read-only HTTP API & static file server for Agent Lens (default 127.0.0.1:4318)."""
+"""Stdlib local HTTP API & static file server for Backread (default 127.0.0.1:4318)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import mimetypes
 import os
 import pathlib
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -686,8 +687,13 @@ def _handle_manage_post(
         return _ok_or_400(manager.check_skill_updates(workspaces=workspaces, canonical_path=str(payload.get("canonicalPath") or ""), slug=str(payload.get("slug") or ""), check_all=bool(payload.get("checkAll", False))), invalidate=False)
     if path == "/api/skills/update":
         return _ok_or_400(manager.update_installed_skill(canonical_path=str(payload.get("canonicalPath") or ""), slug=str(payload.get("slug") or ""), workspaces=workspaces, source_url=str(payload.get("sourceUrl") or "")))
+    if path == "/api/hooks/save":
+        st, res = manager.save_hook(payload, workspaces)
+        if st == 200:
+            _invalidate_manage_post_caches()
+        return _json_response(st, res, origin=origin)
     if path == "/api/rules/save":
-        st, res = manager.save_rule_file(raw_path=str(payload.get("path") or ""), content=payload.get("content"), workspaces=workspaces)  # type: ignore[arg-type]
+        st, res = manager.save_rule_file(raw_path=str(payload.get("path") or ""), content=payload.get("content"), workspaces=workspaces, revision=payload.get("revision"))  # type: ignore[arg-type]
         _invalidate_manage_post_caches()
         return _json_response(st, res, origin=origin)
     if path == "/api/health/fix":
@@ -894,6 +900,19 @@ def dispatch_request(
     if path == "/api/health":
         return _json_response(HTTPStatus.OK, {"ok": True, "status": "ok", "mockOnly": True} if mock_only else store.get_health(), origin=origin)
 
+    if path in ("/api/replay", "/api/replay/links", "/api/replay/source") and not mock_only:
+        from .matter_ledger.replay import cited_source, published, session_links
+        try:
+            if path == "/api/replay/source":
+                text = cited_source(store.home_dir, _q1(query, "hash"), int(_q1(query, "ref")))
+                return _json_response(HTTPStatus.OK, {"text": text}, origin=origin)
+            if path == "/api/replay/links":
+                return _json_response(HTTPStatus.OK, {"links": session_links(store.home_dir)}, origin=origin)
+            replay = published(store.home_dir, _q1(query, "engine"))
+        except (ValueError, OSError, KeyError, sqlite3.Error):
+            return _json_response(HTTPStatus.CONFLICT, {"error": "invalid_replay"}, origin=origin)
+        return _json_response(HTTPStatus.OK, {"replay": replay}, origin=origin)
+
     if path == "/api/conversations" and not mock_only:
         from .session_archive import browse
         result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
@@ -942,6 +961,14 @@ def dispatch_request(
         if bounty_resp is not None:
             return bounty_resp
 
+    if path == "/api/activity/preview" and not mock_only:
+        from .activity import recent_exchange
+        return _json_response(HTTPStatus.OK, {"preview": recent_exchange(store, _q1(query, "id"))}, origin=origin)
+
+    if path == "/api/activity" and not mock_only:
+        from .activity import recent_sessions
+        return _json_response(HTTPStatus.OK, recent_sessions(store), origin=origin)
+
     if path == "/api/snapshot":
         raw_limit = _q1(query, "limit")
         inc_sys = _q1(query, "includeSystem", "0").strip().lower() in ("1", "true", "yes")
@@ -969,6 +996,10 @@ def dispatch_request(
         workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
         findings = cached_run_audit(home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir, gemini_dir=store.gemini_dir, workspaces=workspaces)
         base_inv = manager.get_manage_inventory(workspaces, global_baseline, findings, _no_copy=True)
+        if _q1(query, "usage") == "0":
+            return _json_response(HTTPStatus.OK, manager.attach_usage_telemetry(
+                base_inv, None, _no_copy=True, default_repo_path=repo_path,
+            ), origin=origin)
         known_slugs = [str(sk.get("slug") or "") for sk in (base_inv.get("skills") or ()) if sk.get("slug")]
         mcp_aliases: Dict[str, str] = {}
         for m in base_inv.get("mcpServers") or ():
@@ -1100,7 +1131,7 @@ def create_server(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Agent Lens local control plane & observability server.")
+    ap = argparse.ArgumentParser(description="Backread local control plane & observability server.")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--repo", default=None)
@@ -1146,13 +1177,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         agent_lens_home=pathlib.Path(args.agent_lens_home).expanduser() if args.agent_lens_home else None,
     )
     actual_host, actual_port = httpd.server_address[:2]
-    print(f"[agent-lens] read-only API server listening on http://{actual_host}:{actual_port}", flush=True)
+    print(f"[backread] API server listening on http://{actual_host}:{actual_port}", flush=True)
     if args.mock_only:
-        print("[agent-lens] mode: mock-only (in-memory read-only fixtures)", flush=True)
+        print("[backread] mode: mock-only (in-memory read-only fixtures)", flush=True)
     elif repo_p is not None:
-        print(f"[agent-lens] bound repo: {repo_p}", flush=True)
+        print(f"[backread] bound repo: {repo_p}", flush=True)
     if static_p and static_p.is_dir():
-        print(f"[agent-lens] serving static UI from {static_p}", flush=True)
+        print(f"[backread] serving static UI from {static_p}", flush=True)
 
     reload_triggered = [False]
     if args.reload and argv is None:
@@ -1171,7 +1202,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 time.sleep(1.0)
                 if _snap() != init_mtimes:
                     reload_triggered[0] = True
-                    print("[agent-lens] python change detected; reloading API server...", flush=True)
+                    print("[backread] python change detected; reloading API server...", flush=True)
                     httpd.shutdown()
                     return
         threading.Thread(target=_watch, name="lens-dev-reload", daemon=True).start()
@@ -1179,7 +1210,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[agent-lens] shutting down.", flush=True)
+        print("\n[backread] shutting down.", flush=True)
     finally:
         httpd.server_close()
     if reload_triggered[0] and argv is None:

@@ -61,7 +61,7 @@ def _run_git(cwd: pathlib.Path, args: Sequence[str], *, timeout_sec: float = 30.
 
 def _git_identity_flags(cwd: pathlib.Path) -> List[str]:
     flags: List[str] = []
-    for k, default in (("user.name", "Agent Lens"), ("user.email", "agent-lens@localhost")):
+    for k, default in (("user.name", "Backread"), ("user.email", "backread@localhost")):
         p = _run_git(cwd, ["config", "--get", k])
         if p.returncode != 0 or not p.stdout.strip():
             flags.extend(["-c", f"{k}={default}"])

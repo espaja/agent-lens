@@ -77,9 +77,10 @@ LEDGER_SUBCOMMANDS = frozenset(
 )
 
 _STALE_PIN_IDLE_DAYS = 5.0
-_USAGE_TEXT = """Usage: lens <subcommand> [options]
+_USAGE_TEXT = """Usage: backread <subcommand> [options]
 
-Event-Sourced Matter & Trace Ledger Subcommands:
+Matters and conversations:
+  replay --project NAME --until ISO_TIME      Capture local sessions and review their history
   sync-sessions [--dry-run]                   Import local questions and responses
   write-card [--dry-run]                      Read a bilingual matter update from stdin
   init                                        Zero-config SQLite WAL initialization

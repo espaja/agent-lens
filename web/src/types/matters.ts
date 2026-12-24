@@ -167,6 +167,7 @@ export interface MatterProfileItem {
   projectGroup: string | null;
   sources: MatterSourceItem[];
   linkedSessionCount: number;
+  linkedSessionIds?: string[];
   linkedSessions: MatterLinkedSessionItem[];
   baselineSessions: number;
   createdAt: number;

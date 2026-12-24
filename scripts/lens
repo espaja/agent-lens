@@ -1,78 +1,53 @@
 #!/bin/sh
 set -eu
 
-SUBCMD="${1:-}"
-
-case "${SUBCMD}" in
-  write-card|sync-sessions|init|brief|seed|focus|unfocus|trace|attach|wait|resolve|fold|matters|import-legacy|sync-cloud|hook)
-    if [ ! -L "$0" ]; then
-      case "$0" in
-        */*) SCRIPT_DIR="${0%/*}" ;;
-        *) SCRIPT_DIR="." ;;
-      esac
-      ROOT_DIR="${SCRIPT_DIR}/.."
-    else
-      SOURCE="$0"
-      while [ -L "${SOURCE}" ]; do
-        DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
-        SOURCE="$(readlink "${SOURCE}")"
-        case "${SOURCE}" in
-          /*) ;;
-          *) SOURCE="${DIR}/${SOURCE}" ;;
-        esac
-      done
-      ROOT_DIR="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
-    fi
-    for extra_bin in "/opt/homebrew/bin" "/usr/local/bin" "${HOME:-}/.local/bin"; do
-      case ":${PATH}:" in
-        *":${extra_bin}:"*) ;;
-        *) [ -d "${extra_bin}" ] && PATH="${PATH}:${extra_bin}" ;;
-      esac
-    done
-    export PATH
-    # Apple's launcher rebuilds the standard-library cache for every fresh
-    # HOME. Prefer the standalone interpreter when no virtualenv was chosen.
-    if [ -z "${LENS_PYTHON:-}" ] && [ "$(command -v python3)" = /usr/bin/python3 ] && [ -x /opt/homebrew/bin/python3 ]; then
-      LENS_PYTHON=/opt/homebrew/bin/python3
-    fi
-    if [ "$SUBCMD" = "sync-sessions" ] || [ "$SUBCMD" = "write-card" ]; then
-      export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-      shift
-      if [ "$SUBCMD" = "write-card" ]; then
-        exec "${LENS_PYTHON:-python3}" -B -m lens_data.matter_ledger.card "$@"
-      fi
-      exec "${LENS_PYTHON:-python3}" -B -m lens_data.session_archive "$@"
-    fi
-    exec "${LENS_PYTHON:-python3}" -S "${ROOT_DIR}/lens_data/matter_ledger/cli.py" "$@"
-    ;;
-esac
-
 SOURCE="$0"
-while [ -L "${SOURCE}" ]; do
-  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
-  SOURCE="$(readlink "${SOURCE}")"
-  case "${SOURCE}" in
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
     /*) ;;
-    *) SOURCE="${DIR}/${SOURCE}" ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
   esac
 done
-ROOT_DIR="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
-
+case "$SOURCE" in
+  */*) ROOT_DIR="${SOURCE%/*}/.." ;;
+  *) ROOT_DIR=".." ;;
+esac
 export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-for extra_bin in "/opt/homebrew/bin" "/usr/local/bin" "${HOME:-}/.local/bin"; do
+for extra_bin in /opt/homebrew/bin /usr/local/bin "${HOME:-}/.local/bin"; do
   case ":${PATH}:" in
     *":${extra_bin}:"*) ;;
-    *) [ -d "${extra_bin}" ] && PATH="${PATH}:${extra_bin}" ;;
+    *) [ -d "$extra_bin" ] && PATH="${PATH}:$extra_bin" ;;
   esac
 done
 export PATH
+if [ -z "${LENS_PYTHON:-}" ] && [ "$(command -v python3)" = /usr/bin/python3 ] && [ -x /opt/homebrew/bin/python3 ]; then
+  LENS_PYTHON=/opt/homebrew/bin/python3
+fi
+
+case "${1:-}" in
+  replay|write-card|sync-sessions)
+    case "$1" in
+      replay) module=lens_data.matter_ledger.replay ;;
+      write-card) module=lens_data.matter_ledger.card ;;
+      sync-sessions) module=lens_data.session_archive ;;
+    esac
+    shift
+    exec "${LENS_PYTHON:-python3}" -B -m "$module" "$@"
+    ;;
+  init|brief|seed|focus|unfocus|trace|attach|wait|resolve|fold|matters|import-legacy|sync-cloud|hook)
+    exec "${LENS_PYTHON:-python3}" -S -B "${ROOT_DIR}/lens_data/matter_ledger/cli.py" "$@"
+    ;;
+  release:host)
+    shift
+    exec bash "${ROOT_DIR}/scripts/release_host.sh" "$@"
+    ;;
+  ""|--host|--port|--repo|--home|--code-root|--mock-only|--static-dir|--agent-lens-home)
+    set -- serve "$@"
+    ;;
+esac
 if [ -z "${AGENT_LENS_RUNNER_CMD:-}" ] && [ -x "${ROOT_DIR}/scripts/bounty_runner.sh" ]; then
-  export AGENT_LENS_RUNNER_CMD="${ROOT_DIR}/scripts/bounty_runner.sh"
+  export AGENT_LENS_RUNNER_CMD="$(cd -P "$ROOT_DIR" && pwd)/scripts/bounty_runner.sh"
 fi
-
-if [ "${SUBCMD}" = "release:host" ]; then
-  shift
-  exec bash "${ROOT_DIR}/scripts/release_host.sh" "$@"
-fi
-
-exec python3 -m lens_data.bounty "$@"
+exec python3 -B -m lens_data.bounty "$@"

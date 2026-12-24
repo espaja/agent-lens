@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Default headless CLI runner bridge for Agent Lens Bounty Hall (AGENT_LENS_RUNNER_CMD).
+# Default headless CLI runner bridge for Backread Bounty Hall (AGENT_LENS_RUNNER_CMD).
 # Consumes BOUNTY_FILE, BOUNTY_STRIKE, and GATE_DIAGNOSTICS_FILE injected by lens_data.bounty.engine.
 #
 # Tiered KV-Cache & Context Strategy:

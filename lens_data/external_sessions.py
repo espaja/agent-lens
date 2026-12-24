@@ -12,8 +12,9 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .activity import Trace, recent_trace, signals
 from .schema import (
     SCHEMA_VERSION,
     GlobalItem,
@@ -176,6 +177,7 @@ def _scan_codex_summaries(
     limit: int = 80,
     target_thread_id: str = "",
     keyword_filter: str = "",
+    source_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     codex_dir = home_dir / ".codex"
     try:
@@ -213,20 +215,25 @@ def _scan_codex_summaries(
                     extra_where = f" AND (lower({name_expr}) LIKE ? OR lower({cwd_expr}) LIKE ? OR lower({br_expr}) LIKE ?)"
                     params.extend([kw_like, kw_like, kw_like])
 
+                path_expr = "rollout_path" if "rollout_path" in cols else "''"
                 sql = (
-                    f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr} "
+                    f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
                     f"FROM threads WHERE {base_where}{extra_where} "
                     f"ORDER BY updated_at DESC LIMIT ?"
                 )
                 for r in con.execute(sql, (*params, max(10, limit))).fetchall():
+                    if source_paths is not None and r[6]:
+                        source_paths[f"codex:{r[0]}"] = pathlib.Path(r[6])
                     rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
 
                 if target_thread_id and not any(target_thread_id in r[0] for r in rows):
                     t_sql = (
-                        f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr} "
+                        f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
                         f"FROM threads WHERE lower(id) LIKE ? LIMIT 5"
                     )
                     for r in con.execute(t_sql, (f"%{target_thread_id.lower()}%",)).fetchall():
+                        if source_paths is not None and r[6]:
+                            source_paths[f"codex:{r[0]}"] = pathlib.Path(r[6])
                         rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
         except (sqlite3.Error, OSError) as exc:
             _LOG.debug("Codex state sqlite scan fallback: %s", exc)
@@ -299,7 +306,7 @@ def _scan_codex_summaries(
             "anomalySeverity": "none",
             "issueCategory": "none",
             "issueCounts": {"error": 0, "timeout": 0, "permission": 0, "benign": 0},
-            "outcome": {"kind": "idle", "label": "Completed"},
+            "outcome": {"kind": "idle", "label": "Idle"},
         }
         out.append((ut, summary))
     return out
@@ -414,6 +421,7 @@ def _scan_claude_summaries(
     limit: int = 60,
     target_session_id: str = "",
     keyword_filter: str = "",
+    source_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     proj_root = home_dir / ".claude" / "projects"
     try:
@@ -454,6 +462,8 @@ def _scan_claude_summaries(
 
         ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(meta["cwd"], workspaces, home_dir)
         full_id = f"claude:{meta['sid']}"
+        if source_paths is not None:
+            source_paths[full_id] = jf
         ut = float(meta["mtime"])
         summary: SessionSummary = {
             "id": full_id,
@@ -481,7 +491,7 @@ def _scan_claude_summaries(
             "anomalySeverity": "none",
             "issueCategory": "none",
             "issueCounts": {"error": 0, "timeout": 0, "permission": 0, "benign": 0},
-            "outcome": {"kind": "idle", "label": "Completed"},
+            "outcome": {"kind": "idle", "label": "Idle"},
         }
         out.append((ut, summary))
         if len(out) >= limit and (not target_session_id or any(target_session_id.lower() in s[1]["id"].lower() for s in out)):
@@ -596,6 +606,7 @@ def _scan_pi_summaries(
     limit: int = 60,
     target_session_id: str = "",
     keyword_filter: str = "",
+    source_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     pi_root = home_dir / ".pi" / "agent" / "sessions"
     try:
@@ -643,6 +654,8 @@ def _scan_pi_summaries(
 
         ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(meta["cwd"], workspaces, home_dir)
         full_id = f"pi:{meta['sid']}"
+        if source_paths is not None:
+            source_paths[full_id] = jf
         ut = float(meta["mtime"])
         summary: SessionSummary = {
             "id": full_id,
@@ -670,7 +683,7 @@ def _scan_pi_summaries(
             "anomalySeverity": "none",
             "issueCategory": "none",
             "issueCounts": {"error": 0, "timeout": 0, "permission": 0, "benign": 0},
-            "outcome": {"kind": "idle", "label": "Completed"},
+            "outcome": {"kind": "idle", "label": "Idle"},
         }
         out.append((ut, summary))
         if len(out) >= limit and (
@@ -687,7 +700,9 @@ def scan_external_session_summaries(
     limit: int = 80,
     session_filter: Optional[str] = None,
     keyword_filter: str = "",
+    activity: bool = False,
 ) -> List[SessionSummary]:
+    paths = {} if activity else None
     prov, clean_target = _normalize_external_query_id(session_filter or "")
     codex_items: List[Tuple[float, SessionSummary]] = []
     claude_items: List[Tuple[float, SessionSummary]] = []
@@ -700,6 +715,7 @@ def scan_external_session_summaries(
             limit=limit,
             target_thread_id=clean_target if prov in ("", "codex") else "",
             keyword_filter=keyword_filter,
+            source_paths=paths,
         )
     if prov in ("", "claude"):
         claude_items = _scan_claude_summaries(
@@ -708,6 +724,7 @@ def scan_external_session_summaries(
             limit=limit,
             target_session_id=clean_target if prov in ("", "claude") else "",
             keyword_filter=keyword_filter,
+            source_paths=paths,
         )
     if prov in ("", "pi"):
         pi_items = _scan_pi_summaries(
@@ -716,6 +733,7 @@ def scan_external_session_summaries(
             limit=limit,
             target_session_id=clean_target if prov in ("", "pi") else "",
             keyword_filter=keyword_filter,
+            source_paths=paths,
         )
 
     combined = [*codex_items, *claude_items, *pi_items]
@@ -729,6 +747,11 @@ def scan_external_session_summaries(
             if s["id"] not in top_ids and t_low in s["id"].lower():
                 top.append(s)
                 top_ids.add(s["id"])
+    if paths:
+        for summary in top:
+            path = paths.get(summary["id"])
+            if path and path.resolve().is_relative_to(home_dir.resolve()):
+                summary.update(signals(recent_trace(path)))
     return top
 
 
@@ -812,8 +835,8 @@ def _compose_external_detail_payload(
             "basename": pathlib.PurePosixPath(str(m["relPath"])).name or str(m["relPath"]),
             "relPath": str(m["relPath"]),
             "fullPath": str(m["fullPath"]),
-            "addLines": 8,
-            "delLines": 2,
+            "addLines": 0,
+            "delLines": 0,
             "editCount": int(m.get("editCount") or 1),
             "isArtifact": False,
             "live": False,
@@ -827,7 +850,7 @@ def _compose_external_detail_payload(
                 "basename": ap.name or str(art.get("title") or "summary.md"),
                 "relPath": display_path(ap, home_dir) if str(ap).startswith("/") else str(art.get("title") or ""),
                 "fullPath": str(art.get("path") or ""),
-                "addLines": max(1, line_count(ap)) if str(ap).startswith("/") and ap.is_file() else 20,
+                "addLines": 0,
                 "delLines": 0,
                 "editCount": 1,
                 "isArtifact": True,
@@ -836,27 +859,17 @@ def _compose_external_detail_payload(
         )
 
     awakened = []
-    if global_items:
-        g0 = global_items[0]
-        awakened.append(
-            {
-                "id": g0["id"],
-                "name": "Global Rules",
-                "scope": "global",
-                "scopeLabel": "Global Rule",
-                "triggered": True,
-                "triggerKind": "auto_injected",
-                "triggerLabel": "Auto-injected",
-                "origin": g0.get("origin") or "custom",
-                "originLabel": g0.get("originLabel") or "Custom",
-                "stateText": g0["subtitle"],
-                "path": g0["fullPath"],
-                "reason": "Global rules baseline",
-                "excerpt": g0["excerpt"],
-                "fileUrl": g0["fileUrl"],
-            }
-        )
-
+    errors = [
+        {"id": f"call-{t['turnIndex']}-{idx}", "severity": "warn", "kind": "tool_failure",
+         "title": message, "turnIndex": t["turnIndex"], "category": message.split(" · ")[-1].split()[0]}
+        for t in turns for idx, message in enumerate(t.get("errorSummaries", []))
+    ]
+    counts = Counter(e["category"] for e in errors)
+    offsets = []
+    elapsed = 0.0
+    for turn in turns:
+        offsets.append(round(elapsed, 1))
+        elapsed += float(turn.get("durationSec") or 0)
     handle = f"@{source_app}-main"
     roster = [
         {
@@ -877,7 +890,7 @@ def _compose_external_detail_payload(
         {
             "id": f"{handle}:{t['turnIndex']}",
             "pct": round(((idx) / max(1, len(turns) - 1)) * 100.0, 2) if len(turns) > 1 else 0.0,
-            "offsetSec": round(float(idx * 5), 1),
+            "offsetSec": offsets[idx],
             "handle": handle,
             "role": "Main",
             "model": primary_model,
@@ -887,7 +900,7 @@ def _compose_external_detail_payload(
             "preview": str(t.get("userPrompt") or "")[:140],
             "outTok": 0,
             "lastTool": "",
-            "category": "none",
+            "category": "error" if t.get("hasAnomaly") else "none",
             "summary": str(t.get("userPrompt") or title)[:120],
             "activeSkills": [],
             "wokenSkills": [],
@@ -926,11 +939,11 @@ def _compose_external_detail_payload(
         "linkedCardId": "",
         "durationSec": tot_dur,
         "modifiedFileCount": len(files_modified),
-        "anomalyCount": 0,
-        "anomalySeverity": "none",
-        "issueCategory": "none",
-        "issueCounts": {"error": 0, "timeout": 0, "permission": 0, "benign": 0},
-        "outcome": {"kind": "idle", "label": "Completed"},
+        "anomalyCount": len(errors),
+        "anomalySeverity": "warn" if errors else "none",
+        "issueCategory": errors[-1]["category"] if errors else "none",
+        "issueCounts": {key: counts[key] for key in ("error", "timeout", "permission", "benign")},
+        "outcome": {"kind": "idle", "label": "Idle"},
         "schemaVersion": SCHEMA_VERSION,
         "primaryModel": primary_model,
         "modelsUsed": [primary_model],
@@ -943,15 +956,7 @@ def _compose_external_detail_payload(
             "outputTokens": output_tokens,
             "cacheHitRate": 0.0,
         },
-        "tokenBudget": {
-            "rulesTokens": 600,
-            "skillsTokens": 0,
-            "mcpTokens": 0,
-            "totalTokens": 600,
-            "totalBudget": 40000,
-            "totalPct": 1.5,
-        },
-        "diagnosticVerdict": f"Clean run · {len(files_modified)} file(s) changed",
+        "diagnosticVerdict": f"{len(errors)} recorded tool failures" if errors else "",
         "awakened": awakened,
         "skillSequence": [],
         "workspaceAccess": {
@@ -999,13 +1004,13 @@ def _compose_external_detail_payload(
         "boardPosts": [],
         "artifacts": artifacts,
         "filesModified": files_modified,
-        "anomalies": [],
+        "anomalies": errors,
         "cardiogram": {
-            "bars": [24] * 64,
+            "bars": [t["toolCallCount"] for t in turns],
             "orangeBins": [],
             "spikes": [],
             "slices": [],
-            "swimlanes": [{"trackLabel": "LANE 01", "handle": handle, "role": "Main", "segments": [1] * 24 + [0] * 8}],
+            "swimlanes": [],
             "overflowTracks": 0,
             "liveTailStart": None,
             "sampleCount": len(turns),
@@ -1013,7 +1018,7 @@ def _compose_external_detail_payload(
         "oscilloscope": {
             "durationSec": tot_dur,
             "isRunning": False,
-            "sparkline": [30.0] * 32,
+            "sparkline": [t["toolCallCount"] for t in turns],
             "bootItems": [],
             "lanes": [
                 {
@@ -1157,6 +1162,7 @@ def _load_codex_detail(
     cur_turn: Optional[Dict[str, Any]] = None
     last_turn_ts: Optional[float] = None
 
+    trace = Trace()
     for ln in lines:
         if not ln.strip():
             continue
@@ -1166,6 +1172,7 @@ def _load_codex_detail(
             continue
         if not isinstance(ev, dict):
             continue
+        trace.feed(ev, cur_turn)
         ev_ts = parse_iso_timestamp(str(ev.get("timestamp") or ""))
         payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         ev_type = str(ev.get("type") or "")
@@ -1416,6 +1423,7 @@ def _load_claude_detail(
     except OSError:
         return None
 
+    trace = Trace()
     for ln in raw_lines:
         if not ln.strip():
             continue
@@ -1427,6 +1435,7 @@ def _load_claude_detail(
             continue
         if not cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
             cwd = obj["cwd"].strip()
+        trace.feed(obj, cur_turn)
         ev_ts = parse_iso_timestamp(str(obj.get("timestamp") or ""))
         if ev_ts:
             updated_ts = max(updated_ts, ev_ts)
@@ -1594,6 +1603,7 @@ def _load_pi_detail(
     except OSError:
         return None
 
+    trace = Trace()
     for ln in raw_lines:
         if not ln.strip():
             continue
@@ -1603,6 +1613,7 @@ def _load_pi_detail(
             continue
         if not isinstance(obj, dict):
             continue
+        trace.feed(obj, cur_turn)
         ev_ts = parse_iso_timestamp(str(obj.get("timestamp") or ""))
         if ev_ts:
             updated_ts = max(updated_ts, ev_ts)

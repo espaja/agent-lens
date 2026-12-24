@@ -1,4 +1,4 @@
-"""Two-tier zero-database read-only session observability store for Agent Lens."""
+"""Read local sessions and derive diagnostics."""
 
 from __future__ import annotations
 
@@ -3429,7 +3429,7 @@ class SessionStore:
                 sessions.sort(key=lambda s: (1 if s["status"] == "running" else 0, parse_iso_timestamp(s["lastModifiedIso"]) or 0.0), reverse=True)
 
         eff_lim = cfg.snapshot_sessions if limit is None else int(limit)
-        ext_sessions = scan_external_session_summaries(self.home_dir, workspaces, limit=max(80, eff_lim or 80), session_filter=nsess or None)
+        ext_sessions = scan_external_session_summaries(self.home_dir, workspaces, limit=max(80, eff_lim or 80), session_filter=nsess or None, activity=True)
         if ext_sessions:
             ex_sids = {s["id"] for s in sessions}
             ws_map_ext = {ws["id"]: ws for ws in workspaces}

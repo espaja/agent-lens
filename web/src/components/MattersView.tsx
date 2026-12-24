@@ -1,3 +1,4 @@
+import { MatterBrief, HistoryFilter } from "./MatterBrief";
 import {
   useCallback,
   useEffect,
@@ -19,6 +20,7 @@ import {
   FileText,
   FolderGit2,
   GitBranch,
+  History,
   PanelLeft,
   Pin,
   PinOff,
@@ -1164,6 +1166,13 @@ export function MattersView({
     [detail, locale],
   );
 
+  // Only the snapshot folded into this matter can describe its current state.
+  const review = detailTraces.find(
+    tr => tr.id === activeMatter?.foldedTraceId && tr.actorSource === "reviewed-summary",
+  );
+
+  const [historyKind, setHistoryKind] = useState("");
+  useEffect(() => setHistoryKind(""), [activeMatter?.id]);
   const { visibleTraces, hasRoutineTraces } = useMemo(() => {
     if (detailTraces.length === 0) {
       return { visibleTraces: [] as MatterTraceItem[], hasRoutineTraces: false };
@@ -1332,6 +1341,7 @@ export function MattersView({
           <button
             type="button"
             role="checkbox"
+            aria-label={labelText}
             aria-checked={isChecked}
             className={`mt-ui-checkbox${isChecked ? " is-checked" : ""}`}
             onClick={() => toggleCheckItem(entry.id)}
@@ -1849,6 +1859,11 @@ export function MattersView({
             </div>
           )}
 
+          {!mockState && (
+            <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
+              <History size={16} />{locale === "zh-CN" ? "自动回放" : "Session replay"}
+            </a>
+          )}
           {showNewStepInput && (
             <input
               className="mt-field-input"
@@ -2346,6 +2361,9 @@ export function MattersView({
                   {activeMatter.currentBrief && (
                     <p className="mt-lead-prose">{activeMatter.currentBrief}</p>
                   )}
+                  <MatterBrief key={activeMatter.id} matter={activeMatter} review={review}
+                    source={review && renderRefJumpLink(review.rawRef)}
+                    date={review ? formatEpochDotTime(review.occurredAt ?? review.createdAt, locale) : ""} />
                   {activeMatter.doneWhen && (
                     <p className="mt-done-line">
                       <strong>{t("matters.drawer.doneWhenPrefix", undefined, locale)}</strong>
@@ -2368,10 +2386,15 @@ export function MattersView({
                   </div>
                 )}
 
-                {/* Shape-Adaptive Intelligent UI Component */}
-                {renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
+                {review && activeMatter.adaptiveBlock?.kind === "takeaways" ? (
+                  activeMatter.nextAction && (
+                    <p className="mt-lead-prose">
+                      <strong>{t("matters.drawer.fieldNextAction", undefined, locale)}</strong>
+                      {" · "}{activeMatter.nextAction}
+                    </p>
+                  )
+                ) : renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
 
-                {/* Quiet Inline Context Pills (Zero mandatory tab switching) */}
                 <div className="mt-dot-tabs" role="tablist">
                   <button
                     type="button"
@@ -2911,7 +2934,7 @@ export function MattersView({
                     <h2 className="mt-section-heading">
                       {t("matters.drawer.timelineTitle", undefined, locale)}
                     </h2>
-                    {hasRoutineTraces && (
+                    {hasRoutineTraces && !historyKind && (
                       <button
                         type="button"
                         className="mt-mode-pill is-active"
@@ -2925,8 +2948,9 @@ export function MattersView({
                     )}
                   </div>
 
+                  <HistoryFilter value={historyKind} onSelect={setHistoryKind} traces={detailTraces} />
                   <div className="mt-stepper">
-                    {[...visibleTraces].reverse().map((tr) => {
+                    {(historyKind ? detailTraces.filter(tr => tr.kind === historyKind) : [...visibleTraces]).reverse().map((tr) => {
                       const isAttentionStep = tr.kind === "blocker";
                       const isDangerStep = tr.kind === "dead_end";
                       const nodeTone = isAttentionStep

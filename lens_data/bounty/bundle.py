@@ -832,7 +832,7 @@ def import_bounty_bundle(
 def format_preflight_text(report: Mapping[str, Any]) -> str:
     s = report.get("summary") or {}
     lines = [
-        f"Agent Lens Preflight — {report.get('title') or 'Bounty Bundle'}",
+        f"Backread Preflight — {report.get('title') or 'Bounty Bundle'}",
         f"Tasks: {s.get('totalTasks', 0)} | Repos: {s.get('repoCount', 0)} ({', '.join(s.get('repos') or []) or 'none'}) | Waves: {s.get('waveCount', 0)} | Green: {s.get('greenCount', 0)} · Amber: {s.get('amberCount', 0)} · Red: {s.get('redCount', 0)}",
         f"Recommended strategy: {s.get('recommendedStrategy', 'parallel_ready')}", "",
     ]

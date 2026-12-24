@@ -122,7 +122,7 @@ def _compile_adaptive_block(
     item: Dict[str, Any],
     camel_traces: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Select the most fitting Intelligent UI primitive for a matter's current decision shape."""
+    """Choose controls from the recorded state and available evidence."""
     gate = item.get("statusGate")
     sources = item.get("sources") or []
     title_pair = _bilingual_field(item, "displayTitle")
@@ -166,18 +166,15 @@ def _compile_adaptive_block(
                         "zh-CN": "暂不跟进并归档",
                     },
                     "detail": {
-                        "en": "Close cleanly without keeping an open background obligation.",
-                        "zh-CN": "直接归档销账，不再占用日常注意力。",
+                        "en": "Move this matter to the archive.",
+                        "zh-CN": "将这件事移到归档。",
                     },
                 },
             ],
         }
 
-    multi_check_cue = any(
-        tok in (zh_title + " " + action_pair["zh-CN"] + " " + done_pair["zh-CN"])
-        for tok in ("3 项", "三项", "4 项", "四项", "5 项", "五项", "分别核对", "崩溃和错位", "菜单操作和识别", "逐日核对", "两个工具")
-    )
-    if gate == "active" and not item.get("wakeCondition") and (len(sources) >= 2 or multi_check_cue):
+    # Only concrete sources can be checked. A progress note is not a completed task.
+    if gate == "active" and not item.get("wakeCondition") and len(sources) >= 2:
         checks: List[Dict[str, Any]] = []
         if action_pair["zh-CN"]:
             checks.append({
@@ -199,17 +196,6 @@ def _compile_adaptive_block(
                 "rawRef": None,
                 "path": src.get("path") if src.get("previewable") else None,
             })
-        if len(checks) < 2:
-            for tr in reversed(meaningful_traces[-3:]):
-                t_pair = _bilingual_field(tr, "summary")
-                checks.append({
-                    "id": f"{item['code']}:tr:{tr['id'][-6:]}",
-                    "label": t_pair,
-                    "sub": {"en": "Verified checkpoint", "zh-CN": "已记录节点"},
-                    "status": "done" if tr.get("kind") in ("progress", "grounding") else "warn",
-                    "rawRef": tr.get("rawRef"),
-                    "path": None,
-                })
         return {"kind": "checklist", "items": checks[:5]}
 
     if gate == "active" and (
@@ -317,6 +303,7 @@ def _profile_to_camel(
         "projectGroup": prof.project_group,
         "sources": sources if sources is not None else [],
         "linkedSessionCount": linked_session_count,
+        "linkedSessionIds": [s["sessionId"] for s in linked_sessions or [] if s.get("kind") != "external"],
         "linkedSessions": linked_sessions if linked_sessions is not None else [],
         "baselineSessions": prof.baseline_sessions,
         "createdAt": prof.created_at,
@@ -438,6 +425,10 @@ def list_matters_api_payload(
             linked_session_count=len(sess_refs),
             copies=copies,
         )
+        camel_item["linkedSessionIds"] = [
+            sid for sid, _, _, ref in sess_refs
+            if ref.lower().startswith(("session://", "conversation://"))
+        ]
         if camel_item["needsMeReason"] is not None:
             needs_me_cnt += 1
         items.append(camel_item)

@@ -10,7 +10,7 @@ export interface ImportBundleModalProps {
 }
 
 function buildSampleBundle(defaultRepoName: string, locale: Locale): string {
-  const repo = defaultRepoName || "agent-lens", zh = locale === "zh-CN";
+  const repo = defaultRepoName || "backread", zh = locale === "zh-CN";
   const blocks = [
     ["dlv-sample-api-cache", zh ? "优化会话查询缓存" : "Optimize session query cache", "", ["lens_data/session_store.py"], [],
       zh ? "为会话列表查询增加 mtime 校验缓存，减少重复磁盘扫描开销。" : "Add mtime-validated caching for session list queries to reduce repeated disk scans.",
@@ -34,13 +34,13 @@ function buildSampleBundle(defaultRepoName: string, locale: Locale): string {
 function buildAuthorSkillPrompt(defaultRepoName: string, locale: Locale): string {
   const repo = defaultRepoName || "<repo-name>";
   return (locale === "zh-CN" ? [
-    "请按 Agent Lens Bounty Bundle 协议（bounty-author 规范）把我们的需求拆分为可导入的任务清单：",
+    "请按 Backread Bounty Bundle 协议（bounty-author 规范）把我们的需求拆分为可导入的任务清单：",
     "- 每个任务块以 YAML frontmatter（--- ... ---）开头，块之间用 === 分隔；",
     `- 必填字段：id、title、mode（deliver/explore）、repo（默认 ${repo}）、touch_scope（预期改动路径模式）、depends_on（如有依赖）、sensitive_paths（如涉及 .harness/、AGENTS.md、CI 或鉴权路径）；`,
-    "- 正文包含 ## Objective 与 ## Hard Invariants（可验证验收围栏，避免空泛形容词）；",
-    "- 按代码边界拆单，避免多张同仓任务同时改动同一热点文件。",
+    "- 正文包含 ## Objective 与 ## Hard Invariants（可验证的验收条件）；",
+    "- 按模块拆分任务，避免同时改动同一个文件。",
   ] : [
-    "Convert our requirements into an Agent Lens Bounty Bundle (following the bounty-author skill):",
+    "Convert our requirements into a Backread task bundle (following the bounty-author skill):",
     "- Emit one or more YAML-frontmatter Markdown blocks (--- ... ---) separated by ===;",
     `- Populate id, title, mode (deliver|explore), repo (default ${repo}), touch_scope (expected file globs), depends_on, and sensitive_paths (any .harness/, AGENTS.md, CI, or auth paths);`,
     "- Include ## Objective and ## Hard Invariants with concrete, verifiable acceptance criteria;",
@@ -48,7 +48,7 @@ function buildAuthorSkillPrompt(defaultRepoName: string, locale: Locale): string
   ]).join("\n");
 }
 
-const basenameOfPath = (raw: string) => { const c = raw.replace(/\/+$/, ""), p = c.split("/"); return p[p.length - 1] || c || "agent-lens"; };
+const basenameOfPath = (raw: string) => { const c = raw.replace(/\/+$/, ""), p = c.split("/"); return p[p.length - 1] || c || "backread"; };
 
 export function ImportBundleModal({ open, entryLocked, mockState, repos = [], defaultRepoPath = "", onClose, onImported }: ImportBundleModalProps) {
   const locale = useLocale();
@@ -71,7 +71,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
 
   const repoOptions = useMemo<BountyRepoOption[]>(() => repos.length > 0 ? repos
     : defaultRepoPath ? [{ repoPath: defaultRepoPath, repoName: basenameOfPath(defaultRepoPath), bountyCount: 0, activeCount: 0, blockedCount: 0, readyCount: 0, entryLocked: false }] : [], [repos, defaultRepoPath]);
-  const defaultRepoName = useMemo(() => repoOptions.find((r) => r.repoPath === selectedRepoPath)?.repoName || (selectedRepoPath ? basenameOfPath(selectedRepoPath) : repoOptions[0]?.repoName || "agent-lens"), [repoOptions, selectedRepoPath]);
+  const defaultRepoName = useMemo(() => repoOptions.find((r) => r.repoPath === selectedRepoPath)?.repoName || (selectedRepoPath ? basenameOfPath(selectedRepoPath) : repoOptions[0]?.repoName || "backread"), [repoOptions, selectedRepoPath]);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;

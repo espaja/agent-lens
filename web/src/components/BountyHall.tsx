@@ -31,6 +31,7 @@ import { BountyLogDrawer } from "./drawers/BountyLogDrawer";
 import { GatePolicyDrawer } from "./drawers/GatePolicyDrawer";
 
 export interface BountyHallProps {
+  children?: React.ReactNode;
   theme: TpTheme;
   mockState: string | null;
   draftIntent?: BountyDraftIntent | null;
@@ -73,6 +74,7 @@ function classifyGalleryTier(status: BountyStatus): FocusGalleryTier {
 }
 
 export function BountyHall({
+  children,
   mockState,
   draftIntent,
   onConsumeDraftIntent,
@@ -310,6 +312,7 @@ export function BountyHall({
       aria-label={tx("bounty.hall.aria")}
     >
       <div className="bh-stage">
+        {children}
         <div className="bh-gallery">
           {entryLocked && (
             <div role="alert" className="bh-lock-banner">
@@ -323,7 +326,7 @@ export function BountyHall({
             </div>
           )}
 
-          {isEmptyGallery && (
+          {isEmptyGallery && !children && (
             <div className="bh-calm-empty">
               <h1 className="bh-calm-title">{tx("bounty.calm.title")}</h1>
               {tx("bounty.calm.copy") && (
@@ -415,7 +418,6 @@ export function BountyHall({
             </section>
           )}
         </div>
-      </div>
 
       <footer className="bh-command-dock">
         <div className="bh-command-dock-inner">
@@ -456,6 +458,7 @@ export function BountyHall({
           </div>
         </div>
       </footer>
+      </div>
 
       <NewBountyModal
         open={modalOpen}

@@ -1867,3 +1867,40 @@
     transition: none;
   }
 }
+
+.mt-review {
+  margin-block: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.mt-review ul {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+  padding-inline-start: 1.3em;
+  font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
+}
+
+.mt-review li::marker {
+  color: var(--text-secondary);
+}
+
+.mt-history-filter, .mt-handoff-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  margin-block: var(--space-3);
+}
+.mt-handoff-preview textarea {
+  width: 100%;
+  background: var(--surface-code);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  line-height: var(--leading-relaxed);
+  padding: var(--space-3);
+  resize: vertical;
+}
+.mt-review .mt-hero-meta-row { margin-top: var(--space-2); }
+.mt-review .mt-section-head > span { color: var(--text-muted); font-size: var(--text-caption); }

@@ -194,7 +194,7 @@ def build_desktop_bounty_prompt(*, spec: BountySpec, worktree_path: pathlib.Path
         f"- Pass absolute paths under `{wt}/...` to ALL file read, edit, and write tools.",
         f'- Prefix EVERY terminal command with `cd "{wt}" && ...`.',
         f"- NEVER modify, create, or delete files inside the main repository checkout `{repo}`.",
-        "- Do NOT commit or merge to main; Agent Lens runs the outer zero-trust gate and commits automatically.",
+        "- Do NOT commit or merge to main; Backread runs the outer zero-trust gate and commits automatically.",
         "", "## Objective", spec.objective.strip(), "",
     ]
     if (clean_resume := str(resume_context or "").strip()):
@@ -203,7 +203,7 @@ def build_desktop_bounty_prompt(*, spec: BountySpec, worktree_path: pathlib.Path
     lines.extend([f"- {inv.strip()}" for inv in spec.hard_invariants] or ["- Preserve all existing tests and contracts."])
     lines.extend(["", "## Protected Paths (Read-Only — Do NOT Modify)"])
     lines.extend([f"- `{pp}`" for pp in effective_protected] or ["- (none)"])
-    lines.extend(["", "## Completion & Verification", f'1. Run `cd "{wt}" && {verify_cmd}` and confirm it exits `0`.', "2. Summarize your changes concisely and stop so Agent Lens can run the outer gate."])
+    lines.extend(["", "## Completion & Verification", f'1. Run `cd "{wt}" && {verify_cmd}` and confirm it exits `0`.', "2. Summarize your changes concisely and stop so Backread can run the outer gate."])
     return "\n".join(lines).strip() + "\n"
 
 

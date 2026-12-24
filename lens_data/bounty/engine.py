@@ -968,7 +968,7 @@ def _write_worktree_handoff(*, resolved_repo: pathlib.Path, worktree_path: pathl
         "", "## 5. Latest Failure Diagnostics", f"- **Failed Stage**: `{stage}`", f"- **Exit Code**: `{ec if ec is not None else 'n/a'}`", f"- **Reason**: {reason}", "", "```text", diag_tail, "```",
         "", "## 6. Verification & Recovery Steps", "1. Inspect the worktree changes and fix the failure without modifying any read-only protected paths.",
         "2. Run the exact verification command until it exits `0`:", "```bash", vcmd, "```",
-        f"3. Click **Verify Gate** in Agent Lens Bounty Hall (or run `./scripts/lens verify --id {bid}`) to promote this worktree to `READY_TO_MERGE`.", "",
+        f"3. Click **Verify Gate** in Backread Tasks (or run `./scripts/backread verify --id {bid}`) to promote this worktree to `READY_TO_MERGE`.", "",
         "### Reply in Existing Antigravity Desktop Conversation (Preserves KV Cache)" if eff_be == "desktop_native" else "### Continue Headless CLI Session in Terminal",
         "```text", (gfp if eff_be == "desktop_native" else cli_cmd) or "", "```", "",
     ]
@@ -2980,7 +2980,7 @@ def resolve_attention_inbox_batch(repo_root: pathlib.Path, *, bounty_ids: Sequen
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-lens", description="Agent Lens Worktree Bounty Control Plane CLI.")
+    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
     sub = parser.add_subparsers(dest="command")
 
     def _add(name: str, *, need_id: bool = False, with_json: bool = True) -> argparse.ArgumentParser:
@@ -3080,7 +3080,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            print(f"Agent Lens Doctor ({res['repoPath']}): {'READY' if res['ready'] else 'ACTION REQUIRED'}")
+            print(f"Backread Doctor ({res['repoPath']}): {'READY' if res['ready'] else 'ACTION REQUIRED'}")
             for c in res["checks"]:
                 print(f"  [{c['status'].upper()}] {c['label']}: {c['detail']}")
                 if c.get("hint"):

@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: ./scripts/release_host.sh [--skip-build] [--home AGENT_LENS_HOME]"
-      echo "Builds web/dist and installs standalone Agent Lens host runtime into \${AGENT_LENS_HOME}/host/."
+      echo "Builds web/dist and installs standalone Backread host runtime into \${AGENT_LENS_HOME}/host/."
       exit 0
       ;;
     *)
@@ -77,6 +77,11 @@ if [[ "${SKIP_BUILD}" != "1" ]]; then
   npm --prefix "${ROOT_DIR}/web" run build
 fi
 
+if [[ ! -s "${ROOT_DIR}/web/dist/index.html" ]]; then
+  echo "[release:host] No built UI found. Run without --skip-build." >&2
+  exit 1
+fi
+
 mkdir -p "${HOST_DIR}/bin" "${HOST_DIR}/scripts" "${HOST_DIR}/web"
 
 python3 - "${ROOT_DIR}" "${HOST_DIR}" <<'PY'
@@ -84,6 +89,9 @@ import pathlib, shutil, sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
 host = pathlib.Path(sys.argv[2]).resolve()
+
+if root == host:
+    raise SystemExit("Run release:host from the source checkout.")
 
 def sync_tree(src: pathlib.Path, dst: pathlib.Path) -> None:
     if dst.exists():
@@ -109,95 +117,12 @@ for name in ("lens", "dev.sh", "release_host.sh", "bounty_runner.sh"):
         dst_file.chmod(0o755)
 PY
 
-cat > "${HOST_DIR}/bin/agent-lens" <<'EOF'
-#!/bin/sh
-set -eu
-
-SUBCMD="${1:-}"
-case "${SUBCMD}" in
-  write-card|sync-sessions|init|brief|seed|focus|unfocus|trace|attach|wait|resolve|fold|matters|import-legacy|sync-cloud|hook)
-    if [ ! -L "$0" ]; then
-      case "$0" in
-        */*) BIN_DIR="${0%/*}" ;;
-        *) BIN_DIR="." ;;
-      esac
-      HOST_DIR="${BIN_DIR}/.."
-    else
-      SOURCE="$0"
-      while [ -L "${SOURCE}" ]; do
-        DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
-        SOURCE="$(readlink "${SOURCE}")"
-        case "${SOURCE}" in
-          /*) ;;
-          *) SOURCE="${DIR}/${SOURCE}" ;;
-        esac
-      done
-      HOST_DIR="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
-    fi
-    for extra_bin in "/opt/homebrew/bin" "/usr/local/bin" "${HOME:-}/.local/bin"; do
-      case ":${PATH}:" in
-        *":${extra_bin}:"*) ;;
-        *) [ -d "${extra_bin}" ] && PATH="${PATH}:${extra_bin}" ;;
-      esac
-    done
-    export PATH
-    # Apple's launcher rebuilds the standard-library cache for every fresh
-    # HOME. Prefer the standalone interpreter when no virtualenv was chosen.
-    if [ -z "${LENS_PYTHON:-}" ] && [ "$(command -v python3)" = /usr/bin/python3 ] && [ -x /opt/homebrew/bin/python3 ]; then
-      LENS_PYTHON=/opt/homebrew/bin/python3
-    fi
-    if [ "$SUBCMD" = "sync-sessions" ] || [ "$SUBCMD" = "write-card" ]; then
-      export PYTHONPATH="${HOST_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-      shift
-      if [ "$SUBCMD" = "write-card" ]; then
-        exec "${LENS_PYTHON:-python3}" -B -m lens_data.matter_ledger.card "$@"
-      fi
-      exec "${LENS_PYTHON:-python3}" -B -m lens_data.session_archive "$@"
-    fi
-    exec "${LENS_PYTHON:-python3}" -S "${HOST_DIR}/lens_data/matter_ledger/cli.py" "$@"
-    ;;
-esac
-
-SOURCE="$0"
-while [ -L "${SOURCE}" ]; do
-  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
-  SOURCE="$(readlink "${SOURCE}")"
-  case "${SOURCE}" in
-    /*) ;;
-    *) SOURCE="${DIR}/${SOURCE}" ;;
-  esac
+# The installed CLI and the source checkout share the same dispatcher.
+for command in backread agent-lens; do
+  cp "${HOST_DIR}/scripts/lens" "${HOST_DIR}/bin/${command}"
+  chmod +x "${HOST_DIR}/bin/${command}"
 done
-HOST_DIR="$(cd -P "$(dirname "${SOURCE}")/.." && pwd)"
-
-export PYTHONPATH="${HOST_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-for extra_bin in "/opt/homebrew/bin" "/usr/local/bin" "${HOME:-}/.local/bin"; do
-  case ":${PATH}:" in
-    *":${extra_bin}:"*) ;;
-    *) [ -d "${extra_bin}" ] && PATH="${PATH}:${extra_bin}" ;;
-  esac
-done
-export PATH
-if [ -z "${AGENT_LENS_RUNNER_CMD:-}" ] && [ -x "${HOST_DIR}/scripts/bounty_runner.sh" ]; then
-  export AGENT_LENS_RUNNER_CMD="${HOST_DIR}/scripts/bounty_runner.sh"
-fi
-
-case "${SUBCMD}" in
-  serve)
-    shift
-    exec python3 -m lens_data.bounty serve --static-dir "${HOST_DIR}/web/dist" "$@"
-    ;;
-  run|verify|resume|open|merge|purge|revert|impossible|metrics|inspect|doctor|preflight|import)
-    exec python3 -m lens_data.bounty "$@"
-    ;;
-  ""|--*)
-    exec python3 -m lens_data.bounty serve --static-dir "${HOST_DIR}/web/dist" "$@"
-    ;;
-  *)
-    exec python3 -m lens_data.bounty "$@"
-    ;;
-esac
-EOF
-chmod +x "${HOST_DIR}/bin/agent-lens"
-
-echo "[release:host] Installed standalone Agent Lens host runtime to: ${HOST_DIR}"
-echo "[release:host] Binary: ${HOST_DIR}/bin/agent-lens"
+ln -sf lens "${HOST_DIR}/scripts/backread"
+"${HOST_DIR}/bin/backread" replay --help >/dev/null
+echo "[release:host] Installed Backread in ${HOST_DIR}"
+echo "[release:host] Binary: ${HOST_DIR}/bin/backread"

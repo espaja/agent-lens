@@ -95,12 +95,20 @@ export interface ManagedSkill { id: string; slug: string; name: string; descript
 export interface SkillUpdateCheck { slug: string; canonicalPath: string; status: SkillUpdateStatus; message: string; localLines: number; remoteLines: number | null; localCommitSha: string; remoteCommitSha: string; remoteCommitDate: string; remoteCommitMessage: string; checkedAt: string; }
 export interface SkillCheckUpdateResponse { ok: boolean; results: SkillUpdateCheck[]; error?: string; }
 export interface SkillUpdateResponse { ok: boolean; slug: string; storePath: string; oldLines: number; newLines: number; remoteCommitSha: string; remoteCommitDate: string; backupDir: string; syncedCopies?: string[]; error?: string; }
-export interface ManagedRule { id: string; title: string; scope: "global" | "workspace"; scopeLabel: string; workspaceId: string; workspaceLabel: string; origin: OriginKind; originLabel: string; path: string; displayPath: string; lines: number; tokens?: number; readOnlyOnDisk: boolean; content: string; fileUrl: string; }
-export interface ManagedHookEntry { id: string; name: string; scope: "global" | "workspace"; scopeLabel: string; workspaceId: string; workspaceLabel: string; agent: string; eventName: string; filePath: string; displayPath: string; commandSummary: string; command?: string; matcher?: string; readOnly: boolean; }
+export interface ManagedRule { id: string; revision?: string; title: string; scope: "global" | "workspace"; scopeLabel: string; workspaceId: string; workspaceLabel: string; origin: OriginKind; originLabel: string; path: string; displayPath: string; lines: number; tokens?: number; readOnlyOnDisk: boolean; content: string; fileUrl: string; }
+export interface ManagedHookEntry { location?: (string | number)[]; id: string; name: string; scope: "global" | "workspace"; scopeLabel: string; workspaceId: string; workspaceLabel: string; agent: string; eventName: string; filePath: string; displayPath: string; commandSummary: string; command?: string; matcher?: string; readOnly: boolean; }
 export interface WorkspaceRef { id: string; label: string; relPath: string; fullPath: string; isCurrentRepo?: boolean; mountedCount?: number; sessionCount?: number; runningSessionCount?: number; lastActiveIso?: string; isGitRepo?: boolean; agentsIgnored?: boolean; gitExcludePath?: string; projectName?: string; projectFolders?: string[]; tokenBudget?: TokenBudget; }
 export interface ManageConfigInfo { settingsPath: string; backupDisplayPath: string; storeDisplayPath: string; codeRootDisplayPath: string; }
 export interface AgentCapability { id: ManageAgentId; label: string; installed: boolean; installHint: string; supportedScopes: AgentScope[]; targetPath: { global: string; workspace: string; subdir: string }; sharedWith: ManageAgentId | null; sharedScopes?: AgentScope[]; bridgedGlobal?: boolean; }
-export interface ManageInventoryResponse { defaultWorkspaceId?: string; storeDir: string; storeDisplayPath: string; configInfo?: ManageConfigInfo; agentCapabilities?: AgentCapability[]; skills: ManagedSkill[]; rules: ManagedRule[]; hooks?: ManagedHookEntry[]; plugins?: ManagedPluginEntry[]; mcpServers?: ManagedMcpServerEntry[]; projects?: ProjectSummary[]; tokenBudget?: TokenBudget; usageTelemetry?: ManageUsageTelemetry; workspaces: WorkspaceRef[]; auditFindings: AuditFinding[]; }
+export interface CodexSkillSource {
+  name: string;
+  description: string;
+  kind: "system" | "cache";
+  plugin: string;
+  version: string;
+  path: string;
+}
+export interface ManageInventoryResponse { codexCatalog?: CodexSkillSource[]; defaultWorkspaceId?: string; storeDir: string; storeDisplayPath: string; configInfo?: ManageConfigInfo; agentCapabilities?: AgentCapability[]; skills: ManagedSkill[]; rules: ManagedRule[]; hooks?: ManagedHookEntry[]; plugins?: ManagedPluginEntry[]; mcpServers?: ManagedMcpServerEntry[]; projects?: ProjectSummary[]; tokenBudget?: TokenBudget; usageTelemetry?: ManageUsageTelemetry; workspaces: WorkspaceRef[]; auditFindings: AuditFinding[]; }
 export interface SkillInspectFile { path: string; size: number; }
 export interface SkillInspectDuplicate { location: string; path: string; label: string; lines?: number; matchReason?: string; }
 export interface SkillUploadPayload { filename: string; contentBase64: string; }

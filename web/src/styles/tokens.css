@@ -1,4 +1,4 @@
-/* Agent Lens Design Tokens — Warm Gallery Paper (#FAF9F6) & Warm Obsidian (#111110) */
+/* Backread Design Tokens — Warm Gallery Paper (#FAF9F6) & Warm Obsidian (#111110) */
 
 :root {
   color-scheme: light;
@@ -271,50 +271,12 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
-/* Conversation and matter reading surfaces */
 .mt-shell {
-  --reader-width: 752px;
-  --reader-rail: clamp(336px, 26vw, 384px);
-  --text-caption: 13px;
-  --text-body: 15px;
-  --text-title: 17px;
-  --text-display: 26px;
-  --radius-lg: 18px;
-  --radius-md: 12px;
-  --radius-composer: 24px;
-}
-
-.al-shell:is([data-route="matters"], [data-route="sessions"]) > .bh-topbar,
-.mt-shell {
-  --surface-canvas: #f9f9f9;
-  --surface-topbar: var(--surface-card);
-  --surface-hover: #f1f1f1;
-  --surface-subtle: #ebebeb;
-  --border-hairline: #e7e7e7;
-  --border-subtle: #dedede;
-  --text-primary: #171717;
-  --text-secondary: #424242;
-  --text-muted: #656565;
-  --status-blocked-ink: var(--text-primary);
-  --status-blocked-solid: var(--text-primary);
-  --status-blocked-soft: var(--surface-subtle);
-  --status-danger-solid: var(--text-secondary);
-}
-
-html.dark-film .al-shell:is([data-route="matters"], [data-route="sessions"]) > .bh-topbar,
-html.dark-film .mt-shell {
-  --surface-canvas: #171717;
-  --surface-card: #212121;
-  --surface-hover: #292929;
-  --surface-subtle: #303030;
-  --border-hairline: #383838;
-  --border-subtle: #484848;
-  --text-primary: #f3f3f3;
-  --text-secondary: #dedede;
-  --text-muted: #b4b4b4;
+  --reader-width: var(--focus-max-width);
+  --reader-rail: clamp(300px, 24vw, 360px);
+  --radius-composer: var(--radius-lg);
 }
 
 @media (max-width: 959px) {
-  .mt-shell { --text-display: 22px; }
   .mt-shell :is(input, textarea) { --text-body: 16px; }
 }

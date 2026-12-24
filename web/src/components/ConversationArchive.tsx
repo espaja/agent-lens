@@ -1,3 +1,4 @@
+import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
 import { ApiError, createJsonHttpClient } from "../api/client";
@@ -223,10 +224,11 @@ function LinkTurn({
 }
 
 export function ConversationArchive(
-  props: SessionsWorkspaceProps & { onChooseTurn: (id: string, turn: number) => void },
+  props: SessionsWorkspaceProps & { diagnose?: boolean; onChooseTurn: (id: string, turn: number) => void },
 ) {
   const locale = useLocale();
-  const [diagnostics, setDiagnostics] = useState(false);
+  const [diagnostics, setDiagnostics] = useState(Boolean(props.diagnose));
+  useEffect(() => setDiagnostics(Boolean(props.diagnose)), [props.diagnose, props.sessionFilter]);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [app, setApp] = useState("");
@@ -247,6 +249,7 @@ export function ConversationArchive(
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const legacy = Boolean(unsupported || props.mockState || props.worktreeFilter || props.bountyFilter);
+  const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
   const current = selected || results?.items[0]?.id;
   useEffect(() => {
     setSelected(props.sessionFilter ?? "");
@@ -379,11 +382,11 @@ export function ConversationArchive(
   if (diagnostics)
     return (
       <div className="chat-diagnostics">
-        <button className="mt-btn mt-btn-quiet" onClick={() => setDiagnostics(false)}>
+        <button className="mt-btn mt-btn-quiet" onClick={() => { setDiagnostics(false); if (props.diagnose && selected) props.onChooseTurn(selected, 1); }}>
           <ChevronLeft size={16} />
           {t("sessions.archive.back")}
         </button>
-        <SessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={null} />
+        <SessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={props.turnFilter} />
       </div>
     );
   return (
@@ -486,6 +489,13 @@ export function ConversationArchive(
                   <span className="mt-dot-row-title">{titleOf(row, locale)}</span>
                   <span className="chat-row-meta">
                     {row.app} · {countOf(row)}
+                    {bySession.has(row.id) ? (
+                      <Link2 size={13} aria-label={t("common.nav.matters")}>
+                        <title>{bySession.get(row.id)?.map(m => m.displayTitle).join(" · ")}</title>
+                      </Link2>
+                    ) : replayLinks[row.id]?.length ? (
+                      <span>{locale === "zh-CN" ? "回放引用" : "Replay"} · {replayLinks[row.id].length}</span>
+                    ) : null}
                     <time>
                       {new Date(row.updated * 1000).toLocaleDateString(locale, {
                         month: "short",
@@ -521,6 +531,10 @@ export function ConversationArchive(
           {missing ? (
             <div className="mt-calm-empty">
               <p>{t("sessions.archive.lost")}</p>
+              <button className="mt-btn mt-btn-primary" disabled={syncing} onClick={() => void sync()}>
+                <RefreshCw size={14} />{t(syncing ? "common.action.syncing" : "sessions.archive.sync")}
+              </button>
+              {notice && <span role="status">{notice}</span>}
               <button className="mt-btn" onClick={() => setDiagnostics(true)}>
                 {t("sessions.archive.details")}
               </button>
@@ -532,29 +546,32 @@ export function ConversationArchive(
           ) : (
             <div className="mt-detail-canvas">
               <h1 className="mt-hero-title">{focusedTitle || titleOf(thread.item, locale)}</h1>
-              {related.length > 0 && (
+              {(related.length > 0 || replayLinks[thread.item.id]?.length > 0) && (
                 <div className="chat-tools">
-                  {related.map((link) => (
-                    <button
-                      key={link.code + link.turn}
-                      className="mt-btn"
-                      onClick={() => props.onJumpToMatter?.(link.code)}
-                    >
-                      <Link2 size={14} />
-                      {focusedTitle
-                        ? t("sessions.archive.viewMatter")
-                        : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
-                      {link.turn && link.turn <= thread.item.turns
-                        ? " · " +
-                          t(
-                            thread.item.summaries
-                              ? "sessions.archive.summaryNumber"
-                              : "sessions.wake.turnLabel",
-                            { turn: link.turn },
-                          )
-                        : ""}
-                    </button>
-                  ))}
+                  <div className="sw-matter-links">
+                    {related.map((link) => (
+                      <button
+                        key={link.code + link.turn}
+                        title={link.copy?.displayTitle?.[locale] ?? link.displayTitle}
+                        onClick={() => props.onJumpToMatter?.(link.code)}
+                      >
+                        <Link2 size={12} />
+                        {focusedTitle
+                          ? t("sessions.archive.viewMatter")
+                          : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
+                        {link.turn && link.turn <= thread.item.turns
+                          ? " · " +
+                            t(
+                              thread.item.summaries
+                                ? "sessions.archive.summaryNumber"
+                                : "sessions.wake.turnLabel",
+                              { turn: link.turn },
+                            )
+                          : ""}
+                      </button>
+                    ))}
+                    <ReplayLinks citations={replayLinks[thread.item.id] ?? []} />
+                  </div>
                   {focusedTitle && thread.item.title && thread.item.title !== focusedTitle && (
                     <details className="mt-original">
                       <summary>{t("sessions.archive.sourceTitle")}</summary>

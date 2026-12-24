@@ -1,22 +1,39 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent } from "react";
 import {
-  fetchBounties,
-  getCachedBounties,
-  prefetchBounties,
-  prefetchGatePolicy,
-} from "./api/bountyClient";
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type PointerEvent,
+} from "react";
+import { fetchBounties, getCachedBounties, prefetchBounties, prefetchGatePolicy } from "./api/bountyClient";
 import { prefetchManageInventory, prefetchSnapshot } from "./api/client";
 import { prefetchMatters } from "./api/mattersClient";
+import { Overview } from "./components/Overview";
 import { BountyHall } from "./components/BountyHall";
 import { BountyTopBar, type TopNavRoute } from "./components/BountyTopBar";
-import { GuideView } from "./components/GuideView";
-import { ManageView } from "./components/ManageView";
-import { MattersView } from "./components/MattersView";
-import { ConversationArchive } from "./components/ConversationArchive";
 import type { BountyMetrics, BountyMode } from "./types/bounty";
 import type { ManageIntent, TpTheme } from "./types/lens";
-import { normalizeLocale, setLocale, useLocale, type Locale } from "./i18n/locale";
+import { t, normalizeLocale, setLocale, useLocale, type Locale } from "./i18n/locale";
 
+const MattersView = lazy(() =>
+  import("./components/MattersView").then((module) => ({ default: module.MattersView })),
+);
+const ReplayView = lazy(() =>
+  import("./components/ReplayView").then((module) => ({ default: module.ReplayView })),
+);
+const ConversationArchive = lazy(() =>
+  import("./components/ConversationArchive").then((module) => ({ default: module.ConversationArchive })),
+);
+const ManageView = lazy(() =>
+  import("./components/ManageView").then((module) => ({ default: module.ManageView })),
+);
+const GuideView = lazy(() =>
+  import("./components/GuideView").then((module) => ({ default: module.GuideView })),
+);
 export interface BountyDraftIntent {
   mode?: BountyMode;
   repoPath?: string;
@@ -51,6 +68,7 @@ interface LocationState {
 
 const ROUTE_PATHS: Record<TopNavRoute, string> = {
   bounties: "/",
+  tasks: "/tasks",
   matters: "/matters",
   sessions: "/sessions",
   manage: "/manage",
@@ -64,6 +82,7 @@ const readLocationState = (): LocationState =>
 
 const resolveRoute = (p: string): TopNavRoute => {
   const c = p.replace(/\/+$/, "") || "/";
+  if (c === "/tasks") return "tasks";
   if (c === "/matters" || c.startsWith("/matters/")) return "matters";
   if (c === "/sessions" || c.startsWith("/sessions/")) return "sessions";
   if (c === "/manage" || c.startsWith("/manage/")) return "manage";
@@ -95,6 +114,8 @@ function buildRouteUrl(
     worktree?: string | null;
     bountyId?: string | null;
     sessionId?: string | null;
+    diagnose?: boolean;
+    event?: string;
     turn?: number | null;
     matterCode?: string | null;
     tab?: "overview" | "diff" | "logs" | null;
@@ -108,12 +129,14 @@ function buildRouteUrl(
     add("worktree", opts.worktree);
     add("bounty", opts.bountyId);
     add("session", opts.sessionId);
+    if (opts.diagnose) params.set("diagnose", "1");
+    add("event", opts.event);
     if (typeof opts.turn === "number" && Number.isFinite(opts.turn) && opts.turn > 0) {
       params.set("turn", String(Math.floor(opts.turn)));
     }
   } else if (route === "matters") {
     add("matter", opts.matterCode);
-  } else if (route === "bounties") {
+  } else if (route === "bounties" || route === "tasks") {
     add("bounty", opts.bountyId);
     add("tab", opts.tab);
   }
@@ -152,7 +175,7 @@ const parseTurnParam = (search: string): number | null => {
 };
 
 const readInitialInspectIntent = (loc: LocationState): BountyInspectIntent | null => {
-  if (resolveRoute(loc.pathname) !== "bounties") return null;
+  if (!["tasks", "bounties"].includes(resolveRoute(loc.pathname))) return null;
   const bountyId = readTrimParam(loc.search, "bounty");
   return bountyId ? { bountyId, tab: parseBountyDrawerTab(readTrimParam(loc.search, "tab")) } : null;
 };
@@ -225,7 +248,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (activeRoute === "bounties") {
+    if (activeRoute === "bounties" || activeRoute === "tasks") {
       metricsReqSeqRef.current += 1;
       return;
     }
@@ -254,7 +277,7 @@ export function App() {
   const prefetchRouteData = useCallback(
     (route: TopNavRoute) => {
       const repoScope = mockState ? undefined : "all";
-      if (route === "bounties") {
+      if (route === "bounties" || route === "tasks") {
         void prefetchBounties(mockState, repoScope);
       } else if (route === "matters") {
         void prefetchMatters(mockState, true);
@@ -273,9 +296,9 @@ export function App() {
       if (activeRoute !== "bounties") {
         void prefetchBounties(mockState, repoScope);
       }
-      if (activeRoute !== "matters") void prefetchMatters(mockState, true);
+      if (activeRoute !== "matters" && activeRoute !== "bounties") void prefetchMatters(mockState, true);
       if (mockState && activeRoute !== "sessions") void prefetchSnapshot({ includeSystem: true, mockState });
-      if (activeRoute !== "manage") void prefetchManageInventory();
+
       void prefetchGatePolicy(mockState);
     });
   }, [activeRoute, mockState]);
@@ -306,6 +329,8 @@ export function App() {
         worktree?: string | null;
         bountyId?: string | null;
         sessionId?: string | null;
+        diagnose?: boolean;
+        event?: string;
         turn?: number | null;
         matterCode?: string | null;
         tab?: "overview" | "diff" | "logs" | null;
@@ -350,71 +375,96 @@ export function App() {
         onChangeLocale={handleChangeLocale}
       />
       <main className="al-stage">
-        {activeRoute === "bounties" && (
-          <BountyHall
-            theme={theme}
-            mockState={mockState}
-            draftIntent={bountyDraftIntent}
-            onConsumeDraftIntent={() => setBountyDraftIntent(null)}
-            inspectIntent={bountyInspectIntent}
-            onConsumeInspectIntent={() => setBountyInspectIntent(null)}
-            onChangeTheme={setTheme}
-            onMetricsChange={handleMetricsChange}
-            onJumpToSessions={(target) =>
-              navigate("sessions", {
-                worktree: target.worktree,
-                bountyId: target.bountyId,
-                sessionId: target.sessionId ?? null,
-              })
-            }
-          />
-        )}
-        {activeRoute === "matters" && (
-          <MattersView
-            mockState={mockState}
-            initialMatterCode={matterFilter}
-            onClearInitialMatter={() => navigate("matters")}
-            onSelectMatter={matterCode => navigate("matters", { matterCode })}
-            onJumpToSessionTurn={(sessionId, turnIndex) =>
-              navigate("sessions", { sessionId, turn: turnIndex ?? null })
-            }
-          />
-        )}
-        {activeRoute === "sessions" && (
-          <ConversationArchive
-            mockState={mockState}
-            worktreeFilter={worktreeFilter}
-            bountyFilter={bountyFilter}
-            sessionFilter={sessionFilter}
-            turnFilter={turnFilter}
-            refreshTick={sessionsRefreshTick}
-            onClearFilter={() => navigate("sessions")}
-            onChooseTurn={(sessionId, turn) => navigate("sessions", { sessionId, turn })}
-            onJumpToManage={(intent) => {
-              setManageIntent(intent);
-              navigate("manage");
-            }}
-            onJumpToBounties={() => navigate("bounties")}
-            onOpenBounty={(intent) => {
-              if (intent) setBountyDraftIntent(intent);
-              navigate("bounties");
-            }}
-            onOpenBountyDiff={handleOpenBountyDiff}
-            onJumpToMatter={(code) => navigate("matters", { matterCode: code ?? null })}
-          />
-        )}
-        {activeRoute === "manage" && (
-          <ManageView
-            active={true}
-            escapeSuppressed={false}
-            refreshTick={0}
-            intent={manageIntent}
-            onConsumeIntent={() => setManageIntent(null)}
-            onMutated={() => setSessionsRefreshTick((n) => n + 1)}
-            onBackToCockpit={() => navigate("bounties")}
-          />
-        )}
-        {activeRoute === "guide" && <GuideView onNavigate={(r) => navigate(r)} />}
+        <Suspense
+          fallback={
+            <div className="state-panel" role="status">
+              {t("common.status.loading")}
+            </div>
+          }
+        >
+          {(activeRoute === "bounties" || activeRoute === "tasks") && (
+            <BountyHall
+              key={activeRoute}
+              theme={theme}
+              mockState={mockState}
+              draftIntent={bountyDraftIntent}
+              onConsumeDraftIntent={() => setBountyDraftIntent(null)}
+              inspectIntent={bountyInspectIntent}
+              onConsumeInspectIntent={() => setBountyInspectIntent(null)}
+              onChangeTheme={setTheme}
+              onMetricsChange={handleMetricsChange}
+              onJumpToSessions={(target) =>
+                navigate("sessions", {
+                  worktree: target.worktree,
+                  bountyId: target.bountyId,
+                  sessionId: target.sessionId ?? null,
+                })
+              }
+            >
+              {activeRoute === "bounties" && !bountyFilter && (
+                <Overview
+                  mockState={mockState}
+                  onMatter={(matterCode) => navigate("matters", { matterCode })}
+                  onSession={(sessionId, diagnose, event) =>
+                    navigate("sessions", { sessionId, diagnose, event })
+                  }
+                  onTasks={() => navigate("tasks")}
+                />
+              )}
+            </BountyHall>
+          )}
+          {activeRoute === "matters" &&
+            (new URLSearchParams(loc.search).has("replay") && !mockState ? (
+              <ReplayView onExit={() => navigate("matters")} />
+            ) : (
+              <MattersView
+                mockState={mockState}
+                initialMatterCode={matterFilter}
+                onClearInitialMatter={() => navigate("matters")}
+                onSelectMatter={(matterCode) => navigate("matters", { matterCode })}
+                onJumpToSessionTurn={(sessionId, turnIndex) =>
+                  navigate("sessions", { sessionId, turn: turnIndex ?? null })
+                }
+              />
+            ))}
+          {activeRoute === "sessions" && (
+            <ConversationArchive
+              eventFocus={readTrimParam(loc.search, "event")}
+              diagnose={readTrimParam(loc.search, "diagnose") === "1"}
+              mockState={mockState}
+              worktreeFilter={worktreeFilter}
+              bountyFilter={bountyFilter}
+              sessionFilter={sessionFilter}
+              turnFilter={turnFilter}
+              refreshTick={sessionsRefreshTick}
+              onClearFilter={() => navigate("sessions")}
+              onChooseTurn={(sessionId, turn) => navigate("sessions", { sessionId, turn })}
+              onJumpToManage={(intent) => {
+                setManageIntent(intent);
+                navigate("manage");
+              }}
+              onJumpToBounties={() => navigate("bounties")}
+              onOpenBounty={(intent) => {
+                if (intent) setBountyDraftIntent(intent);
+                navigate("tasks");
+              }}
+              onOpenBountyDiff={handleOpenBountyDiff}
+              onJumpToMatter={(code) => navigate("matters", { matterCode: code ?? null })}
+            />
+          )}
+          {activeRoute === "manage" && (
+            <ManageView
+              active={true}
+              escapeSuppressed={false}
+              refreshTick={0}
+              intent={manageIntent}
+              onConsumeIntent={() => setManageIntent(null)}
+              onMutated={() => setSessionsRefreshTick((n) => n + 1)}
+              onBackToCockpit={() => navigate("bounties")}
+            />
+          )}
+          {activeRoute === "guide" && <GuideView onNavigate={(r) => navigate(r)} />}
+        </Suspense>
       </main>
     </div>
   );

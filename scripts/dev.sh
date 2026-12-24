@@ -98,7 +98,7 @@ PY
     export PATH="${extra_path}:${PATH}"
   fi
   if ! command -v npm >/dev/null 2>&1; then
-    echo "[agent-lens] Error: npm not found in PATH. Install Node.js 18+ or load nvm." >&2
+    echo "[backread] Error: npm not found in PATH. Install Node.js 18+ or load nvm." >&2
     exit 1
   fi
 }
@@ -136,11 +136,11 @@ PY
     )" || true
     if [[ -n "${main_nm}" && -d "${main_nm}" ]]; then
       ln -s "${main_nm}" "${local_nm}"
-      echo "[agent-lens] Linked web/node_modules from main repository worktree"
+      echo "[backread] Linked web/node_modules from main repository worktree"
     fi
   fi
   if [[ ! -d "${local_nm}" ]]; then
-    echo "[agent-lens] Error: missing web/node_modules in ${ROOT_DIR}/web. Run: npm --prefix web install" >&2
+    echo "[backread] Error: missing web/node_modules in ${ROOT_DIR}/web. Run: npm --prefix web install" >&2
     exit 1
   fi
 }
@@ -231,7 +231,7 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 deadline = time.monotonic() + 3.5
 while time.monotonic() < deadline:
     if not is_alive_non_zombie(pid):
-        sys.stderr.write(f"[agent-lens] Error: backend process (pid {pid}) exited before listening on {host}:{port}.\n")
+        sys.stderr.write(f"[backread] Error: backend process (pid {pid}) exited before listening on {host}:{port}.\n")
         sys.exit(1)
     try:
         with opener.open(url, timeout=0.5) as resp:
@@ -240,7 +240,7 @@ while time.monotonic() < deadline:
     except Exception:
         time.sleep(0.1)
 
-sys.stderr.write(f"[agent-lens] Error: backend failed to respond on {url} within 3.5s.\n")
+sys.stderr.write(f"[backread] Error: backend failed to respond on {url} within 3.5s.\n")
 sys.exit(1)
 PY
 }
@@ -270,15 +270,15 @@ fi
 ORIG_PORT="${PORT}"
 if RESOLVED_PORT="$(resolve_available_port "${HOST}" "${PORT}" "${PORT_EXPLICIT}" "0")"; then
   if [[ "${RESOLVED_PORT}" != "${ORIG_PORT}" ]]; then
-    echo "[agent-lens] Port ${ORIG_PORT} is already in use; using free API port ${RESOLVED_PORT} for this session"
+    echo "[backread] Port ${ORIG_PORT} is already in use; using free API port ${RESOLVED_PORT} for this session"
     PORT="${RESOLVED_PORT}"
   fi
 else
   rc=$?
   if [[ "${rc}" -eq 2 ]]; then
-    echo "[agent-lens] Error: API port ${HOST}:${ORIG_PORT} is already in use. Stop the existing process or pass --port <free_port>." >&2
+    echo "[backread] Error: API port ${HOST}:${ORIG_PORT} is already in use. Stop the existing process or pass --port <free_port>." >&2
   else
-    echo "[agent-lens] Error: no free API port available near ${HOST}:${ORIG_PORT}." >&2
+    echo "[backread] Error: no free API port available near ${HOST}:${ORIG_PORT}." >&2
   fi
   exit 1
 fi
@@ -303,13 +303,13 @@ export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,${NO_PROXY}}"
 export no_proxy="127.0.0.1,localhost${no_proxy:+,${no_proxy}}"
 
 if [[ "${MODE}" == "prod" ]]; then
-  if [[ ! -f "${ROOT_DIR}/web/dist/index.html" ]]; then
+  if [[ ! -f "${ROOT_DIR}/web/dist/index.html" ]] || [[ -n "$(find web/src web/public web/index.html web/package.json web/package-lock.json web/vite.config.ts -type f -newer web/dist/index.html -print -quit 2>/dev/null)" ]]; then
     ensure_npm_in_path
     ensure_web_node_modules
-    echo "[agent-lens] Building production bundle in web/dist ..."
+    echo "[backread] Building production bundle in web/dist ..."
     npm --prefix "${ROOT_DIR}/web" run build
   fi
-  echo "[agent-lens] Serving production workbench at http://${HOST}:${PORT}"
+  echo "[backread] Serving production workbench at http://${HOST}:${PORT}"
   python3 -m lens_data.server --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 else
   ensure_npm_in_path
@@ -318,26 +318,26 @@ else
   ORIG_WEB_PORT="${WEB_PORT}"
   if RESOLVED_WEB_PORT="$(resolve_available_port "127.0.0.1" "${WEB_PORT}" "${WEB_PORT_EXPLICIT}" "${PORT}")"; then
     if [[ "${RESOLVED_WEB_PORT}" != "${ORIG_WEB_PORT}" ]]; then
-      echo "[agent-lens] Port ${ORIG_WEB_PORT} is already in use; using free Web port ${RESOLVED_WEB_PORT} for this session"
+      echo "[backread] Port ${ORIG_WEB_PORT} is already in use; using free Web port ${RESOLVED_WEB_PORT} for this session"
       WEB_PORT="${RESOLVED_WEB_PORT}"
     fi
   else
     rc=$?
     if [[ "${rc}" -eq 2 ]]; then
-      echo "[agent-lens] Error: Web port 127.0.0.1:${ORIG_WEB_PORT} is already in use. Stop the existing process or pass --web-port <free_port>." >&2
+      echo "[backread] Error: Web port 127.0.0.1:${ORIG_WEB_PORT} is already in use. Stop the existing process or pass --web-port <free_port>." >&2
     else
-      echo "[agent-lens] Error: no free Web port available near 127.0.0.1:${ORIG_WEB_PORT}." >&2
+      echo "[backread] Error: no free Web port available near 127.0.0.1:${ORIG_WEB_PORT}." >&2
     fi
     exit 1
   fi
 
-  echo "[agent-lens] Starting data server on http://${HOST}:${PORT}"
+  echo "[backread] Starting data server on http://${HOST}:${PORT}"
   python3 -m lens_data.server --reload --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
   BACKEND_PID=$!
 
   wait_for_backend_ready "${HOST}" "${PORT}" "${BACKEND_PID}"
 
-  echo "[agent-lens] Starting Vite dev server on http://127.0.0.1:${WEB_PORT} (proxying /api -> http://${HOST}:${PORT})"
+  echo "[backread] Starting Vite dev server on http://127.0.0.1:${WEB_PORT} (proxying /api -> http://${HOST}:${PORT})"
   AGENT_LENS_HOST="${HOST}" \
   AGENT_LENS_PORT="${PORT}" \
   AGENT_LENS_WEB_PORT="${WEB_PORT}" \

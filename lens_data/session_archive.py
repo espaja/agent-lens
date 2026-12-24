@@ -708,7 +708,7 @@ def browse(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Import local conversation text into a private archive")
+    parser = argparse.ArgumentParser(prog="backread sync-sessions", description="Import local conversation text into a private archive")
     parser.add_argument("--dry-run", action="store_true", help="Count available sources without writing")
     if parser.parse_args().dry_run:
         from collections import Counter

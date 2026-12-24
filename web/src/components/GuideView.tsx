@@ -28,9 +28,7 @@ const ADVANCED_OPTS: ReadonlyArray<[string, string]> = [
   ["guide.advanced.resumeSteerLabel", "guide.advanced.resumeSteerHint"],
 ];
 const SHORTCUT_ROWS: ReadonlyArray<[string, string]> = [
-  ["j / k", "bounty.kbd.navigate"], ["Enter", "bounty.kbd.inspect"], ["a", "bounty.kbd.approve"],
-  ["r", "bounty.kbd.retry"], ["p", "bounty.kbd.pause"], ["x", "bounty.kbd.terminate"],
-  ["n", "bounty.kbd.new"], ["?", "bounty.kbd.help"], ["Esc", "bounty.kbd.close"],
+  ["n", "bounty.kbd.new"], ["⌘ / Ctrl + K", "bounty.kbd.new"], ["Esc", "bounty.kbd.close"],
 ];
 
 export function GuideView(_props: GuideViewProps) {

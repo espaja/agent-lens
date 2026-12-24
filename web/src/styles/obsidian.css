@@ -1,4 +1,4 @@
-/* Global Shell & Borderless Translucent Topbar (DESIGN.md §1–§2) */
+/* App shell and navigation */
 
 .al-shell {
   display: flex;
@@ -49,20 +49,13 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: var(--text-body);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: var(--text-display);
+  text-decoration: none;
+  font-weight: 650;
+  letter-spacing: -0.04em;
   color: var(--text-primary);
   white-space: nowrap;
   user-select: none;
-}
-
-.bh-brand-mark {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--text-primary);
-  flex-shrink: 0;
 }
 
 /* Entry Lock Indicator (shown ONLY when entryLocked === true, monochrome so chroma <= 15) */
@@ -80,7 +73,7 @@
   white-space: nowrap;
 }
 
-/* Centered 3-Tab Navigation with Zero-Jitter Fixed Slots */
+/* Primary navigation */
 .bh-nav-group {
   display: inline-flex;
   align-items: center;
@@ -376,8 +369,10 @@
 
 @media (max-width: 720px) {
   .bh-topbar {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: var(--space-1);
+    grid-template-columns: 1fr auto;
+    grid-template-rows: 44px 38px;
+    --topbar-height: 82px;
+    gap: 0;
     padding: 0 var(--space-2);
   }
 
@@ -385,7 +380,6 @@
     gap: 6px;
   }
 
-  .bh-brand-text,
   .bh-lock-text {
     display: none;
   }
@@ -395,7 +389,8 @@
   }
 
   .bh-nav-group {
-    justify-content: center;
+    grid-area: 2 / 1 / 3 / -1;
+    justify-content: space-between;
     gap: 2px;
     min-width: 0;
   }
