@@ -1,6 +1,10 @@
-export const COMMON_ZH_CN: Record<string, string> = {
-  "common.brand": "Agent Lens",
-  "common.nav.bounties": "焦点",
+import type { COMMON_EN } from "./common.en";
+import type { Paired } from "../paired";
+
+const translated = {
+  "common.brand": "Backread",
+  "common.nav.bounties": "概览",
+  "common.nav.tasks": "任务",
   "common.nav.matters": "事项",
   "common.nav.sessions": "会话",
   "common.nav.manage": "配置",
@@ -22,4 +26,6 @@ export const COMMON_ZH_CN: Record<string, string> = {
   "common.action.dismissNotice": "关闭提示",
   "common.status.loading": "加载中...",
   "common.status.unknown": "未知",
-};
+} as const;
+
+export const COMMON_ZH_CN: Paired<typeof COMMON_EN, typeof translated> = translated;

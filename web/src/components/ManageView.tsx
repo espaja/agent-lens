@@ -32,7 +32,7 @@ import { ManagePatchbay } from "./manage/ManagePatchbay";
 import { SkillInstallWizard } from "./manage/SkillInstallWizard";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
-import { useRovingTablist } from "./useRovingTablist";
+import { useRovingTabs } from "./ui/useRovingTabs";
 
 export interface ManageViewProps {
   active: boolean;
@@ -142,6 +142,13 @@ export function ManageView({
       const data = await fetchManageInventory();
       if (seq !== inventoryReqSeqRef.current || !mountedRef.current) return;
       setInventory(data);
+      if (!data.usageTelemetry) {
+        void fetchManageInventory(undefined, true).then(full => {
+          if (seq === inventoryReqSeqRef.current && mountedRef.current) setInventory(full);
+        }).catch(() => {
+          if (seq === inventoryReqSeqRef.current) document.documentElement.dataset.usageUnavailable = "true";
+        });
+      }
       if (!scopePinnedRef.current) {
         scopePinnedRef.current = true;
         setActiveScopeId(resolveDefaultScopeId(data));
@@ -338,11 +345,10 @@ export function ManageView({
   const selectedFinding =
     findings.find((f) => f.id === selectedFindingId) || findings[0] || null;
   const findingTabIds = useMemo(() => findings.map((f) => f.id), [findings]);
-  const findingTabs = useRovingTablist({
+  const findingTabs = useRovingTabs({
     tabs: findingTabIds,
     activeTab: selectedFinding?.id ?? null,
     onSelect: setSelectedFindingId,
-    idPrefix: "manage-findings",
   });
 
   if (loading && !inventory) {

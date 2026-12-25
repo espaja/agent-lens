@@ -7,13 +7,14 @@ import {
   type PointerEvent,
 } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
+import { CommandRiskStrip } from "./CommandRiskStrip";
 import { t, useLocale } from "../i18n/locale";
 import type {
   OscilloscopeData,
   OscilloscopeStep,
   SessionDetailResponse,
 } from "../types/lens";
-import { useRovingTablist } from "./useRovingTablist";
+import { useRovingTabs } from "./ui/useRovingTabs";
 
 export interface RunCardiogramModuleProps {
   detail: SessionDetailResponse;
@@ -141,11 +142,10 @@ export function RunCardiogramModule({
     () => (multiAgentHandles.length > 1 ? ["all", ...multiAgentHandles] : []),
     [multiAgentHandles],
   );
-  const agentTabs = useRovingTablist({
+  const agentTabs = useRovingTabs({
     tabs: agentTabIds,
     activeTab: agentFilter,
     onSelect: setAgentFilter,
-    idPrefix: "osc-agent",
   });
 
   const visibleSteps = useMemo<OscilloscopeStep[]>(() => {
@@ -716,6 +716,7 @@ export function RunCardiogramModule({
         {(displayStep.cmd || errorHeadline || dedupedStderr) && (
           <div className="osc-payload-box">
             {displayStep.cmd && <div>{`$ ${displayStep.cmd}`}</div>}
+            {displayStep.commandRisk && <CommandRiskStrip risk={displayStep.commandRisk} compact />}
             {errorHeadline && <div className="osc-payload-err">{errorHeadline}</div>}
             {dedupedStderr && <div className="osc-payload-err">{dedupedStderr}</div>}
           </div>

@@ -3,10 +3,10 @@ import { Camera, ChevronDown, ChevronRight, SlidersHorizontal } from "lucide-rea
 import { captureVisualDiff } from "../../api/bountyClient";
 import { t, useLocale } from "../../i18n/locale";
 import type { VisualArtifactItem } from "../../types/bounty";
-import { useRovingTablist } from "../useRovingTablist";
+import { useRovingTabs } from "../ui/useRovingTabs";
 
 export interface VisualDiffPanelProps {
-  bountyId: string; artifacts: VisualArtifactItem[]; changedFilePaths?: string[];
+  bountyId: string; repoPath?: string | null; artifacts: VisualArtifactItem[]; changedFilePaths?: string[];
   probeAvailable?: boolean; probeReason?: string | null; mockState?: string | null;
   onArtifactsCaptured?: (artifacts: VisualArtifactItem[]) => void;
 }
@@ -39,7 +39,13 @@ function computeCanvasPixelDiffPct(baseImg: HTMLImageElement, headImg: HTMLImage
   return (changed / (w * h)) * 100;
 }
 
-export function VisualDiffPanel({ bountyId, artifacts, changedFilePaths, probeAvailable, probeReason, mockState, onArtifactsCaptured }: VisualDiffPanelProps) {
+function appendRepoParam(url: string, repoPath?: string | null, mockState?: string | null): string {
+  const repo = (repoPath || "").trim();
+  if (!url || !repo || mockState || url.startsWith("data:") || /[?&]repo=/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}repo=${encodeURIComponent(repo)}`;
+}
+
+export function VisualDiffPanel({ bountyId, repoPath, artifacts, changedFilePaths, probeAvailable, probeReason, mockState, onArtifactsCaptured }: VisualDiffPanelProps) {
   const locale = useLocale();
   const tx = (k: string, vars?: Record<string, string | number>) => t(k, vars, locale);
   const hasUiChanges = useMemo(() => changedFilePaths === undefined ? true : changedFilePaths.some((fp) => UI_FILE_RE.test(fp)), [changedFilePaths]);
@@ -52,15 +58,23 @@ export function VisualDiffPanel({ bountyId, artifacts, changedFilePaths, probeAv
   const [pixelDiffPct, setPixelDiffPct] = useState<number | null>(null);
   const [measuring, setMeasuring] = useState(false);
 
-  useEffect(() => { setSelectedIdx(0); setSplitPct(50); setCaptureError(null); setUserToggled(false); setExpanded(false); }, [bountyId, artifacts.length]);
-  const active = artifacts[selectedIdx] ?? artifacts[0] ?? null;
-  const activeIdxKey = String(active ? (artifacts[selectedIdx] ? selectedIdx : 0) : 0);
-  const vpTabKeys = useMemo(() => artifacts.map((_, idx) => String(idx)), [artifacts]);
-  const vpTabs = useRovingTablist({
+  useEffect(() => { setSelectedIdx(0); setSplitPct(50); setCaptureError(null); setUserToggled(false); setExpanded(false); }, [bountyId, repoPath, artifacts.length]);
+  const resolvedArtifacts = useMemo(
+    () =>
+      artifacts.map((a) => ({
+        ...a,
+        baseUrl: appendRepoParam(a.baseUrl, repoPath, mockState),
+        headUrl: appendRepoParam(a.headUrl, repoPath, mockState),
+      })),
+    [artifacts, repoPath, mockState],
+  );
+  const active = resolvedArtifacts[selectedIdx] ?? resolvedArtifacts[0] ?? null;
+  const activeIdxKey = String(active ? (resolvedArtifacts[selectedIdx] ? selectedIdx : 0) : 0);
+  const vpTabKeys = useMemo(() => resolvedArtifacts.map((_, idx) => String(idx)), [resolvedArtifacts]);
+  const vpTabs = useRovingTabs({
     tabs: vpTabKeys,
     activeTab: active ? activeIdxKey : null,
     onSelect: (key) => setSelectedIdx(Number(key)),
-    idPrefix: "visual-diff-vp",
   });
 
   useEffect(() => {
@@ -83,7 +97,7 @@ export function VisualDiffPanel({ bountyId, artifacts, changedFilePaths, probeAv
     if (!canCapture) return;
     setCapturing(true); setCaptureError(null);
     try {
-      const res = await captureVisualDiff(bountyId);
+      const res = await captureVisualDiff(bountyId, undefined, repoPath);
       setUserToggled(true); setExpanded(true); setSelectedIdx(0); onArtifactsCaptured?.(res.visualArtifacts || []);
     } catch (err: unknown) { setCaptureError(err instanceof Error ? err.message : tx("bounty.visual.unavailable")); }
     finally { setCapturing(false); }

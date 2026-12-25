@@ -12,6 +12,7 @@ import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .models import BountyError, utc_now_iso
+from .runner import safe_write_worktree_artifact
 
 _LINKAGE_CACHE_LOCK = threading.Lock()
 _LINKAGE_CACHE: Dict[Tuple[str, str, str], Tuple[Any, Dict[str, Any]]] = {}
@@ -265,12 +266,7 @@ def collect_and_inject_annotations(
         lines.append(f"   Requested Fix: {r['comment']}")
     feedback_md = "\n".join(lines).strip() + "\n"
     if worktree_path is not None and worktree_path.is_dir():
-        art_dir = worktree_path / ".gate_artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            (art_dir / "review_feedback.md").write_text(feedback_md, encoding="utf-8")
-        except OSError:
-            art_dir = art_dir
+        safe_write_worktree_artifact(worktree_path, "review_feedback.md", feedback_md)
     invalidate_linkage_cache(repo_hash, bounty_id)
     return [_format_annotation(r) for r in selected], feedback_md
 

@@ -175,10 +175,17 @@ class TestControlPlaneHardening(unittest.TestCase):
             def _boom(*_args, **_kwargs):
                 raise BountyError("resume_failed", "Simulated batch callback failure", status_code=409)
 
+            inbox_before = get_attention_inbox(repo, agent_lens_home=home)
+            it_fail = inbox_before["items"][0]
             batch = resolve_inbox_batch(
                 ledger,
                 rh,
-                bounty_ids=["inbox-fail-001"],
+                items=[{
+                    "bountyId": it_fail["bountyId"],
+                    "attentionId": it_fail["attentionId"],
+                    "expectedRevision": it_fail["revision"],
+                    "expectedStatus": it_fail["bountyStatus"],
+                }],
                 action="approve",
                 on_approve=_boom,
                 on_retry=_boom,
@@ -400,7 +407,7 @@ class TestControlPlaneHardening(unittest.TestCase):
                     "POST",
                     "/api/bounties/ann-val-001/annotations",
                     store,
-                    origin="http://localhost:5173",
+                    origin="http://127.0.0.1:8787",
                     host="127.0.0.1:8787",
                     body=json.dumps({"filePath": "app.py", "lineNumber": bad_line, "comment": "Fix this"}).encode("utf-8"),
                     repo_path=repo,

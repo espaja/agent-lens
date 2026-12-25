@@ -1,3 +1,5 @@
+import { MatterBrief, HistoryFilter } from "./MatterBrief";
+import { MatterRelationsMap } from "./MatterRelationsMap";
 import {
   useCallback,
   useEffect,
@@ -19,29 +21,37 @@ import {
   FileText,
   FolderGit2,
   GitBranch,
+  History,
+  Link2,
   PanelLeft,
   Pin,
   PinOff,
   Plus,
+  RotateCcw,
   X,
 } from "lucide-react";
 import { localized, matterError as formatErrorMessage } from "../utils/matterCopy";
-import { useRovingTablist } from "./useRovingTablist";
+import { useRovingTabs } from "./ui/useRovingTabs";
 import { fetchFilePreview } from "../api/client";
 import {
   appendExternalChat,
   attachUnassignedTrace,
   claimMatterCandidates,
+  deleteMatterPlaybook,
   discoverMatters,
   fetchMatterDetail,
+  fetchMatterPlaybooks,
   fetchMatters,
   focusMatter,
   foldMatter,
   getCachedMatters,
   importMatters,
+  mutateMatterLink,
   resolveMatter,
+  saveMatterPlaybook,
   seedMatter,
   submitMatterNote,
+  updateMatterReview,
   waitMatter,
 } from "../api/mattersClient";
 import { t, useLocale, type Locale } from "../i18n/locale";
@@ -53,7 +63,11 @@ import type {
   MatterDetailResponse,
   MatterDiscoverResponse,
   MatterImportPreview,
+  MatterLinkDirection,
+  MatterLinkItem,
+  MatterLinkRelation,
   MatterOutcome,
+  MatterPlaybookItem,
   MatterProfileItem,
   MattersListResponse,
   MatterSourceItem,
@@ -70,8 +84,8 @@ export interface MattersViewProps {
 }
 
 type MattersRailTab = "active" | "unassigned" | "resolved";
-type MattersWorkspaceMode = "briefing" | "matter";
-type InlineContextDrawer = "files" | "sessions" | "customize" | null;
+type MattersWorkspaceMode = "briefing" | "map" | "matter";
+type InlineContextDrawer = "files" | "sessions" | "links" | "customize" | null;
 
 type ParsedReferenceAction =
   | { kind: "session"; sessionId: string; turnIndex: number | null }
@@ -321,12 +335,23 @@ export function MattersView({
   const [composerText, setComposerText] = useState<string>("");
   const [creatingNew, setCreatingNew] = useState<boolean>(false);
   const [newStep, setNewStep] = useState<string>("");
+  const [createAsLearning, setCreateAsLearning] = useState<boolean>(false);
+  const [createQueueMode, setCreateQueueMode] = useState<"active" | "proposed">("active");
+  const [newDoneWhen, setNewDoneWhen] = useState<string>("");
+  const [newSupportsCode, setNewSupportsCode] = useState<string>("");
+  const [newPlaybookId, setNewPlaybookId] = useState<string>("builtin:jit-drill");
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [pendingImport, setPendingImport] = useState<{
     content: string;
     sourceName: string;
     preview: MatterImportPreview;
   } | null>(null);
+
+  const [playbooks, setPlaybooks] = useState<MatterPlaybookItem[]>([]);
+  const [playbooksDir, setPlaybooksDir] = useState<string>("");
+  const [linkRelation, setLinkRelation] = useState<MatterLinkRelation>("prereq");
+  const [linkTargetCode, setLinkTargetCode] = useState<string>("");
+  const [reviewNote, setReviewNote] = useState<string>("");
 
   const [attachTargets, setAttachTargets] = useState<Record<string, string>>({});
 
@@ -402,6 +427,26 @@ export function MattersView({
   useEffect(() => {
     void loadList();
   }, [mockState]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const loadPlaybooks = useCallback(async () => {
+    try {
+      const res = await fetchMatterPlaybooks(mockState);
+      if (mountedRef.current && res.ok) {
+        setPlaybooks(res.playbooks || []);
+        setPlaybooksDir(res.playbooksDir || "");
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setPlaybooks([]);
+        document.documentElement.dataset.playbooksLoadFallback =
+          err instanceof Error ? err.name : "playbooks_unavailable";
+      }
+    }
+  }, [mockState]);
+
+  useEffect(() => {
+    void loadPlaybooks();
+  }, [loadPlaybooks]);
 
   const openDetail = useCallback(
     async (code: string, opts?: { fromUserClick?: boolean }) => {
@@ -567,7 +612,8 @@ export function MattersView({
       await previewTabularImport(trimmed, "clipboard.tsv");
       return;
     }
-    if (!newStep.trim()) {
+    const isQueuedLearning = createAsLearning && createQueueMode === "proposed";
+    if (!newStep.trim() && !isQueuedLearning) {
       setCreatingNew(true);
       return;
     }
@@ -577,26 +623,183 @@ export function MattersView({
     }
     setBusy(true);
     try {
-      const defaultCategory =
-        selectedCategory !== ALL_CATEGORIES && selectedCategory !== UNCATEGORIZED_KEY
+      const defaultCategory = createAsLearning
+        ? t("matters.composer.defaultLearningCategory", undefined, locale)
+        : selectedCategory !== ALL_CATEGORIES && selectedCategory !== UNCATEGORIZED_KEY
           ? selectedCategory
           : undefined;
       const res = await seedMatter({
         seedText: trimmed,
-        nextAction: newStep.trim(),
+        nextAction: newStep.trim() || undefined,
+        doneWhen: createAsLearning && newDoneWhen.trim() ? newDoneWhen.trim() : undefined,
+        statusGate: createAsLearning ? createQueueMode : "active",
         isPinned: false,
         category: defaultCategory,
+        playbookId: createAsLearning && newPlaybookId ? newPlaybookId : undefined,
+        links:
+          createAsLearning && newSupportsCode
+            ? [{ targetCode: newSupportsCode, relation: "supports" }]
+            : undefined,
       });
       if (mountedRef.current) {
         applyMutationResult(res);
         setComposerText("");
         setCreatingNew(false);
+        setCreateAsLearning(false);
+        setCreateQueueMode("active");
+        setNewDoneWhen("");
+        setNewSupportsCode("");
         setNotice(null);
         setNewStep("");
         setActiveTab("active");
         if (res.matter?.code) {
           void openDetail(res.matter.code, { fromUserClick: true });
         }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ isError: true, text: formatErrorMessage(err, locale) });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleSaveDefaultPlaybook = async (playbookId: string) => {
+    if (!selectedCode) return;
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await foldMatter(selectedCode, {
+        playbookId: playbookId === "builtin:default" ? "" : playbookId,
+      });
+      if (mountedRef.current) {
+        applyMutationResult(res);
+        setNotice({ text: t("matters.playbook.savedDefault", undefined, locale) });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ isError: true, text: formatErrorMessage(err, locale) });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleSaveCustomPlaybook = async (payload: {
+    slug: string;
+    title: string;
+    summary?: string;
+    prompt: string;
+  }): Promise<MatterPlaybookItem | null> => {
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return null;
+    }
+    const res = await saveMatterPlaybook(payload);
+    if (mountedRef.current && res.ok) {
+      setPlaybooks(res.playbooks || []);
+      setPlaybooksDir(res.playbooksDir || "");
+      setNotice({ text: t("matters.notice.saved", undefined, locale) });
+      return res.playbook || null;
+    }
+    return null;
+  };
+
+  const handleDeleteCustomPlaybook = async (slug: string) => {
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return;
+    }
+    const res = await deleteMatterPlaybook(slug);
+    if (mountedRef.current && res.ok) {
+      setPlaybooks(res.playbooks || []);
+      setPlaybooksDir(res.playbooksDir || "");
+    }
+  };
+
+  const handleAddLink = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedCode || !linkTargetCode) return;
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await mutateMatterLink(selectedCode, {
+        action: "add",
+        targetCode: linkTargetCode,
+        relation: linkRelation,
+      });
+      if (mountedRef.current) {
+        applyMutationResult(res);
+        setLinkTargetCode("");
+        setNotice({ text: t("matters.notice.saved", undefined, locale) });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ isError: true, text: formatErrorMessage(err, locale) });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleRemoveLink = async (
+    targetCode: string,
+    relation: MatterLinkRelation,
+    direction: MatterLinkDirection,
+  ) => {
+    if (!selectedCode) return;
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await mutateMatterLink(selectedCode, {
+        action: "remove",
+        targetCode,
+        relation,
+        direction,
+      });
+      if (mountedRef.current) {
+        applyMutationResult(res);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ isError: true, text: formatErrorMessage(err, locale) });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleReviewAction = async (
+    code: string,
+    action: "schedule" | "pass" | "miss" | "clear",
+    note?: string,
+  ) => {
+    if (mockState) {
+      setNotice({ text: t("matters.notice.mockReadOnly", undefined, locale) });
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await updateMatterReview(code, {
+        action,
+        note: note?.trim() ? note.trim() : undefined,
+      });
+      if (mountedRef.current) {
+        applyMutationResult({
+          snapshot: res.snapshot,
+          detail: selectedCode === code ? res.detail : undefined,
+        });
+        if (selectedCode === code && note) setReviewNote("");
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -1010,6 +1213,7 @@ export function MattersView({
 
   // Briefing sections computed across all open matters (unfiltered by search unless searching)
   const briefingGroups = useMemo(() => {
+    const reviewDueItems = allMatters.filter((m) => Boolean(m.isReviewDue));
     const openMatters = allMatters.filter((m) => m.statusGate !== "resolved");
     const focusItems = openMatters
       .filter((m) => m.needsMeReason !== null || m.isPinned)
@@ -1037,6 +1241,7 @@ export function MattersView({
       (m) => m.statusGate === "proposed" || m.adaptiveBlock?.kind === "decision",
     ).length;
     return {
+      reviewDueItems,
       focusItems,
       decisionItems,
       handoffItems,
@@ -1101,20 +1306,33 @@ export function MattersView({
     !isTabularComposer &&
     (creatingNew || matches.length === 0);
 
-  type RailTabId = "briefing" | "active" | "unassigned" | "resolved";
+  const mapMatters = useMemo(() => {
+    const base = showNewStepInput ? allMatters : matches;
+    if (selectedCategory === ALL_CATEGORIES) return base;
+    return base.filter((m) => categoryKey(m) === selectedCategory);
+  }, [allMatters, matches, showNewStepInput, selectedCategory]);
+
+  type RailTabId = "briefing" | "map" | "active" | "unassigned" | "resolved";
   const railTabIds = useMemo<readonly RailTabId[]>(
     () =>
       summary.unassignedTraceCount > 0
-        ? ["briefing", "active", "unassigned", "resolved"]
-        : ["briefing", "active", "resolved"],
+        ? ["briefing", "map", "active", "unassigned", "resolved"]
+        : ["briefing", "map", "active", "resolved"],
     [summary.unassignedTraceCount],
   );
-  const effectiveRailTab: RailTabId = viewMode === "briefing" ? "briefing" : activeTab;
+  const effectiveRailTab: RailTabId =
+    viewMode === "briefing" ? "briefing" : viewMode === "map" ? "map" : activeTab;
   const selectRailTab = useCallback(
     (tab: RailTabId) => {
       if (tab === "briefing") {
         setViewMode("briefing");
         setActiveTab("active");
+        setMobileDetailOpen(true);
+        if (initialMatterCode) onClearInitialMatter?.();
+        return;
+      }
+      if (tab === "map") {
+        setViewMode("map");
         setMobileDetailOpen(true);
         if (initialMatterCode) onClearInitialMatter?.();
         return;
@@ -1154,19 +1372,18 @@ export function MattersView({
       waitingList,
     ],
   );
-  const railTabs = useRovingTablist<RailTabId>({
+  const railTabs = useRovingTabs<RailTabId>({
     tabs: railTabIds,
     activeTab: effectiveRailTab,
     onSelect: selectRailTab,
-    idPrefix: "matters-rail",
   });
 
-  type InlineDrawerTabId = "files" | "sessions" | "customize" | "activity";
+  type InlineDrawerTabId = "files" | "sessions" | "links" | "customize" | "activity";
   const drawerTabIds = useMemo<readonly InlineDrawerTabId[]>(
     () =>
       inlineDrawer !== null
-        ? ["files", "sessions", "customize", "activity"]
-        : ["files", "sessions", "customize"],
+        ? ["files", "sessions", "links", "customize", "activity"]
+        : ["files", "sessions", "links", "customize"],
     [inlineDrawer],
   );
   const focusDrawerTabRef = useRef<((tab: InlineDrawerTabId) => void) | null>(null);
@@ -1180,11 +1397,10 @@ export function MattersView({
     }
     setInlineDrawer(tab);
   }, []);
-  const drawerTabs = useRovingTablist<InlineDrawerTabId>({
+  const drawerTabs = useRovingTabs<InlineDrawerTabId>({
     tabs: drawerTabIds,
     activeTab: inlineDrawer,
     onSelect: selectInlineDrawerTab,
-    idPrefix: "matters-drawer",
   });
   focusDrawerTabRef.current = drawerTabs.focusTab;
 
@@ -1215,10 +1431,23 @@ export function MattersView({
       >
         <span className="mt-dot-row-body">
           <span className="mt-dot-row-head">
-            {statusDesc.isAttention && <span className="mt-attention-dot" aria-hidden="true" />}
+            {(statusDesc.isAttention || m.isReviewDue) && (
+              <span className="mt-attention-dot" aria-hidden="true" />
+            )}
             <span className="mt-dot-row-title">{m.displayTitle}</span>
           </span>
           {bodyText && <span className="mt-dot-row-preview">{bodyText}</span>}
+          {m.isReviewDue && (
+            <span className="mt-row-why">
+              {t("matters.badge.reviewDue", undefined, locale)}
+              {m.reviewIntervalDays
+                ? ` · ${t("matters.briefing.reviewInterval", { n: m.reviewIntervalDays }, locale)}`
+                : ""}
+            </span>
+          )}
+          {m.statusGate === "proposed" && m.ageDays >= 2 && (
+            <span className="mt-row-why">{t("matters.badge.stale48h", undefined, locale)}</span>
+          )}
           {m.needsMeReason === "wake_due" && m.nextAction && (
             <span className="mt-row-why">
               {t("matters.why.wakeDue", undefined, locale)}
@@ -1252,6 +1481,13 @@ export function MattersView({
     [detail, locale],
   );
 
+  // Only the snapshot folded into this matter can describe its current state.
+  const review = detailTraces.find(
+    tr => tr.id === activeMatter?.foldedTraceId && tr.actorSource === "reviewed-summary",
+  );
+
+  const [historyKind, setHistoryKind] = useState("");
+  useEffect(() => setHistoryKind(""), [activeMatter?.id]);
   const { visibleTraces, hasRoutineTraces } = useMemo(() => {
     if (detailTraces.length === 0) {
       return { visibleTraces: [] as MatterTraceItem[], hasRoutineTraces: false };
@@ -1353,6 +1589,7 @@ export function MattersView({
 
   const breadcrumbText = useMemo(() => {
     if (viewMode === "briefing") return t("matters.briefing.title", undefined, locale);
+    if (viewMode === "map") return t("matters.map.title", undefined, locale);
     if (!activeMatter) return "";
     return [activeMatter.category, activeMatter.projectGroup].filter(Boolean).join(" · ");
   }, [viewMode, activeMatter, locale]);
@@ -1420,6 +1657,7 @@ export function MattersView({
           <button
             type="button"
             role="checkbox"
+            aria-label={labelText}
             aria-checked={isChecked}
             className={`mt-ui-checkbox${isChecked ? " is-checked" : ""}`}
             onClick={() => toggleCheckItem(entry.id)}
@@ -1673,9 +1911,16 @@ export function MattersView({
   };
 
   const renderBriefingCanvas = () => {
-    const { focusItems, decisionItems, handoffItems, attentionCount, pinnedCount, decisionsCount } =
-      briefingGroups;
-    const leadSentence =
+    const {
+      reviewDueItems,
+      focusItems,
+      decisionItems,
+      handoffItems,
+      attentionCount,
+      pinnedCount,
+      decisionsCount,
+    } = briefingGroups;
+    const baseLead =
       attentionCount > 0
         ? t(
             "matters.briefing.leadAttention",
@@ -1684,7 +1929,18 @@ export function MattersView({
           )
         : pinnedCount > 0 || decisionsCount > 0
           ? t("matters.briefing.leadCalm", { pinned: pinnedCount, decisions: decisionsCount }, locale)
-          : t("matters.briefing.leadMinimal", undefined, locale);
+          : reviewDueItems.length === 0
+            ? t("matters.briefing.leadMinimal", undefined, locale)
+            : "";
+    const leadSentence =
+      reviewDueItems.length > 0
+        ? [
+            t("matters.briefing.leadReview", { review: reviewDueItems.length }, locale),
+            baseLead,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : baseLead;
 
     return (
       <div className="mt-detail-canvas" data-slot="matters-briefing">
@@ -1692,6 +1948,67 @@ export function MattersView({
           <h1 className="mt-hero-title">{t("matters.briefing.title", undefined, locale)}</h1>
           <p className="mt-lead-prose">{leadSentence}</p>
         </header>
+
+        {reviewDueItems.length > 0 && (
+          <section className="mt-briefing-section" data-slot="matters-briefing-review">
+            <h2 className="mt-section-heading">{t("matters.briefing.reviewHeading", undefined, locale)}</h2>
+            <div className="mt-briefing-stack">
+              {reviewDueItems.map((m) => (
+                <div key={m.id} className="mt-briefing-decision-row" data-briefing-review={m.code}>
+                  <div className="mt-briefing-decision-copy">
+                    <button
+                      type="button"
+                      className="mt-briefing-title-btn"
+                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
+                    >
+                      {m.displayTitle}
+                    </button>
+                    <p className="mt-ui-context">
+                      {[
+                        m.category,
+                        m.reviewIntervalDays
+                          ? t("matters.briefing.reviewInterval", { n: m.reviewIntervalDays }, locale)
+                          : null,
+                        m.reviewCount
+                          ? t("matters.briefing.reviewChecks", { n: m.reviewCount }, locale)
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  </div>
+                  <div className="mt-briefing-decision-actions">
+                    <button
+                      type="button"
+                      className="mt-btn mt-btn-primary"
+                      data-action="briefing-review-pass"
+                      disabled={busy}
+                      onClick={() => void handleReviewAction(m.code, "pass")}
+                    >
+                      {t("matters.review.pass", undefined, locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mt-btn"
+                      data-action="briefing-review-miss"
+                      disabled={busy}
+                      onClick={() => void handleReviewAction(m.code, "miss")}
+                    >
+                      {t("matters.review.miss", undefined, locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mt-btn mt-btn-quiet"
+                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
+                    >
+                      {t("matters.action.openMatter", undefined, locale)}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {focusItems.length > 0 && (
           <section className="mt-briefing-section">
@@ -1772,6 +2089,11 @@ export function MattersView({
                     >
                       {m.displayTitle}
                     </button>
+                    {m.statusGate === "proposed" && m.ageDays >= 2 && (
+                      <span className="mt-live-badge is-attention">
+                        {t("matters.badge.stale48h", undefined, locale)}
+                      </span>
+                    )}
                     {(m.nextAction || m.currentBrief) && (
                       <p className="mt-ui-context">{m.nextAction || m.currentBrief}</p>
                     )}
@@ -1917,7 +2239,11 @@ export function MattersView({
                 className="mt-circle-btn is-send"
                 data-action="submit-seed"
                 aria-label={t("matters.composer.sendAria", undefined, locale)}
-                disabled={busy || !composerText.trim() || (!isTabularComposer && !newStep.trim())}
+                disabled={
+                  busy ||
+                  !composerText.trim() ||
+                  (!isTabularComposer && !(createAsLearning && createQueueMode === "proposed") && !newStep.trim())
+                }
               >
                 <ArrowUp size={14} aria-hidden="true" />
               </button>
@@ -1937,17 +2263,107 @@ export function MattersView({
             </div>
           )}
 
+          {!mockState && (
+            <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
+              <History size={15} aria-hidden="true" />
+              <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
+            </a>
+          )}
           {showNewStepInput && (
-            <input
-              className="mt-field-input"
-              value={newStep}
-              name="newStep"
-              onChange={(e) => setNewStep(e.target.value)}
-              form="new-matter"
-              aria-label={t("matters.drawer.fieldNextAction", undefined, locale)}
-              placeholder={t("matters.drawer.newStep", undefined, locale)}
-              required
-            />
+            <div className="mt-create-extra" data-slot="matters-create-extra">
+              <div className="mt-create-toggle-row">
+                <button
+                  type="button"
+                  className={`mt-cat-chip${createAsLearning ? " is-active" : ""}`}
+                  data-action="toggle-create-learning"
+                  aria-pressed={createAsLearning}
+                  onClick={() => {
+                    setCreateAsLearning((prev) => {
+                      const next = !prev;
+                      if (next) setCreatingNew(true);
+                      return next;
+                    });
+                  }}
+                >
+                  <span>{t("matters.composer.learningToggle", undefined, locale)}</span>
+                </button>
+                {createAsLearning && (
+                  <>
+                    <button
+                      type="button"
+                      className={`mt-mode-pill${createQueueMode === "active" ? " is-active" : ""}`}
+                      aria-pressed={createQueueMode === "active"}
+                      onClick={() => setCreateQueueMode("active")}
+                    >
+                      {t("matters.composer.modeActive", undefined, locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className={`mt-mode-pill${createQueueMode === "proposed" ? " is-active" : ""}`}
+                      aria-pressed={createQueueMode === "proposed"}
+                      onClick={() => setCreateQueueMode("proposed")}
+                    >
+                      {t("matters.composer.modeQueue", undefined, locale)}
+                    </button>
+                  </>
+                )}
+              </div>
+              <input
+                className="mt-field-input"
+                value={newStep}
+                name="newStep"
+                onChange={(e) => setNewStep(e.target.value)}
+                form="new-matter"
+                aria-label={t("matters.drawer.fieldNextAction", undefined, locale)}
+                placeholder={
+                  createAsLearning
+                    ? t("matters.composer.learningStepPlaceholder", undefined, locale)
+                    : t("matters.drawer.newStep", undefined, locale)
+                }
+                required={!(createAsLearning && createQueueMode === "proposed")}
+              />
+              {createAsLearning && (
+                <>
+                  <input
+                    className="mt-field-input"
+                    value={newDoneWhen}
+                    onChange={(e) => setNewDoneWhen(e.target.value)}
+                    form="new-matter"
+                    aria-label={t("matters.drawer.fieldDoneWhen", undefined, locale)}
+                    placeholder={t("matters.composer.doneWhenOptional", undefined, locale)}
+                  />
+                  <select
+                    className="mt-assign-select"
+                    value={newSupportsCode}
+                    onChange={(e) => setNewSupportsCode(e.target.value)}
+                    aria-label={t("matters.composer.supportsPrefix", undefined, locale)}
+                  >
+                    <option value="">{t("matters.composer.supportsNone", undefined, locale)}</option>
+                    {allMatters
+                      .filter((m) => m.statusGate !== "resolved")
+                      .map((m) => (
+                        <option key={m.id} value={m.code}>
+                          {t("matters.composer.supportsPrefix", undefined, locale)} · {m.displayTitle.slice(0, 34)}
+                        </option>
+                      ))}
+                  </select>
+                  {playbooks.length > 0 && (
+                    <select
+                      className="mt-assign-select"
+                      value={newPlaybookId}
+                      onChange={(e) => setNewPlaybookId(e.target.value)}
+                      aria-label={t("matters.playbook.label", undefined, locale)}
+                    >
+                      {playbooks.map((pb) => (
+                        <option key={pb.id} value={pb.id}>
+                          {t("matters.playbook.label", undefined, locale)} · {pb.title[locale]}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </>
+              )}
+            </div>
           )}
 
           {hasAnyRecords && (
@@ -1965,6 +2381,19 @@ export function MattersView({
                   onClick={() => selectRailTab("briefing")}
                 >
                   <span>{t("matters.filter.briefing", undefined, locale)}</span>
+                  {(summary.reviewDueCount ?? 0) > 0 && (
+                    <span className="mt-pill-num">{summary.reviewDueCount}</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-matters-tab="map"
+                  {...railTabs.getTabProps("map")}
+                  className={`mt-pill${viewMode === "map" ? " is-active" : ""}`}
+                  onClick={() => selectRailTab("map")}
+                >
+                  <span>{t("matters.filter.map", undefined, locale)}</span>
                 </button>
 
                 <button
@@ -2365,7 +2794,7 @@ export function MattersView({
           </div>
         )}
 
-        <div className="mt-detail-scroll" key={viewMode === "briefing" ? "briefing" : selectedCode || "none"}>
+        <div className="mt-detail-scroll" key={viewMode === "briefing" ? "briefing" : viewMode === "map" ? "map" : selectedCode || "none"}>
           {viewMode === "briefing" ? (
             loading && !snapshot ? (
               <div className="mt-calm-empty">
@@ -2377,6 +2806,17 @@ export function MattersView({
               </div>
             ) : (
               renderBriefingCanvas()
+            )
+          ) : viewMode === "map" ? (
+            loading && !snapshot ? (
+              <div className="mt-calm-empty">
+                <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>
+              </div>
+            ) : (
+              <MatterRelationsMap
+                matters={mapMatters}
+                onSelectMatter={(code) => void openDetail(code, { fromUserClick: true })}
+              />
             )
           ) : !selectedCode || (!detailLoading && !activeMatter) ? (
             <div className="mt-calm-empty">
@@ -2414,12 +2854,77 @@ export function MattersView({
                   {activeMatter.currentBrief && (
                     <p className="mt-lead-prose">{activeMatter.currentBrief}</p>
                   )}
+                  <MatterBrief
+                    key={activeMatter.id}
+                    matter={activeMatter}
+                    review={review}
+                    source={review && renderRefJumpLink(review.rawRef)}
+                    date={review ? formatEpochDotTime(review.occurredAt ?? review.createdAt, locale) : ""}
+                    playbooks={playbooks}
+                    playbooksDir={playbooksDir}
+                    mockState={mockState}
+                    busy={busy}
+                    onSaveDefaultPlaybook={handleSaveDefaultPlaybook}
+                    onSaveCustomPlaybook={handleSaveCustomPlaybook}
+                    onDeleteCustomPlaybook={handleDeleteCustomPlaybook}
+                  />
                   {activeMatter.doneWhen && (
                     <p className="mt-done-line">
                       <strong>{t("matters.drawer.doneWhenPrefix", undefined, locale)}</strong>
                       {" · "}
                       {activeMatter.doneWhen}
                     </p>
+                  )}
+                  {((activeMatter.links && activeMatter.links.length > 0) || activeMatter.reviewDueDate) && (
+                    <div className="mt-hero-links-strip" data-slot="matter-hero-links">
+                      {(activeMatter.links || []).slice(0, 4).map((lnk) => (
+                        <button
+                          key={`${lnk.relation}:${lnk.direction}:${lnk.targetCode}`}
+                          type="button"
+                          className="mt-link-chip"
+                          onClick={() => void openDetail(lnk.targetCode, { fromUserClick: true })}
+                        >
+                          <Link2 size={11} aria-hidden="true" />
+                          <span className="mt-link-chip-kind">
+                            {lnk.relation === "prereq"
+                              ? lnk.direction === "outgoing"
+                                ? t("matters.links.group.prereqOut", undefined, locale)
+                                : t("matters.links.group.prereqIn", undefined, locale)
+                              : lnk.relation === "supports"
+                                ? lnk.direction === "outgoing"
+                                  ? t("matters.links.group.supportsOut", undefined, locale)
+                                  : t("matters.links.group.supportsIn", undefined, locale)
+                                : t("matters.links.group.related", undefined, locale)}
+                          </span>
+                          <span className="mt-link-chip-title">{lnk.targetTitle}</span>
+                        </button>
+                      ))}
+                      {activeMatter.reviewDueDate && (
+                        <button
+                          type="button"
+                          className={`mt-link-chip${activeMatter.isReviewDue ? " is-due" : ""}`}
+                          onClick={() => setInlineDrawer("links")}
+                        >
+                          <RotateCcw size={11} aria-hidden="true" />
+                          <span>
+                            {activeMatter.isReviewDue
+                              ? t(
+                                  "matters.review.dueToday",
+                                  { n: activeMatter.reviewIntervalDays || 1 },
+                                  locale,
+                                )
+                              : t(
+                                  "matters.review.scheduled",
+                                  {
+                                    date: activeMatter.reviewDueDate,
+                                    n: activeMatter.reviewIntervalDays || 1,
+                                  },
+                                  locale,
+                                )}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </header>
 
@@ -2436,10 +2941,15 @@ export function MattersView({
                   </div>
                 )}
 
-                {/* Shape-Adaptive Intelligent UI Component */}
-                {renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
+                {review && activeMatter.adaptiveBlock?.kind === "takeaways" ? (
+                  activeMatter.nextAction && (
+                    <p className="mt-lead-prose">
+                      <strong>{t("matters.drawer.fieldNextAction", undefined, locale)}</strong>
+                      {" · "}{activeMatter.nextAction}
+                    </p>
+                  )
+                ) : renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
 
-                {/* Quiet Inline Context Pills (Zero mandatory tab switching) */}
                 <div
                   className="mt-dot-tabs"
                   role="tablist"
@@ -2468,6 +2978,21 @@ export function MattersView({
                     <span>{t("matters.tab.sessions", undefined, locale)}</span>
                     {activeMatter.linkedSessions.length > 0 && (
                       <span className="mt-dot-tab-num">{activeMatter.linkedSessions.length}</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-detail-tab="links"
+                    {...drawerTabs.getTabProps("links")}
+                    className={`mt-dot-tab${inlineDrawer === "links" ? " is-active" : ""}`}
+                    onClick={() => setInlineDrawer((prev) => (prev === "links" ? null : "links"))}
+                  >
+                    <span>{t("matters.tab.links", undefined, locale)}</span>
+                    {((activeMatter.links?.length ?? 0) > 0 || activeMatter.isReviewDue) && (
+                      <span className="mt-dot-tab-num">
+                        {activeMatter.links?.length || "!"}
+                      </span>
                     )}
                   </button>
 
@@ -2881,6 +3406,252 @@ export function MattersView({
                   </section>
                 )}
 
+                {/* Inline Drawer: Links & Spaced Recall */}
+                {inlineDrawer === "links" && (
+                  <section
+                    className="mt-inline-drawer"
+                    data-slot="matter-links-section"
+                    {...drawerTabs.getPanelProps("links")}
+                  >
+                    <div className="mt-section-head">
+                      <h2 className="mt-section-heading">{t("matters.links.title", undefined, locale)}</h2>
+                      <button
+                        type="button"
+                        className="mt-btn mt-btn-quiet"
+                        onClick={() => setViewMode("map")}
+                      >
+                        {t("matters.filter.map", undefined, locale)}
+                      </button>
+                    </div>
+
+                    {(() => {
+                      const links = activeMatter.links || [];
+                      const groups: Array<{ key: string; label: string; items: MatterLinkItem[] }> = [
+                        {
+                          key: "prereqOut",
+                          label: t("matters.links.group.prereqOut", undefined, locale),
+                          items: links.filter((l) => l.relation === "prereq" && l.direction === "outgoing"),
+                        },
+                        {
+                          key: "supportsOut",
+                          label: t("matters.links.group.supportsOut", undefined, locale),
+                          items: links.filter((l) => l.relation === "supports" && l.direction === "outgoing"),
+                        },
+                        {
+                          key: "prereqIn",
+                          label: t("matters.links.group.prereqIn", undefined, locale),
+                          items: links.filter((l) => l.relation === "prereq" && l.direction === "incoming"),
+                        },
+                        {
+                          key: "supportsIn",
+                          label: t("matters.links.group.supportsIn", undefined, locale),
+                          items: links.filter((l) => l.relation === "supports" && l.direction === "incoming"),
+                        },
+                        {
+                          key: "related",
+                          label: t("matters.links.group.related", undefined, locale),
+                          items: links.filter((l) => l.relation === "related"),
+                        },
+                      ].filter((g) => g.items.length > 0);
+
+                      const existingSet = new Set(
+                        links
+                          .filter((l) => l.relation === linkRelation && l.direction !== "incoming")
+                          .map((l) => l.targetCode),
+                      );
+                      const candidateTargets = allMatters.filter(
+                        (m) => m.code !== activeMatter.code && !existingSet.has(m.code),
+                      );
+
+                      return (
+                        <>
+                          {groups.length === 0 ? (
+                            <p className="mt-calm-hint">{t("matters.links.empty", undefined, locale)}</p>
+                          ) : (
+                            <div className="mt-links-groups">
+                              {groups.map((grp) => (
+                                <div key={grp.key} className="mt-discover-group">
+                                  <span className="mt-discover-group-title">{grp.label}</span>
+                                  <div className="mt-flat-list">
+                                    {grp.items.map((lnk) => (
+                                      <div
+                                        key={`${lnk.relation}:${lnk.direction}:${lnk.targetCode}`}
+                                        className="mt-flat-item"
+                                        data-linked-matter={lnk.targetCode}
+                                      >
+                                        <div className="mt-flat-row">
+                                          <button
+                                            type="button"
+                                            className="mt-link-row-btn"
+                                            onClick={() => void openDetail(lnk.targetCode, { fromUserClick: true })}
+                                          >
+                                            <span className="mt-flat-title">{lnk.targetTitle}</span>
+                                            <span className="mt-flat-sub">
+                                              {[
+                                                lnk.targetCode,
+                                                lnk.targetCategory,
+                                                lnk.targetStatusGate === "resolved"
+                                                  ? t(
+                                                      lnk.targetOutcome === "achieved"
+                                                        ? "matters.status.completed"
+                                                        : lnk.targetOutcome === "falsified"
+                                                          ? "matters.status.ruledOut"
+                                                          : "matters.status.archived",
+                                                      undefined,
+                                                      locale,
+                                                    )
+                                                  : lnk.targetStatusGate === "proposed"
+                                                    ? t("matters.status.suggested", undefined, locale)
+                                                    : t("matters.status.inProgress", undefined, locale),
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </span>
+                                          </button>
+                                          {!mockState && (
+                                            <button
+                                              type="button"
+                                              className="mt-circle-btn"
+                                              data-action="remove-matter-link"
+                                              aria-label={t("matters.links.removeAria", undefined, locale)}
+                                              disabled={busy}
+                                              onClick={() =>
+                                                void handleRemoveLink(lnk.targetCode, lnk.relation, lnk.direction)
+                                              }
+                                            >
+                                              <X size={13} aria-hidden="true" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {!mockState && (
+                            <form className="mt-link-add-form" onSubmit={(e) => void handleAddLink(e)}>
+                              <select
+                                className="mt-assign-select"
+                                aria-label={t("matters.links.addRelationAria", undefined, locale)}
+                                value={linkRelation}
+                                onChange={(e) => setLinkRelation(e.target.value as MatterLinkRelation)}
+                              >
+                                <option value="prereq">{t("matters.links.opt.prereq", undefined, locale)}</option>
+                                <option value="supports">{t("matters.links.opt.supports", undefined, locale)}</option>
+                                <option value="related">{t("matters.links.opt.related", undefined, locale)}</option>
+                              </select>
+                              <select
+                                className="mt-assign-select"
+                                aria-label={t("matters.links.addTargetAria", undefined, locale)}
+                                value={linkTargetCode}
+                                onChange={(e) => setLinkTargetCode(e.target.value)}
+                              >
+                                <option value="">{t("matters.links.selectTarget", undefined, locale)}</option>
+                                {candidateTargets.map((cand) => (
+                                  <option key={cand.id} value={cand.code}>
+                                    {cand.displayTitle.slice(0, 40)} ({cand.code})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="submit"
+                                className="mt-btn mt-btn-primary"
+                                data-action="add-matter-link"
+                                disabled={busy || !linkTargetCode}
+                              >
+                                {t("matters.links.addBtn", undefined, locale)}
+                              </button>
+                            </form>
+                          )}
+                        </>
+                      );
+                    })()}
+
+                    <hr className="mt-hairline" />
+
+                    <div className="mt-review-panel" data-slot="matter-review-panel">
+                      <div className="mt-section-head">
+                        <h2 className="mt-section-heading">{t("matters.review.title", undefined, locale)}</h2>
+                        {(activeMatter.reviewCount ?? 0) > 0 && (
+                          <span className="mt-flat-sub">
+                            {t("matters.review.count", { n: activeMatter.reviewCount || 0 }, locale)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-flat-sub">
+                        {!activeMatter.reviewDueDate
+                          ? t("matters.review.offHint", undefined, locale)
+                          : activeMatter.isReviewDue
+                            ? t("matters.review.dueToday", { n: activeMatter.reviewIntervalDays || 1 }, locale)
+                            : t(
+                                "matters.review.scheduled",
+                                {
+                                  date: activeMatter.reviewDueDate,
+                                  n: activeMatter.reviewIntervalDays || 1,
+                                },
+                                locale,
+                              )}
+                      </p>
+                      {!mockState && activeMatter.reviewDueDate && (
+                        <input
+                          type="text"
+                          className="mt-field-input"
+                          value={reviewNote}
+                          onChange={(e) => setReviewNote(e.target.value)}
+                          placeholder={t("matters.review.notePlaceholder", undefined, locale)}
+                          aria-label={t("matters.review.notePlaceholder", undefined, locale)}
+                        />
+                      )}
+                      <div className="mt-review-actions">
+                        {!activeMatter.reviewDueDate ? (
+                          <button
+                            type="button"
+                            className="mt-btn mt-btn-primary"
+                            data-action="schedule-review"
+                            disabled={busy || Boolean(mockState)}
+                            onClick={() => void handleReviewAction(activeMatter.code, "schedule")}
+                          >
+                            {t("matters.review.schedule", undefined, locale)}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="mt-btn mt-btn-primary"
+                              data-action="review-pass"
+                              disabled={busy || Boolean(mockState)}
+                              onClick={() => void handleReviewAction(activeMatter.code, "pass", reviewNote)}
+                            >
+                              {t("matters.review.pass", undefined, locale)}
+                            </button>
+                            <button
+                              type="button"
+                              className="mt-btn"
+                              data-action="review-miss"
+                              disabled={busy || Boolean(mockState)}
+                              onClick={() => void handleReviewAction(activeMatter.code, "miss", reviewNote)}
+                            >
+                              {t("matters.review.miss", undefined, locale)}
+                            </button>
+                            <button
+                              type="button"
+                              className="mt-btn mt-btn-quiet"
+                              data-action="review-clear"
+                              disabled={busy || Boolean(mockState)}
+                              onClick={() => void handleReviewAction(activeMatter.code, "clear")}
+                            >
+                              {t("matters.review.pause", undefined, locale)}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+                )}
+
                 {/* Inline Drawer: Edit Fields */}
                 {inlineDrawer === "customize" && (
                   <form
@@ -2988,7 +3759,7 @@ export function MattersView({
                     <h2 className="mt-section-heading">
                       {t("matters.drawer.timelineTitle", undefined, locale)}
                     </h2>
-                    {hasRoutineTraces && (
+                    {hasRoutineTraces && !historyKind && (
                       <button
                         type="button"
                         className="mt-mode-pill is-active"
@@ -3002,8 +3773,9 @@ export function MattersView({
                     )}
                   </div>
 
+                  <HistoryFilter value={historyKind} onSelect={setHistoryKind} traces={detailTraces} />
                   <div className="mt-stepper">
-                    {[...visibleTraces].reverse().map((tr) => {
+                    {(historyKind ? detailTraces.filter(tr => tr.kind === historyKind) : [...visibleTraces]).reverse().map((tr) => {
                       const isAttentionStep = tr.kind === "blocker";
                       const isDangerStep = tr.kind === "dead_end";
                       const nodeTone = isAttentionStep

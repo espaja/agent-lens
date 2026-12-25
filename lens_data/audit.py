@@ -1,4 +1,4 @@
-"""Universal read-only configuration health diagnostics for Agent Lens."""
+"""Universal read-only configuration health diagnostics for Backread."""
 
 from __future__ import annotations
 
@@ -453,7 +453,7 @@ def _check_symlinked_antigravity_skills(home_dir: pathlib.Path, gemini_dir: path
             detail, fix_lbl, sugg = (
                 (f"Antigravity directory scanner skips symlinked directories ({display_path(e, home_dir)}). Declare it in {display_path(manifest_path, home_dir)} via absolute path + include_only.", "Migrate to skills.json", "Declare this skill in global skills.json using absolute path + include_only")
                 if is_global else
-                (f"Antigravity skips or rejects workspace skill symlinks ({display_path(e, home_dir)}). Convert to a managed copy inside the workspace (synced automatically on update).", "Convert to managed copy", "Replace workspace symlink with an Agent Lens managed copy")
+                (f"Antigravity skips or rejects workspace skill symlinks ({display_path(e, home_dir)}). Convert to a managed copy inside the workspace (synced automatically on update).", "Convert to managed copy", "Replace workspace symlink with a Backread managed copy")
             )
             findings.append(_finding(
                 f"audit-symlink-skill-{slugify_id(display_path(e, home_dir))}", "symlink_skill_ignored",

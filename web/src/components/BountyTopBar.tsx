@@ -1,12 +1,12 @@
 import type { MouseEvent } from "react";
-import { Lock, Moon, Settings, Sun } from "lucide-react";
+import { Lock, Moon, CircleHelp, Sun } from "lucide-react";
 import { t, type Locale } from "../i18n/locale";
 import type { BountyMetrics } from "../types/bounty";
 import type { TpTheme } from "../types/lens";
 import { formatMetricPercent } from "../utils/bountyProjection";
 import { BilingualLabel } from "./BilingualLabel";
 
-export type TopNavRoute = "bounties" | "matters" | "sessions" | "manage" | "guide";
+export type TopNavRoute = "bounties" | "tasks" | "matters" | "sessions" | "manage" | "guide";
 
 export interface BountyTopBarProps {
   metrics: BountyMetrics;
@@ -22,6 +22,8 @@ const PRIMARY_NAV_ITEMS: ReadonlyArray<{ route: TopNavRoute; labelKey: string; h
   { route: "bounties", labelKey: "common.nav.bounties", href: "/" },
   { route: "matters", labelKey: "common.nav.matters", href: "/matters" },
   { route: "sessions", labelKey: "common.nav.sessions", href: "/sessions" },
+  { route: "manage", labelKey: "common.nav.manage", href: "/manage" },
+  { route: "tasks", labelKey: "common.nav.tasks", href: "/tasks" },
 ];
 
 export function BountyTopBar({
@@ -35,8 +37,8 @@ export function BountyTopBar({
 }: BountyTopBarProps) {
   const isDark = theme === "dark-film";
   const locked = Boolean(metrics.entryLocked) || metrics.revertRate > 0.1;
-  const manageLabel = t("common.nav.manage", undefined, locale);
-  const isManageActive = activeRoute === "manage";
+  const guideLabel = t("common.nav.guide", undefined, locale);
+  const isGuideActive = activeRoute === "guide";
 
   const handleNavClick = (route: TopNavRoute) => (e: MouseEvent<HTMLAnchorElement>) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -47,10 +49,14 @@ export function BountyTopBar({
   return (
     <header data-slot="topbar" className="bh-topbar" aria-label={t("bounty.topbar.aria", undefined, locale)}>
       <div className="bh-topbar-left">
-        <div className="bh-brand">
-          <span className="bh-brand-mark" aria-hidden="true" />
+        <a href="/" className="bh-brand" aria-label="Backread" onClick={handleNavClick("bounties")}>
+          <svg width="24" height="24" viewBox="0 0 28 28" fill="currentColor" aria-hidden="true">
+            <rect x="1" y="2" width="22" height="5.5" rx="2.75" />
+            <path d="M4 11.25H11L8.4 14 11 16.75H4a2.75 2.75 0 1 1 0-5.5ZM14 11.25H24a2.75 2.75 0 1 1 0 5.5H14L11.4 14Z" />
+            <rect x="1" y="20.5" width="18" height="5.5" rx="2.75" />
+          </svg>
           <span className="bh-brand-text">{t("common.brand", undefined, locale)}</span>
-        </div>
+        </a>
         {locked && (
           <div
             role="status"
@@ -115,21 +121,21 @@ export function BountyTopBar({
           onClick={() => onChangeTheme(isDark ? "paper" : "dark-film")}
         >
           {isDark ? (
-            <Moon size={13} className="icon-shrink" aria-hidden="true" />
+            <Moon size={16} className="icon-shrink" aria-hidden="true" />
           ) : (
-            <Sun size={13} className="icon-shrink" aria-hidden="true" />
+            <Sun size={16} className="icon-shrink" aria-hidden="true" />
           )}
         </button>
         <a
-          href="/manage"
-          data-nav-tab="manage"
-          aria-current={isManageActive ? "page" : undefined}
-          aria-label={manageLabel}
-          title={manageLabel}
-          className={`bh-theme-toggle${isManageActive ? " is-active-icon" : ""}`}
-          onClick={handleNavClick("manage")}
+          href="/guide"
+          data-nav-tab="guide"
+          aria-current={isGuideActive ? "page" : undefined}
+          aria-label={guideLabel}
+          title={guideLabel}
+          className={`bh-theme-toggle${isGuideActive ? " is-active-icon" : ""}`}
+          onClick={handleNavClick("guide")}
         >
-          <Settings size={13} className="icon-shrink" aria-hidden="true" />
+          <CircleHelp size={16} className="icon-shrink" aria-hidden="true" />
         </a>
       </div>
     </header>
