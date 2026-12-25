@@ -1,0 +1,96 @@
+/* A conversation occupies the whole stage, on phones and on desktop. */
+.chat-page[data-mobile-detail="false"] > .mt-workspace,
+.chat-page[data-mobile-detail="true"] > .mt-rail {
+  display: none;
+}
+.chat-page > .mt-rail {
+  border: 0;
+  flex: 1 1 100%;
+  margin-inline: auto;
+  max-width: 900px;
+  width: 100%;
+}
+.chat-page .mt-rail-head {
+  padding-block-start: var(--space-6);
+}
+.chat-page .mt-dot-row-body {
+  gap: var(--space-2);
+}
+.chat-page .mt-dot-row {
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--border-hairline);
+}
+.chat-page .mt-workspace {
+  background-color: var(--surface-canvas);
+}
+.chat-page .mt-detail-topbar {
+  width: min(100%, 960px);
+  margin: 0 auto;
+  box-sizing: border-box;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.chat-page .mt-detail-topbar .mt-btn + strong {
+  margin-inline-start: auto;
+}
+.chat-page .mt-detail-canvas {
+  max-width: var(--focus-max-width);
+  padding-top: var(--space-6);
+  box-sizing: border-box;
+}
+.chat-page .mt-hero-title {
+  outline: 0;
+}
+.chat-page .chat-origin {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+  overflow-wrap: anywhere;
+}
+.chat-page .chat-origin > span {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.chat-page .chat-cited {
+  color: var(--status-info-ink);
+  margin-right: var(--space-2);
+}
+.chat-page .chat-turn {
+  scroll-margin-block-start: var(--space-4);
+}
+.chat-page .chat-turn > .mt-section-head {
+  flex-wrap: wrap;
+}
+.chat-page .chat-turn-time {
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  margin-inline-end: auto;
+}
+.chat-page .mt-dot-row .chat-hit {
+  line-height: var(--leading-normal);
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-page .chat-message {
+  font-size: var(--text-title);
+  line-height: 1.75;
+}
+.chat-page .chat-message.is-user {
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+@media (max-width: 600px) {
+  .chat-page .mt-detail-topbar {
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
+  .chat-page .mt-detail-topbar .mt-btn {
+    padding-inline: var(--space-1);
+  }
+  .chat-page .mt-detail-canvas {
+    padding: var(--space-4);
+  }
+}

@@ -1,4 +1,4 @@
-"""Stdlib-only local agent capability registry for Agent Lens.
+"""Stdlib-only local agent capability registry for Backread.
 
 Detects local availability of supported coding agents (`antigravity`, `claude`, `codex`)
 using filesystem directory checks and `shutil.which` only — never spawns subprocesses.

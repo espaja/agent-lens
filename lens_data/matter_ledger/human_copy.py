@@ -7,7 +7,7 @@ resume_point) while keeping CLI cold-start well under the 50ms budget.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from typing import List, Optional, Sequence, Tuple

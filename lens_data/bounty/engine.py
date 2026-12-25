@@ -17,6 +17,7 @@ import shlex
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -27,11 +28,11 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote, urlparse
 
-from .checkpoint import build_seamless_resume_context, capture_worktree_checkpoint, capture_worktree_tree_sha, get_latest_checkpoint, mark_checkpoint_resumed
+from .checkpoint import build_seamless_resume_context, capture_worktree_checkpoint, capture_worktree_tree_sha, get_latest_checkpoint, mark_checkpoint_resumed, save_checkpoint_steering_draft, to_public_checkpoint_dto, validate_steering_note
 from .circuit_breaker import CircuitBreakerMonitor, CircuitBreakerTrip, _normalize_error_signature
 from .dag import _detect_cycle, are_all_dependencies_satisfied, find_ready_downstream, get_dag_status, idempotent_replay, propagate_upstream_failure, topological_order, validate_and_insert_dependencies
 from .desktop_runner import ConversationServiceClient, ConversationServiceError, is_desktop_native_available, run_desktop_native_turn
-from .inbox import close_attention_items_for_bounty, create_attention_item, list_attention_inbox, resolve_inbox_batch
+from .inbox import close_attention_items_for_bounty, compute_attention_revision, compute_bounty_row_revision, create_attention_item, list_attention_inbox, resolve_inbox_batch
 from .leases import LeaseHandle, claim_lease, fenced_update_bounty, release_lease, renew_lease
 from .ledger import BountyConflictError, BountyLedger, build_heartbeat_from_row, sanitize_summary_line
 from .linkage import add_review_annotation, build_linkage_payload, collect_and_inject_annotations, dismiss_review_annotation, invalidate_linkage_cache, list_review_annotations, record_evidence_links, resolve_injected_annotations
@@ -45,7 +46,14 @@ from .models import (
     parse_iso_ts, resolve_agent_lens_home, resolve_repo_root, sanitize_bounty_id, utc_now_iso, write_bounty_file,
 )
 from .os_sandbox import SandboxPolicy, can_apply_seatbelt, is_seatbelt_available, verify_no_escaping_symlinks, wrap_command_with_seatbelt
-from .runner import CommandResult, ProcessGroupRunner, pid_is_alive, read_log_file_tail
+from .runner import (
+    CommandResult,
+    ProcessGroupRunner,
+    ensure_safe_worktree_artifacts_dir,
+    pid_is_alive,
+    read_log_file_tail,
+    safe_write_worktree_artifact,
+)
 from .sandbox import (
     WorktreeInfo, _clean_git_env, _ensure_worktree_git_excludes, _git_identity_flags, _is_within_dir,
     _link_repo_node_modules, _path_exists_in_commit, _run_git, _write_worktree_hooks, attach_existing_worktree,
@@ -968,7 +976,7 @@ def _write_worktree_handoff(*, resolved_repo: pathlib.Path, worktree_path: pathl
         "", "## 5. Latest Failure Diagnostics", f"- **Failed Stage**: `{stage}`", f"- **Exit Code**: `{ec if ec is not None else 'n/a'}`", f"- **Reason**: {reason}", "", "```text", diag_tail, "```",
         "", "## 6. Verification & Recovery Steps", "1. Inspect the worktree changes and fix the failure without modifying any read-only protected paths.",
         "2. Run the exact verification command until it exits `0`:", "```bash", vcmd, "```",
-        f"3. Click **Verify Gate** in Agent Lens Bounty Hall (or run `./scripts/lens verify --id {bid}`) to promote this worktree to `READY_TO_MERGE`.", "",
+        f"3. Click **Verify Gate** in Backread Tasks (or run `./scripts/backread verify --id {bid}`) to promote this worktree to `READY_TO_MERGE`.", "",
         "### Reply in Existing Antigravity Desktop Conversation (Preserves KV Cache)" if eff_be == "desktop_native" else "### Continue Headless CLI Session in Terminal",
         "```text", (gfp if eff_be == "desktop_native" else cli_cmd) or "", "```", "",
     ]
@@ -976,10 +984,9 @@ def _write_worktree_handoff(*, resolved_repo: pathlib.Path, worktree_path: pathl
     wrote = False
     if worktree_path.is_dir():
         try:
-            hpath.parent.mkdir(parents=True, exist_ok=True)
-            hpath.write_text("\n".join(md), encoding="utf-8")
-            wrote = hpath.is_file()
-        except OSError:
+            _safe_write_worktree_artifact(worktree_path, "HANDOFF.md", "\n".join(md))
+            wrote = hpath.is_file() and not hpath.is_symlink()
+        except (OSError, BountyError):
             wrote = False
     return {"available": wrote, "executionBackend": eff_be, "handoffPath": str(hpath) if wrote else None, "handoffUpdatedAt": now_iso if wrote else None, "sessionId": sid, "cliResumeCommand": cli_cmd, "handoffPrompt": hp, "gateFixPrompt": gfp, "desktopConversationTitle": dt_title, "desktopConversationUrl": dt_url, "verifyCommand": vcmd, "changedFiles": ch_files}
 
@@ -1133,6 +1140,158 @@ def _spawn_bounty_worker(
     threading.Thread(target=_bg, name=thread_name, daemon=True).start()
 
 
+def _ensure_safe_steering_dir(home_dir: pathlib.Path, repo_hash: str) -> pathlib.Path:
+    if home_dir.is_symlink():
+        raise BountyError("unsafe_steering_dir", "AGENT_LENS_HOME must not be a symlink.", status_code=400)
+    steering_root = home_dir / "steering"
+    if steering_root.is_symlink():
+        raise BountyError("unsafe_steering_dir", "Steering directory must not be a symlink.", status_code=400)
+    steering_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if steering_root.is_symlink():
+        raise BountyError("unsafe_steering_dir", "Steering directory must not be a symlink.", status_code=400)
+    repo_dir = steering_root / repo_hash
+    if repo_dir.is_symlink():
+        raise BountyError("unsafe_steering_dir", "Steering repo directory must not be a symlink.", status_code=400)
+    repo_dir.mkdir(mode=0o700, exist_ok=True)
+    if repo_dir.is_symlink():
+        raise BountyError("unsafe_steering_dir", "Steering repo directory must not be a symlink.", status_code=400)
+    return repo_dir
+
+
+def _write_trusted_steering_file(
+    home_dir: pathlib.Path,
+    repo_hash: str,
+    bounty_id: str,
+    strike: int,
+    text: str,
+) -> pathlib.Path:
+    """Create a read-only engine-owned steering file outside the runner-writable worktree."""
+    repo_dir = _ensure_safe_steering_dir(home_dir, repo_hash)
+    target = repo_dir / f"{bounty_id}.s{int(strike)}.{secrets.token_hex(8)}.md"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(target), flags, 0o400)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return target
+
+
+_GIT_SHA_40_RE = re.compile(r"^[0-9a-f]{40}$")
+_STRICT_PREEXEC_ERR_RE = re.compile(
+    r"(?im)(?:^\s*usage:\s+\S|"
+    r"^\s*(?:cat|head|tail|env|sh|bash|zsh|exec|[^:\s]+/[^:\s]+):\s*[^\n]*:\s*"
+    r"(?:operation not permitted|permission denied|no such file or directory|cannot open|argument list too long|exec format error)|"
+    r"^\s*(?:error:\s*|(?:codex|claude|gemini|opencode|pi|bounty_runner|sh|bash|zsh):\s*(?:error:\s*)?)"
+    r"(?:unrecognized (?:option|flag|arguments?)|unknown (?:option|flag|arguments?)|"
+    r"invalid (?:option|flag|arguments?)|unexpected (?:option|flag|arguments?)|"
+    r"missing (?:required )?(?:arguments?|options?|value)|"
+    r"(?:option|flag)\s+['\"]?-[^\s'\"]+['\"]?\s+requires?\s+(?:an?\s+)?(?:argument|value)|"
+    r"the following required arguments? were not provided)(?::|\b)|"
+    r"^\s*(?:unrecognized (?:option|flag|arguments?)|unknown (?:option|flag|arguments?)|"
+    r"invalid (?:option|flag|arguments?)|unexpected (?:option|flag|arguments?)|"
+    r"missing (?:required )?(?:arguments?|options?|value))(?::|\s+['\"]?-)|"
+    r"^\s*(?:(?:option|flag)\s+['\"]?-[^\s'\"]+['\"]?\s+requires?\s+(?:an?\s+)?(?:argument|value)|"
+    r"the following required arguments? were not provided)(?::|\s|$)|"
+    r"(?:^|\b)(?:cannot execute(?:\s+binary)?(?::|\b)|argument list too long|"
+    r"exec:\s*[^\n:]+:\s*(?:not found|cannot execute|permission denied|operation not permitted|argument list too long)|"
+    r"unsupported agent_lens_cli|no headless coding cli\b[^\n]*\bfound|"
+    r"bounty_(?:steering_)?file is missing[^\n]*unreadable)|"
+    r"\[bounty_runner\]\s*(?:error:\s*)?(?:bounty_(?:steering_)?file\b|unsupported\s+agent_lens_cli\b|no\s+headless\s+coding\s+cli\b|exec:))"
+)
+_CLI_USAGE_OR_LAUNCH_ERR_RE = re.compile(
+    r"(?im)(?:^\s*usage:\s+\S|"
+    r"^\s*(?:cat|head|tail|env|sh|bash|zsh|exec|[^:\s]+/[^:\s]+):\s*[^\n]*:\s*"
+    r"(?:operation not permitted|permission denied|no such file or directory|cannot open|argument list too long|exec format error)|"
+    r"(?:^|\b)(?:unrecognized (?:option|arguments?)|unknown (?:option|flag)|invalid option|"
+    r"missing (?:required )?(?:argument|option)|command not found|not recognized as|"
+    r"permission denied|operation not permitted|no such file or directory|"
+    r"cannot execute(?:\s+binary)?(?::|\b)|argument list too long|"
+    r"exec:\s*[^\n:]+:\s*(?:not found|cannot execute|permission denied|operation not permitted|argument list too long)|"
+    r"unsupported agent_lens_cli|no headless coding cli\b[^\n]*\bfound|"
+    r"bounty_(?:steering_)?file is missing[^\n]*unreadable)|"
+    r"\[bounty_runner\]\s*(?:error:\s*)?(?:bounty_(?:steering_)?file\b|unsupported\s+agent_lens_cli\b|no\s+headless\s+coding\s+cli\b|exec:))"
+)
+
+
+def _ensure_safe_scratch_dir(home_dir: pathlib.Path, repo_hash: str, leaf_name: str) -> pathlib.Path:
+    """Create and validate `<home_dir>/tmp/run-scratch/<repo_hash>/<leaf>` without traversing any symlink."""
+    base_real = home_dir.resolve()
+    cur = base_real
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for part in ("tmp", "run-scratch", repo_hash, leaf_name):
+        if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+            raise BountyError("sandbox_symlink_escape", f"Invalid scratch path component: {part!r}", status_code=400)
+        cur = cur / part
+        try:
+            st = os.lstat(str(cur))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise BountyError("sandbox_symlink_escape", f"Refusing symlinked or non-directory scratch path: {cur}", status_code=400)
+            if uid is not None and st.st_uid != uid:
+                raise BountyError("sandbox_symlink_escape", f"Refusing foreign-owned scratch path: {cur}", status_code=400)
+        except FileNotFoundError:
+            cur.mkdir(mode=0o700)
+            st2 = os.lstat(str(cur))
+            if stat.S_ISLNK(st2.st_mode) or not stat.S_ISDIR(st2.st_mode):
+                raise BountyError("sandbox_symlink_escape", f"Refusing symlinked scratch path after create: {cur}", status_code=400)
+    resolved = cur.resolve()
+    tmp_root = (base_real / "tmp").resolve()
+    try:
+        resolved.relative_to(tmp_root)
+    except ValueError as exc:
+        raise BountyError("sandbox_symlink_escape", f"Scratch dir escaped {tmp_root}: {resolved}", status_code=400) from exc
+    return resolved
+
+
+def _read_verified_handoff_ack(ack_path: Optional[pathlib.Path], expected_token: str) -> bool:
+    """Safely verify and clean up engine-owned handoff launch ack without following symlinks or blocking on FIFOs."""
+    if ack_path is None or not expected_token:
+        return False
+    verified = False
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(str(ack_path), flags)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 256:
+                raw = os.read(fd, 256).decode("utf-8", errors="replace").strip()
+                verified = raw == expected_token
+        finally:
+            os.close(fd)
+    except OSError:
+        verified = False
+    try:
+        if not ack_path.is_symlink():
+            ack_path.unlink(missing_ok=True)
+    except OSError as exc:
+        _LOGGER.debug("Failed to unlink handoff ack %s: %s", ack_path, exc)
+    return verified
+
+
+def _ensure_safe_worktree_artifacts_dir(worktree_path: pathlib.Path, *, create_logs: bool = False) -> pathlib.Path:
+    return ensure_safe_worktree_artifacts_dir(worktree_path, create_logs=create_logs)
+
+
+def _safe_write_worktree_artifact(worktree_path: pathlib.Path, filename: str, text: str) -> pathlib.Path:
+    return safe_write_worktree_artifact(worktree_path, filename, text)
+
+
+def _try_safe_write_worktree_artifact(worktree_path: pathlib.Path, filename: str, text: str, *, skip: bool = False) -> None:
+    """Write a worktree artifact safely; if symlink escape was already detected, never touch the compromised tree."""
+    if skip:
+        return
+    try:
+        _safe_write_worktree_artifact(worktree_path, filename, text)
+    except (BountyError, OSError) as exc:
+        _LOGGER.debug("Refused unsafe artifact write for .gate_artifacts/%s: %s", filename, exc)
+
+
 def run_bounty_file(
     repo_root: pathlib.Path, bounty_file: pathlib.Path, *,
     agent_lens_home: Optional[pathlib.Path] = None, runner_cmd: Optional[str] = None,
@@ -1145,7 +1304,11 @@ def run_bounty_file(
     _pre_registered: bool = False, _active_run: Optional[_ActiveBountyRun] = None,
     _resume_worktree: Optional[Mapping[str, str]] = None, _start_strike: int = 0,
     _resume_max_strikes: Optional[int] = None, _resume_context: Optional[str] = None,
+    _human_steering_context: Optional[str] = None,
     _spec_override: Optional[BountySpec] = None, _risk_ack: Optional[Dict[str, Any]] = None,
+    _consume_checkpoint_id: Optional[int] = None, _consume_steering_note: str = "",
+    _close_attention_on_launch: bool = False, _close_attention_ids: Optional[Sequence[str]] = None,
+    _close_attention_status: str = "retried", _close_attention_disposition: str = "resume",
 ) -> Dict[str, Any]:
     resolved_repo = resolve_repo_root(repo_root)
     repo_hash, home_dir = compute_repo_hash(resolved_repo), resolve_agent_lens_home(agent_lens_home)
@@ -1249,6 +1412,32 @@ def run_bounty_file(
         return None
 
     start_strike = current_strike = max(0, int(_start_strike))
+    trusted_steering_file: Optional[pathlib.Path] = None
+    handoff_committed = False
+
+    def _commit_resume_handoff() -> None:
+        nonlocal handoff_committed
+        if handoff_committed:
+            return
+        handoff_committed = True
+        if _consume_checkpoint_id is not None:
+            mark_checkpoint_resumed(
+                ledger,
+                repo_hash,
+                spec.id,
+                checkpoint_id=int(_consume_checkpoint_id),
+                steering_note=_consume_steering_note,
+            )
+        if _close_attention_on_launch:
+            close_attention_items_for_bounty(
+                ledger,
+                repo_hash,
+                spec.id,
+                status=_close_attention_status,
+                disposition=_close_attention_disposition,
+                attention_ids=_close_attention_ids,
+            )
+
     try:
         if (ab := _check_abort()) is not None:
             return ab
@@ -1278,35 +1467,73 @@ def run_bounty_file(
                 **({"head_commit": wt_info.base_commit} if _resume_worktree is None else {}),
             )
 
-        artifacts_dir = wt_info.worktree_path / ".gate_artifacts"
+        artifacts_dir = _ensure_safe_worktree_artifacts_dir(wt_info.worktree_path, create_logs=True)
         logs_dir = artifacts_dir / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
         diagnostics_file, report_file = artifacts_dir / "gate_diagnostics.txt", artifacts_dir / "last_gate_report.json"
+        trusted_text = str(_human_steering_context or "").strip()
+        if trusted_text:
+            trusted_steering_file = _write_trusted_steering_file(home_dir, repo_hash, spec.id, start_strike, trusted_text + "\n")
+        if _resume_context and str(_resume_context).strip():
+            _safe_write_worktree_artifact(wt_info.worktree_path, "gate_diagnostics.txt", str(_resume_context).strip() + "\n")
 
         stored_ack: Dict[str, Any] = {}
         try:
             if isinstance(pa := json.loads(str((ledger.get_bounty(repo_hash, spec.id) or {}).get("risk_ack_json") or "{}")), dict):
-                stored_ack = pa
+                if pa.get("persist") is True:
+                    stored_ack = pa
         except (ValueError, TypeError):
             stored_ack = {}
-        cb_monitor = CircuitBreakerMonitor(
-            worktree_path=wt_info.worktree_path, objective=spec.objective, hard_invariants=spec.hard_invariants,
-            protected_paths=effective_protected, allowed_sensitive_paths=spec.allowed_sensitive_paths,
-            risk_ack={"rules": sorted(set(stored_ack.get("rules") or ()) | set((_risk_ack or {}).get("rules") or ())), "paths": sorted(set(stored_ack.get("paths") or ()) | set((_risk_ack or {}).get("paths") or ()))},
-        )
+        ephemeral_ack = dict(_risk_ack) if isinstance(_risk_ack, dict) else {}
+
+        def _build_cb_monitor(for_strike: int) -> CircuitBreakerMonitor:
+            rules = set(stored_ack.get("rules") or ())
+            paths = set(stored_ack.get("paths") or ())
+            signatures = set(stored_ack.get("signatures") or ())
+            deleted_files = set(stored_ack.get("deletedFiles") or ())
+            if ephemeral_ack and (for_strike == start_strike or ephemeral_ack.get("persist") is True):
+                rules.update(ephemeral_ack.get("rules") or ())
+                paths.update(ephemeral_ack.get("paths") or ())
+                signatures.update(ephemeral_ack.get("signatures") or ())
+                deleted_files.update(ephemeral_ack.get("deletedFiles") or ())
+            return CircuitBreakerMonitor(
+                worktree_path=wt_info.worktree_path, objective=spec.objective, hard_invariants=spec.hard_invariants,
+                protected_paths=effective_protected, allowed_sensitive_paths=spec.allowed_sensitive_paths,
+                risk_ack={
+                    "rules": sorted(rules),
+                    "paths": sorted(paths),
+                    "signatures": sorted(signatures),
+                    "deletedFiles": sorted(deleted_files),
+                },
+            )
+
         prev_strike_sigs: List[Dict[str, Any]] = []
 
         def _trip_cb(trip: CircuitBreakerTrip, s_idx: int, out_t: str, err_t: str) -> Dict[str, Any]:
             ts = utc_now_iso()
             with repo_transition_lock(home_dir, repo_hash):
-                _fenced(status="PAUSED", owner_pid=None, active_pgid=None, active_lease_token="", lease_expires_mono=None, phase="tripped", stop_reason="circuit_breaker", summary_line=sanitize_summary_line(trip.title, max_len=120, extra_paths=_safe_paths()), ready_at=ts, updated_at=ts)
-            capture_worktree_checkpoint(ledger, repo_hash, spec.id, strike=s_idx, phase="tripped", session_id=str((ledger.get_bounty(repo_hash, spec.id) or {}).get("session_id") or ""), base_commit=wt_info.base_commit, worktree_path=wt_info.worktree_path, runner_stdout_tail=out_t, runner_stderr_tail=err_t, reason=f"{trip.rule_id}: {trip.detail}")
-            create_attention_item(ledger, repo_hash, spec.id, category=trip.category, severity=trip.severity, rule_id=trip.rule_id, title=trip.title, detail=trip.detail, evidence=trip.evidence)
+                cur_sid = str((ledger.get_bounty(repo_hash, spec.id) or {}).get("session_id") or "")
+                capture_worktree_checkpoint(
+                    ledger, repo_hash, spec.id, strike=s_idx, phase="tripped",
+                    session_id=cur_sid, base_commit=wt_info.base_commit,
+                    worktree_path=wt_info.worktree_path, runner_stdout_tail=out_t,
+                    runner_stderr_tail=err_t, reason=f"{trip.rule_id}: {trip.detail}",
+                )
+                create_attention_item(
+                    ledger, repo_hash, spec.id, category=trip.category, severity=trip.severity,
+                    rule_id=trip.rule_id, title=trip.title, detail=trip.detail, evidence=trip.evidence,
+                )
+                _fenced(
+                    status="PAUSED", owner_pid=None, active_pgid=None, active_lease_token="",
+                    lease_expires_mono=None, phase="tripped", stop_reason="circuit_breaker",
+                    summary_line=sanitize_summary_line(trip.title, max_len=120, extra_paths=_safe_paths()),
+                    ready_at=ts, updated_at=ts,
+                )
             return _paused_result(ledger, repo_hash, spec.id, trip=trip)
 
         strike, force_no_resume = start_strike, False
         while strike < spec.max_strikes:
             current_strike = strike
+            cb_monitor = _build_cb_monitor(strike)
             if (ab := _check_abort()) is not None:
                 return ab
             strike_started_iso = utc_now_iso()
@@ -1318,30 +1545,46 @@ def run_bounty_file(
 
             r_out_log, r_err_log = logs_dir / f"strike-{strike}.runner.stdout.log", logs_dir / f"strike-{strike}.runner.stderr.log"
             g_out_log, g_err_log = logs_dir / f"strike-{strike}.gate.stdout.log", logs_dir / f"strike-{strike}.gate.stderr.log"
+            use_steering = strike == start_strike and trusted_steering_file is not None
+            clean_env = dict(_clean_git_env())
+            clean_env.pop("BOUNTY_STEERING_FILE", None)
+            clean_env.pop("AGENT_LENS_NO_RESUME", None)
+            clean_env.pop("BOUNTY_HANDOFF_ACK_FILE", None)
+            clean_env.pop("BOUNTY_HANDOFF_ACK_TOKEN", None)
             base_env = {
-                **_clean_git_env(), "BOUNTY_FILE": resolved_bounty_file, "BOUNTY_ID": spec.id, "BOUNTY_MODE": spec.mode,
+                **clean_env, "BOUNTY_FILE": resolved_bounty_file, "BOUNTY_ID": spec.id, "BOUNTY_MODE": spec.mode,
                 "BOUNTY_EXECUTION_POLICY": str(getattr(spec, "execution_policy", DEFAULT_EXECUTION_POLICY) or DEFAULT_EXECUTION_POLICY),
                 "BOUNTY_STRIKE": str(strike), "GATE_DIAGNOSTICS_FILE": str(diagnostics_file), "GATE_REPORT_FILE": str(report_file),
                 "GATE_BASE_REF": resolve_gate_base_ref(wt_info.worktree_path, wt_info.base_commit),
                 "GATE_PROTECTED_PATHS": json.dumps(list(effective_protected)), "AGENT_LENS_NONINTERACTIVE": "1",
                 "AGENT_LENS_REPO": str(resolved_repo), "AGENT_LENS_HOME": str(home_dir), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
+                **({"BOUNTY_STEERING_FILE": str(trusted_steering_file)} if use_steering else {}),
                 **({"AGENT_LENS_NO_RESUME": "1"} if force_no_resume else {}),
             }
             force_no_resume = False
 
+            saw_non_io_activity = False
+
             def _make_hb(pkey: str, plbl: str, cs: int) -> Callable[[Dict[str, Any]], None]:
                 def _on_hb(hb: Dict[str, Any]) -> None:
+                    nonlocal saw_non_io_activity
+                    hb_src = str(hb.get("source") or "")
+                    if pkey == "runner" and hb_src not in ("", "spawn", "stdout", "stderr"):
+                        saw_non_io_activity = True
                     if lease_handle is None or lease_handle.closed:
                         return
                     try:
-                        renew_lease(ledger, lease_handle, phase=pkey, heartbeat_source=str(hb.get("source") or ""), stdout_bytes=int(hb.get("stdout_bytes") or 0), stderr_bytes=int(hb.get("stderr_bytes") or 0))
+                        renew_lease(ledger, lease_handle, phase=pkey, heartbeat_source=hb_src, stdout_bytes=int(hb.get("stdout_bytes") or 0), stderr_bytes=int(hb.get("stderr_bytes") or 0))
                         _fenced(summary_line=sanitize_summary_line(f"Attempt {cs + 1}/{spec.max_strikes} · {plbl} ({_format_elapsed_compact(float(hb.get('elapsed_sec') or 0.0))})", max_len=120, extra_paths=_safe_paths()))
                     except LeaseFencedError:
                         active_run.cancel_event.set()
                 return _on_hb
 
             runner_started_mono = time.monotonic()
-            desktop_conv_id, desktop_stop_reason, boundary_files, os_sb_unavail = None, "", [], False
+            pre_attempt_tree_sha = capture_worktree_tree_sha(wt_info.worktree_path)[0] if strike == start_strike else ""
+            desktop_conv_id, desktop_stop_reason, desktop_turn_started, boundary_files, os_sb_unavail = None, "", False, [], False
+            handoff_ack_file: Optional[pathlib.Path] = None
+            handoff_ack_token = ""
 
             if resolved_backend == "desktop_native":
                 before_dirty = _snapshot_git_porcelain(resolved_repo)
@@ -1365,7 +1608,7 @@ def run_bounty_file(
                         poll_interval_sec=desktop_poll_interval_sec, startup_grace_sec=desktop_startup_grace_sec,
                         settle_delay_sec=desktop_settle_delay_sec, resume_context=_resume_context if strike == start_strike else None,
                     )
-                    runner_res, desktop_conv_id, desktop_stop_reason = tres.command_result, tres.conversation_id, tres.stop_reason
+                    runner_res, desktop_conv_id, desktop_stop_reason, desktop_turn_started = tres.command_result, tres.conversation_id, tres.stop_reason, bool(getattr(tres, "turn_started", False))
                     if runner_res.exit_code == 0 and not runner_res.timed_out:
                         new_dirty = sorted(_snapshot_git_porcelain(resolved_repo) - before_dirty)
                         if new_dirty and not _worktree_has_any_changes(wt_info.worktree_path, wt_info.base_commit):
@@ -1375,9 +1618,18 @@ def run_bounty_file(
                 runner_res = CommandResult(("/usr/bin/sandbox-exec",), str(wt_info.worktree_path), 1, "", "OS-enforced sandbox isolation is unavailable on this host or bypassed by custom proc_runner.", False, False, 0)
             elif eff_runner_cmd:
                 aprobe = _MultiSignalActivityProbe(wt_info.worktree_path, gemini_dir=gemini_dir)
-                rscratch = home_dir / "tmp" / "run-scratch" / repo_hash / f"{spec.id}-s{strike}"
-                rscratch.mkdir(parents=True, exist_ok=True)
+                rscratch = _ensure_safe_scratch_dir(home_dir, repo_hash, f"{spec.id}-s{strike}")
                 renv = {**base_env, "GATE_REPORT_FILE": str(rscratch / "runner_gate_report.json")}
+                if strike == start_strike:
+                    handoff_ack_token = secrets.token_hex(16)
+                    handoff_ack_file = rscratch / f"handoff-ack-{handoff_ack_token[:12]}.tok"
+                    try:
+                        if not handoff_ack_file.is_symlink():
+                            handoff_ack_file.unlink(missing_ok=True)
+                    except OSError as exc:
+                        _LOGGER.debug("Failed to clear prior handoff ack %s: %s", handoff_ack_file, exc)
+                    renv["BOUNTY_HANDOFF_ACK_FILE"] = str(handoff_ack_file)
+                    renv["BOUNTY_HANDOFF_ACK_TOKEN"] = handoff_ack_token
                 use_seatbelt = (eff_iso == "os_enforced" or (eff_iso == "best_effort" and can_apply_seatbelt())) and proc_runner is None and is_seatbelt_available()
                 spol = SandboxPolicy(wt_info.worktree_path, resolved_repo, home_dir, effective_protected, rscratch, runner_profile="coding_cli" if (sandbox_runner_profile == "coding_cli" or _is_default_bounty_runner_cmd(eff_runner_cmd)) else "strict") if use_seatbelt else None
                 def _cb_probe(pgid: int, el: float) -> Optional[str]:
@@ -1389,6 +1641,82 @@ def run_bounty_file(
                 runner_res = _run_step(eff_runner_cmd, wt_info.worktree_path, renv, eff_max, stdout_path=r_out_log, stderr_path=r_err_log, idle_timeout_sec=eff_idle, max_timeout_sec=eff_max, activity_probe_fn=_cb_probe, on_heartbeat=_make_hb("runner", "Runner active", strike), sandbox_policy=spol)
             else:
                 runner_res = CommandResult(("/bin/sh", "-c", ""), str(wt_info.worktree_path), 127, "", "AGENT_LENS_RUNNER_CMD is not configured.", False, False, 0)
+
+            if strike == start_strike:
+                # Commit checkpoint consumption & attention closure ONLY on positive startup/handoff evidence (R11)
+                if resolved_backend == "desktop_native":
+                    startup_succeeded = bool(
+                        desktop_conv_id
+                        and desktop_turn_started
+                        and desktop_stop_reason
+                        not in ("desktop_launch_failed", "desktop_turn_never_started", "runner_aborted", "desktop_connection_lost")
+                    )
+                else:
+                    explicit_handoff_acked = _read_verified_handoff_ack(handoff_ack_file, handoff_ack_token)
+                    is_builtin_runner = (
+                        proc_runner is None
+                        and bool(eff_runner_cmd)
+                        and _is_default_bounty_runner_cmd(eff_runner_cmd, agent_lens_home=home_dir)
+                    )
+                    post_attempt_tree_sha = capture_worktree_tree_sha(wt_info.worktree_path)[0]
+                    pre_sha_norm = str(pre_attempt_tree_sha or "").strip().lower()
+                    post_sha_norm = str(post_attempt_tree_sha or "").strip().lower()
+                    attempt_changed_worktree = bool(
+                        _GIT_SHA_40_RE.fullmatch(pre_sha_norm)
+                        and _GIT_SHA_40_RE.fullmatch(post_sha_norm)
+                        and post_sha_norm != pre_sha_norm
+                    )
+                    out_s = (runner_res.stdout or "").strip()
+                    err_s = (runner_res.stderr or "").strip()
+                    combined_io = f"{out_s}\n{err_s}"
+                    clean_zero_exit = (runner_res.exit_code == 0 and not runner_res.timed_out)
+                    classified_stage = (
+                        _classify_runner_failure(
+                            runner_res,
+                            eff_runner_cmd=eff_runner_cmd,
+                            eff_idle_timeout=eff_idle,
+                            eff_max_timeout=eff_max,
+                        )[0]
+                        if not clean_zero_exit
+                        else ""
+                    )
+                    has_rejected_launch_err = bool(
+                        classified_stage in ("runner_config", "runner_aborted")
+                        or (not runner_res.timed_out and runner_res.exit_code in (2, 126, 127))
+                        or (
+                            _STRICT_PREEXEC_ERR_RE.search(combined_io)
+                            if clean_zero_exit
+                            else _CLI_USAGE_OR_LAUNCH_ERR_RE.search(combined_io)
+                        )
+                    )
+                    has_meaningful_cli_output = bool(out_s) and not has_rejected_launch_err
+                    if is_builtin_runner:
+                        # Production scripts/bounty_runner.sh emits zero bytes to stdout and never exits 0 on pre-exec failure.
+                        # Require BOTH verified receipt AND direct CLI execution proof (clean exit 0 or meaningful CLI stdout) —
+                        # never commit on silent timeouts, filesystem-only circuit-breaker trips, ambient heartbeats, or SHA drift.
+                        startup_succeeded = bool(
+                            not os_sb_unavail
+                            and eff_runner_cmd
+                            and explicit_handoff_acked
+                            and not has_rejected_launch_err
+                            and (
+                                clean_zero_exit
+                                or has_meaningful_cli_output
+                            )
+                        )
+                    else:
+                        startup_succeeded = bool(
+                            not os_sb_unavail
+                            and eff_runner_cmd
+                            and not has_rejected_launch_err
+                            and (
+                                clean_zero_exit
+                                or has_meaningful_cli_output
+                                or (not runner_res.timed_out and attempt_changed_worktree)
+                            )
+                        )
+                if startup_succeeded:
+                    _commit_resume_handoff()
 
             if active_run.stop_mode == "circuit_breaker" and active_run.tripped_verdict is not None:
                 return _trip_cb(active_run.tripped_verdict, strike, runner_res.stdout, runner_res.stderr)
@@ -1428,7 +1756,7 @@ def run_bounty_file(
                 _renew("gate")
                 _fenced(phase="gate", heartbeat_at=utc_now_iso(), heartbeat_source="gate", summary_line=f"Attempt {strike + 1}/{spec.max_strikes} · Running gate")
                 clean_ignored_worktree_artifacts(wt_info.worktree_path, protected_paths=effective_protected)
-                if report_file.is_file():
+                if report_file.is_file() and not report_file.is_symlink():
                     report_file.unlink()
                 gres = _run_step(gate_cmd, wt_info.worktree_path, {**base_env, "GATE_BASE_REF": resolve_gate_base_ref(wt_info.worktree_path, wt_info.base_commit)}, eff_gate_timeout, stdout_path=g_out_log, stderr_path=g_err_log, idle_timeout_sec=eff_gate_timeout, max_timeout_sec=eff_gate_timeout, on_heartbeat=_make_hb("gate", "Gate running", strike))
                 if _is_bounty_cancelled(ledger, repo_hash, spec.id, active_run):
@@ -1446,11 +1774,12 @@ def run_bounty_file(
                 return _purged_result(ledger, repo_hash, spec.id)
 
             diag_txt = _build_diagnostics_text(bounty_id=spec.id, strike=strike, max_strikes=spec.max_strikes, stage=actual_stage, exit_code=gate_ec, reason=gate_reason, gate_cmd=exec_gcmd, gate_stdout=gate_out, gate_stderr=gate_err, runner_exit_code=runner_res.exit_code, runner_stderr=runner_res.stderr)
-            diagnostics_file.write_text(diag_txt, encoding="utf-8")
+            skip_wt_art = bool(sym_esc or actual_stage == "sandbox_symlink_escape")
+            _try_safe_write_worktree_artifact(wt_info.worktree_path, "gate_diagnostics.txt", diag_txt, skip=skip_wt_art)
             now_iso = utc_now_iso()
             report_dict = GateReport(spec.id, strike, actual_stage, gate_passed, gate_ec, gate_reason, exec_gcmd, gate_dur, diag_txt, now_iso).to_dict()
             report_json = json.dumps(report_dict, ensure_ascii=False, indent=2)
-            report_file.write_text(report_json + "\n", encoding="utf-8")
+            _try_safe_write_worktree_artifact(wt_info.worktree_path, "last_gate_report.json", report_json + "\n", skip=skip_wt_art)
 
             comb_out = _clip_tail(f"=== runner (exit {runner_res.exit_code}) ===\n{runner_res.stdout}\n=== gate ({actual_stage}, exit {gate_ec}) ===\n{gate_out}", _MAX_LOG_CHARS)
             comb_err = _clip_tail(f"{runner_res.stderr}\n{gate_err}".strip(), _MAX_LOG_CHARS)
@@ -1495,7 +1824,7 @@ def run_bounty_file(
                     ets = utc_now_iso()
                     report_dict = GateReport(spec.id, strike, actual_stage, False, 1, gate_reason, exec_gcmd, gate_dur, gate_reason, ets).to_dict()
                     report_json = json.dumps(report_dict, ensure_ascii=False, indent=2)
-                    report_file.write_text(report_json + "\n", encoding="utf-8")
+                    _try_safe_write_worktree_artifact(wt_info.worktree_path, "last_gate_report.json", report_json + "\n")
                     ee = _build_strike_transcript_entry(attempt_id=f"strike-{strike}-empty", strike=strike, max_strikes=spec.max_strikes, kind="strike", status="failed", retryable=retryable, timeout_kind=None, resume_strategy=resume_strategy, prompt_summary=p_sum, runner_exit_code=runner_res.exit_code, runner_duration_ms=runner_res.duration_ms, gate_stage=actual_stage, gate_passed=False, gate_exit_code=1, gate_duration_ms=gate_dur, verdict_reason=gate_reason, started_at=strike_started_iso, completed_at=ets, runner_stdout=runner_res.stdout, runner_stderr=gate_reason)
                     ledger.record_gate_run(repo_hash=repo_hash, bounty_id=spec.id, strike=strike, stage=actual_stage, command=exec_gcmd, exit_code=1, passed=False, reason=gate_reason, duration_ms=gate_dur, diagnostics=gate_reason, raw_stdout=comb_out, raw_stderr=gate_reason, stack_trace="", transcript=f"[attempt {strike + 1}/{spec.max_strikes}] empty_diff -> fail", report_json=report_json, created_at=ets, started_at=strike_started_iso, runner_exit_code=runner_res.exit_code, runner_duration_ms=runner_res.duration_ms, timeout_kind="", retryable=retryable, runner_stdout=_clip_tail(runner_res.stdout, _MAX_LOG_CHARS), runner_stderr=_clip_tail(runner_res.stderr, _MAX_LOG_CHARS), gate_stdout=_clip_tail(gate_out, _MAX_LOG_CHARS), gate_stderr=gate_reason, log_paths_json=log_paths_json, transcript_entry_json=json.dumps(ee, ensure_ascii=False))
 
@@ -1528,7 +1857,11 @@ def run_bounty_file(
                         return ab
                     updated = _fenced(status="GATE_BLOCKED", strikes=next_strike, last_gate_report_json=report_json, summary_line=safe_reason, owner_pid=None, active_pgid=None, phase="", stop_reason=stop_r or (actual_stage if not retryable else "max_strikes_exhausted"), ready_at=bts, updated_at=bts)
                 propagate_upstream_failure(ledger, repo_hash, spec.id, failed_status="GATE_BLOCKED", stage=actual_stage, reason=safe_reason)
-                hres = _write_worktree_handoff(resolved_repo=resolved_repo, worktree_path=wt_info.worktree_path, row=updated, effective_protected=effective_protected, last_report=report_dict, diagnostics_text=diag_txt, gemini_dir=gemini_dir)
+                hres = (
+                    {}
+                    if skip_wt_art
+                    else _write_worktree_handoff(resolved_repo=resolved_repo, worktree_path=wt_info.worktree_path, row=updated, effective_protected=effective_protected, last_report=report_dict, diagnostics_text=diag_txt, gemini_dir=gemini_dir)
+                )
                 if hres.get("sessionId") and not updated.get("session_id"):
                     try:
                         _fenced(session_id=str(hres["sessionId"]))
@@ -1592,6 +1925,12 @@ def run_bounty_file(
             _LOGGER.debug("Skipping interrupted state write for fenced bounty %s", spec.id)
         raise
     finally:
+        if trusted_steering_file is not None:
+            try:
+                if trusted_steering_file.is_file() and not trusted_steering_file.is_symlink():
+                    trusted_steering_file.unlink()
+            except OSError as exc:
+                _LOGGER.debug("Could not unlink trusted steering file %s: %s", trusted_steering_file, exc)
         if lease_handle is not None:
             release_lease(ledger, lease_handle, clear_active_fields=True)
         _finish_active_run(repo_hash, spec.id, active_run)
@@ -1622,6 +1961,8 @@ def create_and_run_bounty(
         raise BountyParseError("objective must be a non-empty string.")
     if isinstance(max_strikes, bool) or not isinstance(max_strikes, int) or max_strikes < 1 or max_strikes > MAX_BOUNTY_STRIKES:
         raise BountyParseError(f"maxStrikes must be an integer between 1 and {MAX_BOUNTY_STRIKES}.")
+    if not isinstance(auto_merge, bool):
+        raise BountyError("invalid_boolean_field", "Field 'autoMerge' must be a JSON boolean (true or false).", status_code=400)
     clean_launch = str(launch_mode or "background").strip() or "background"
     if clean_launch not in ("background", "open_app"):
         raise BountyParseError(f"launchMode must be 'background' or 'open_app', got {launch_mode!r}.")
@@ -1725,12 +2066,19 @@ def create_and_run_bounty(
 
 def _build_resume_diagnostics_context(worktree_path: pathlib.Path, row: Mapping[str, Any]) -> str:
     parts: List[str] = []
-    if (df := worktree_path / ".gate_artifacts" / "gate_diagnostics.txt").is_file():
-        try:
+    df = worktree_path / ".gate_artifacts" / "gate_diagnostics.txt"
+    try:
+        wt_real = os.path.realpath(str(worktree_path)).rstrip(os.sep)
+        if (
+            not (worktree_path / ".gate_artifacts").is_symlink()
+            and not df.is_symlink()
+            and df.is_file()
+            and os.path.realpath(str(df)).startswith(wt_real + os.sep)
+        ):
             if (rd := df.read_text(encoding="utf-8", errors="replace").strip()):
                 parts.append(_clip_tail(rd, 2500))
-        except OSError as exc:
-            _LOGGER.debug("Skipping unreadable diagnostics %s: %s", df, exc)
+    except OSError as exc:
+        _LOGGER.debug("Skipping unreadable diagnostics %s: %s", df, exc)
     if not parts and isinstance(rr := row.get("last_gate_report_json"), str) and rr.strip():
         try:
             if isinstance(p := json.loads(rr), dict):
@@ -1746,6 +2094,93 @@ def _build_resume_diagnostics_context(worktree_path: pathlib.Path, row: Mapping[
     return "\n\n".join(parts).strip()
 
 
+def _assert_expected_bounty_revision(
+    ledger: Any,
+    repo_hash: str,
+    row: Mapping[str, Any],
+    expected_revision: Optional[str],
+    *,
+    expected_attention_id: Optional[str] = None,
+) -> None:
+    clean_aid = str(expected_attention_id or "").strip()
+    if not expected_revision and not clean_aid:
+        return
+    bid = str(row.get("id") or "")
+    row_rev = compute_bounty_row_revision(repo_hash, row)
+    with ledger._connect() as conn:
+        open_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT attention_id, rule_id, evidence_json FROM attention_items WHERE repo_hash = ? AND bounty_id = ? AND status = 'open'",
+                (repo_hash, bid),
+            ).fetchall()
+        ]
+    if clean_aid:
+        if not str(expected_revision or "").strip():
+            raise InvalidStateError(
+                "reviewed_state_required",
+                f"Action targeting attention item '{clean_aid}' for bounty '{bid}' requires expectedRevision.",
+                extra={"id": bid, "attentionId": clean_aid, "currentRevision": row_rev},
+            )
+        if clean_aid.startswith("live-"):
+            if clean_aid != f"live-{bid}":
+                raise InvalidStateError(
+                    "attention_item_not_found",
+                    f"Synthetic attention item '{clean_aid}' does not match bounty '{bid}'.",
+                    extra={"id": bid, "attentionId": clean_aid, "currentRevision": row_rev},
+                )
+            if open_rows:
+                raise InvalidStateError(
+                    "attention_item_superseded",
+                    f"Bounty '{bid}' has active open incident(s); refresh and act on the active attention item.",
+                    extra={"id": bid, "attentionId": clean_aid, "currentRevision": row_rev},
+                )
+            expected_exact_rev = compute_attention_revision(
+                repo_hash,
+                row,
+                attention_id=clean_aid,
+                rule_id=str(row.get("stop_reason") or ""),
+            )
+            valid_revs = {expected_exact_rev}
+        else:
+            matched = next((r for r in open_rows if str(r["attention_id"]) == clean_aid), None)
+            if matched is None:
+                raise InvalidStateError(
+                    "attention_item_not_found",
+                    f"Attention item '{clean_aid}' is no longer open for bounty '{bid}'.",
+                    extra={"id": bid, "attentionId": clean_aid, "currentRevision": row_rev},
+                )
+            expected_exact_rev = compute_attention_revision(
+                repo_hash,
+                row,
+                attention_id=clean_aid,
+                rule_id=str(matched.get("rule_id") or ""),
+                evidence_json=str(matched.get("evidence_json") or ""),
+            )
+            valid_revs = {expected_exact_rev}
+    else:
+        valid_revs = {
+            row_rev,
+            compute_attention_revision(repo_hash, row, attention_id=f"live-{bid}", rule_id=str(row.get("stop_reason") or "")),
+        }
+        for ar in open_rows:
+            valid_revs.add(
+                compute_attention_revision(
+                    repo_hash,
+                    row,
+                    attention_id=str(ar["attention_id"]),
+                    rule_id=str(ar.get("rule_id") or ""),
+                    evidence_json=str(ar.get("evidence_json") or ""),
+                )
+            )
+    if expected_revision and str(expected_revision).strip() not in valid_revs:
+        raise InvalidStateError(
+            "revision_conflict",
+            f"Bounty '{bid}' changed since review; refresh and try again.",
+            extra={"id": bid, "currentRevision": row_rev},
+        )
+
+
 def resume_bounty(
     repo_root: pathlib.Path, bounty_id: str, *, execution_backend: str = "auto",
     additional_strikes: Optional[int] = None, idle_timeout_sec: Optional[int] = None,
@@ -1756,10 +2191,16 @@ def resume_bounty(
     runner_cmd: Optional[str] = None, proc_runner: Optional[ProcessGroupRunner] = None,
     desktop_poll_interval_sec: float = 1.0, desktop_startup_grace_sec: Optional[float] = None,
     desktop_settle_delay_sec: float = 0.3, gemini_dir: Optional[pathlib.Path] = None,
+    expected_status: Optional[str] = None, expected_revision: Optional[str] = None,
+    expected_checkpoint_id: Optional[int] = None, expected_attention_id: Optional[str] = None,
+    _close_attention_ids: Optional[Sequence[str]] = None,
+    _close_attention_status: str = "retried",
+    _close_attention_disposition: str = "resume",
 ) -> Dict[str, Any]:
     clean_id, resolved_repo = sanitize_bounty_id(bounty_id), resolve_repo_root(repo_root)
     repo_hash, home_dir = compute_repo_hash(resolved_repo), resolve_agent_lens_home(agent_lens_home)
     ledger = BountyLedger(home_dir)
+    validated_note = validate_steering_note(steering_note, allow_empty=True)
 
     if additional_strikes is not None and (isinstance(additional_strikes, bool) or not isinstance(additional_strikes, int) or additional_strikes < 1 or additional_strikes > MAX_BOUNTY_STRIKES):
         raise BountyParseError(f"additionalStrikes must be an integer between 1 and {MAX_BOUNTY_STRIKES}.")
@@ -1773,7 +2214,18 @@ def resume_bounty(
         if (row := ledger.get_bounty(repo_hash, clean_id)) is None:
             raise BountyNotFoundError(clean_id)
         cur_st = str(row.get("status") or "")
-        resumable = ("GATE_BLOCKED", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE") if (allow_reopen or str(steering_note or "").strip() or annotation_ids) else ("GATE_BLOCKED", "PAUSED")
+        if expected_status and cur_st != expected_status:
+            raise InvalidStateError(
+                "bounty_state_changed",
+                f"Bounty '{clean_id}' is now '{cur_st}', expected '{expected_status}'.",
+                extra={"id": clean_id, "status": cur_st, "expectedStatus": expected_status},
+            )
+        _assert_expected_bounty_revision(ledger, repo_hash, row, expected_revision, expected_attention_id=expected_attention_id)
+        resumable = (
+            (expected_status,)
+            if expected_status
+            else (("GATE_BLOCKED", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE") if (allow_reopen or validated_note or annotation_ids) else ("GATE_BLOCKED", "PAUSED"))
+        )
         if cur_st not in resumable:
             raise InvalidStateError("bounty_not_blocked", f"Bounty '{clean_id}' cannot be resumed from status '{cur_st}'.", extra={"id": clean_id, "status": cur_st})
 
@@ -1809,30 +2261,66 @@ def resume_bounty(
         eff_max = eff_max_ov if eff_max_ov is not None else parsed_spec.max_timeout_sec
         resume_spec = dataclasses.replace(parsed_spec, max_strikes=new_max_s, idle_timeout_sec=eff_idle, max_timeout_sec=eff_max, execution_backend=resolved_backend, isolation_mode=isolation_mode or parsed_spec.isolation_mode)
 
+        lcp = get_latest_checkpoint(ledger, repo_hash, clean_id)
+        if expected_checkpoint_id is not None:
+            if lcp is None or int(lcp["checkpointId"]) != int(expected_checkpoint_id) or lcp.get("resumedAt"):
+                raise InvalidStateError(
+                    "checkpoint_already_resumed",
+                    f"Checkpoint {expected_checkpoint_id} is no longer unresumed; refresh before resuming.",
+                    extra={"id": clean_id, "checkpointId": int(expected_checkpoint_id)},
+                )
+        eff_steering = validated_note
+        if not eff_steering and lcp is not None and not lcp.get("resumedAt") and str(lcp.get("steeringNote") or "").strip():
+            eff_steering = str(lcp["steeringNote"]).strip()
+
         resume_ctx = ""
+        human_steering_ctx = ""
+        ann_fb = ""
         if wt_path is not None:
-            lcp = get_latest_checkpoint(ledger, repo_hash, clean_id)
             ann_fb = collect_and_inject_annotations(ledger, repo_hash, clean_id, next_strike=start_strike, annotation_ids=annotation_ids, worktree_path=wt_path)[1] if (include_open_annotations or annotation_ids) else ""
-            resume_ctx, _ = build_seamless_resume_context(wt_path, lcp, steering_note=steering_note, gate_diagnostics=_build_resume_diagnostics_context(wt_path, row), annotation_feedback=ann_fb)
-            if resume_ctx:
-                df = wt_path / ".gate_artifacts" / "gate_diagnostics.txt"
-                df.parent.mkdir(parents=True, exist_ok=True)
-                df.write_text(resume_ctx + "\n", encoding="utf-8")
-            if lcp is not None:
-                mark_checkpoint_resumed(ledger, repo_hash, clean_id, checkpoint_id=int(lcp["checkpointId"]), steering_note=steering_note)
-        elif steering_note.strip():
-            resume_ctx = f"Human steering note:\n{steering_note.strip()}"
+            resume_ctx, _ = build_seamless_resume_context(wt_path, lcp, steering_note=eff_steering, gate_diagnostics=_build_resume_diagnostics_context(wt_path, row), annotation_feedback=ann_fb)
+        elif eff_steering or lcp is not None:
+            resume_ctx, _ = build_seamless_resume_context(None, lcp, steering_note=eff_steering)
+        # Engine-owned trusted steering channel contains ONLY human instructions & DB annotations (zero worktree diagnostics!)
+        trusted_parts: List[str] = []
+        if eff_steering:
+            trusted_parts.append("## Human Steering Instructions\n" + eff_steering)
+        if ann_fb:
+            trusted_parts.append(ann_fb)
+        human_steering_ctx = "\n\n".join(trusted_parts).strip()
 
-        merged_ack: Dict[str, Any] = {"rules": [], "paths": []}
+        persisted_ack: Dict[str, Any] = {}
         try:
-            if isinstance(oa := json.loads(str(row.get("risk_ack_json") or "{}")), dict):
-                merged_ack = {"rules": list(oa.get("rules") or ()), "paths": list(oa.get("paths") or ())}
+            if isinstance(oa := json.loads(str(row.get("risk_ack_json") or "{}")), dict) and oa.get("persist") is True:
+                persisted_ack = {
+                    "rules": list(oa.get("rules") or ()),
+                    "paths": list(oa.get("paths") or ()),
+                    "signatures": list(oa.get("signatures") or ()),
+                    "deletedFiles": list(oa.get("deletedFiles") or ()),
+                    "persist": True,
+                }
         except (ValueError, TypeError):
-            merged_ack = {"rules": [], "paths": []}
-        if risk_ack:
-            merged_ack = {"rules": sorted(set(merged_ack["rules"]) | set(risk_ack.get("rules") or ())), "paths": sorted(set(merged_ack["paths"]) | set(risk_ack.get("paths") or ()))}
+            persisted_ack = {}
+        ephemeral_ack: Dict[str, Any] = {}
+        if isinstance(risk_ack, dict):
+            if risk_ack.get("persist") is True:
+                persisted_ack = {
+                    "rules": sorted(set(persisted_ack.get("rules") or ()) | set(risk_ack.get("rules") or ())),
+                    "paths": sorted(set(persisted_ack.get("paths") or ()) | set(risk_ack.get("paths") or ())),
+                    "signatures": sorted(set(persisted_ack.get("signatures") or ()) | set(risk_ack.get("signatures") or ())),
+                    "deletedFiles": sorted(set(persisted_ack.get("deletedFiles") or ()) | set(risk_ack.get("deletedFiles") or ())),
+                    "persist": True,
+                }
+            else:
+                ephemeral_ack = {
+                    "rules": sorted(set(risk_ack.get("rules") or ())),
+                    "paths": sorted(set(risk_ack.get("paths") or ())),
+                    "signatures": sorted(set(risk_ack.get("signatures") or ())),
+                    "deletedFiles": sorted(set(risk_ack.get("deletedFiles") or ())),
+                    "oneShot": True,
+                    "persist": False,
+                }
 
-        close_attention_items_for_bounty(ledger, repo_hash, clean_id, status="retried", disposition="resume")
         now_r = utc_now_iso()
         updated_row = ledger.update_bounty_if_status(
             repo_hash, clean_id, expected_statuses=resumable, status="RUNNING", strikes=start_strike, max_strikes=new_max_s,
@@ -1840,26 +2328,32 @@ def resume_bounty(
             stop_reason="", stdout_bytes=0, stderr_bytes=0,
             idle_timeout_sec=eff_idle if eff_idle is not None else DEFAULT_IDLE_TIMEOUT_SEC,
             max_timeout_sec=eff_max if eff_max is not None else DEFAULT_MAX_TIMEOUT_SEC,
-            execution_backend=resolved_backend, risk_ack_json=json.dumps(merged_ack, ensure_ascii=False),
+            execution_backend=resolved_backend, risk_ack_json=json.dumps(persisted_ack, ensure_ascii=False),
             summary_line=f"Resuming attempt {min(start_strike + 1, max(1, new_max_s))}/{new_max_s}", updated_at=now_r,
         )
         if updated_row is None:
             raise InvalidStateError("bounty_state_changed", f"Bounty '{clean_id}' changed state before resume could start.", extra={"id": clean_id})
+
+        pending_cp_id = int(lcp["checkpointId"]) if (lcp is not None and not lcp.get("resumedAt")) else None
         active_run = _register_active_run(repo_hash, clean_id)
         resume_wt = {"worktree_path": str(wt_path), "branch_name": str(row.get("branch_name") or ""), "base_commit": str(row.get("base_commit") or "")} if wt_path else None
 
+    effective_run_ack = ephemeral_ack or (persisted_ack if persisted_ack else None)
     run_call = lambda: run_bounty_file(
         resolved_repo, bounty_path, agent_lens_home=home_dir, runner_cmd=runner_cmd, proc_runner=proc_runner,
         idle_timeout_sec=eff_idle, max_timeout_sec=eff_max, execution_backend=resolved_backend,
         desktop_poll_interval_sec=desktop_poll_interval_sec, desktop_startup_grace_sec=desktop_startup_grace_sec,
         desktop_settle_delay_sec=desktop_settle_delay_sec, gemini_dir=gemini_dir, _pre_registered=True,
         _active_run=active_run, _resume_worktree=resume_wt, _start_strike=start_strike, _resume_max_strikes=new_max_s,
-        _resume_context=resume_ctx or None, _spec_override=resume_spec, _risk_ack=merged_ack, isolation_mode=isolation_mode,
+        _resume_context=resume_ctx or None, _human_steering_context=human_steering_ctx or None, _spec_override=resume_spec, _risk_ack=effective_run_ack, isolation_mode=isolation_mode,
+        _consume_checkpoint_id=pending_cp_id, _consume_steering_note=eff_steering,
+        _close_attention_on_launch=True, _close_attention_ids=_close_attention_ids,
+        _close_attention_status=_close_attention_status, _close_attention_disposition=_close_attention_disposition,
     )
     if run_sync:
         return run_call()
     _spawn_bounty_worker(ledger=ledger, repo_root=resolved_repo, repo_hash=repo_hash, home_dir=home_dir, bounty_id=clean_id, active_run=active_run, thread_name=f"bounty-resume-{clean_id}", extra_paths=(str(home_dir), str(resolved_repo), str(wt_path)), run_fn=run_call)
-    return {"ok": True, "bounty": ledger.to_public_card(updated_row), "metrics": ledger.compute_metrics(repo_hash)}
+    return {"ok": True, "deferredAttentionClose": True, "bounty": ledger.to_public_card(updated_row), "metrics": ledger.compute_metrics(repo_hash)}
 
 def _resolve_effective_protected_paths(resolved_repo: pathlib.Path, bounty_file_str: str = "") -> Tuple[str, ...]:
     try:
@@ -1912,6 +2406,7 @@ def merge_bounty(
     repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: Optional[pathlib.Path] = None,
     gate_timeout_sec: Optional[float] = None, runner_cmd: Optional[str] = None,
     proc_runner: Optional[ProcessGroupRunner] = None, schedule_downstream_sync: bool = False,
+    expected_revision: Optional[str] = None, expected_attention_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     resolved_repo, home_dir, clean_id = resolve_repo_root(repo_root), resolve_agent_lens_home(agent_lens_home), sanitize_bounty_id(bounty_id)
     repo_hash, ledger = compute_repo_hash(resolved_repo), BountyLedger(home_dir)
@@ -1919,13 +2414,28 @@ def merge_bounty(
 
     tmp_wt: Optional[pathlib.Path] = None
     tmp_branch = repo_head = rebased_commit = deliver_gate_cmd = bounty_file_str = ""
+    orig_head_c = orig_wt_str = orig_branch_name = orig_updated_at = effective_expected_rev = ""
+    orig_open_attn_sig: Tuple[Tuple[str, str, str], ...] = ()
     effective_protected: Tuple[str, ...] = ()
     recorded_strikes, recorded_max_strikes = 0, 2
     fast_res: Optional[Dict[str, Any]] = None
 
+    def _open_attn_snapshot() -> Tuple[Tuple[str, str, str], ...]:
+        with ledger._connect() as conn:
+            return tuple(
+                (str(r["attention_id"]), str(r["rule_id"] or ""), str(r["evidence_json"] or ""))
+                for r in conn.execute(
+                    "SELECT attention_id, rule_id, evidence_json FROM attention_items "
+                    "WHERE repo_hash = ? AND bounty_id = ? AND status = 'open' ORDER BY attention_id ASC",
+                    (repo_hash, clean_id),
+                ).fetchall()
+            )
+
     with repo_transition_lock(home_dir, repo_hash):
         if (row := ledger.get_bounty(repo_hash, clean_id)) is None:
             raise BountyNotFoundError(clean_id)
+        _assert_expected_bounty_revision(ledger, repo_hash, row, expected_revision, expected_attention_id=expected_attention_id)
+        orig_open_attn_sig = _open_attn_snapshot()
         if row["mode"] == "explore":
             raise ExploreMergeForbiddenError(clean_id)
         if row["status"] != "READY_TO_MERGE":
@@ -1937,6 +2447,9 @@ def merge_bounty(
         deliver_gate_cmd = spec.oracle_cmd if (spec and spec.oracle_cmd) else manifest.merge_gate_cmd
         recorded_strikes, recorded_max_strikes = int(row.get("strikes") or 0), int(row.get("max_strikes") or 2)
         wt_path, branch_name, head_c, base_c = pathlib.Path(row["worktree_path"]), str(row["branch_name"]), str(row["head_commit"]), str(row["base_commit"])
+        orig_head_c, orig_wt_str, orig_branch_name = head_c, str(row["worktree_path"]), branch_name
+        orig_updated_at = str(row.get("updated_at") or "")
+        effective_expected_rev = str(expected_revision or "").strip() or compute_bounty_row_revision(repo_hash, row)
         repo_head = _run_git(resolved_repo, ["rev-parse", "HEAD"], check=True).stdout.strip()
         if not head_c or head_c == base_c:
             raise BountyError("nothing_to_merge", "Bounty worktree has no commit changes to merge.", status_code=409)
@@ -1973,7 +2486,7 @@ def merge_bounty(
                 if (rsym := verify_no_escaping_symlinks(tmp_wt, protected_paths=effective_protected, repo_root=resolved_repo)):
                     raise BountyError("sandbox_symlink_escape", f"Rebased commit contains escaping symlinks: {', '.join(rsym[:4])}", status_code=409, extra={"violations": rsym[:10]})
                 _link_repo_node_modules(resolved_repo, tmp_wt)
-                (tmp_wt / ".gate_artifacts").mkdir(parents=True, exist_ok=True)
+                _ensure_safe_worktree_artifacts_dir(tmp_wt, create_logs=False)
                 clean_ignored_worktree_artifacts(tmp_wt, protected_paths=effective_protected)
                 if effective_protected:
                     lock_protected_paths(tmp_wt, effective_protected)
@@ -1988,8 +2501,7 @@ def merge_bounty(
 
     assert tmp_wt is not None
     try:
-        art = tmp_wt / ".gate_artifacts"
-        art.mkdir(parents=True, exist_ok=True)
+        art = _ensure_safe_worktree_artifacts_dir(tmp_wt, create_logs=False)
         genv = {
             **_clean_git_env(), "BOUNTY_FILE": bounty_file_str, "BOUNTY_ID": clean_id, "BOUNTY_MODE": "deliver",
             "BOUNTY_STRIKE": str(recorded_strikes), "GATE_DIAGNOSTICS_FILE": str(art / "gate_diagnostics.txt"),
@@ -2021,6 +2533,20 @@ def merge_bounty(
                 raise BountyNotFoundError(clean_id)
             if rnow["status"] != "READY_TO_MERGE":
                 raise InvalidStateError("bounty_not_ready_to_merge", f"Bounty '{clean_id}' transitioned to {rnow['status']} before merge commit finalized.", extra={"status": rnow["status"]})
+            if (
+                str(rnow.get("head_commit") or "") != orig_head_c
+                or str(rnow.get("worktree_path") or "") != orig_wt_str
+                or str(rnow.get("branch_name") or "") != orig_branch_name
+                or int(rnow.get("strikes") or 0) != recorded_strikes
+                or str(rnow.get("updated_at") or "") != orig_updated_at
+                or _open_attn_snapshot() != orig_open_attn_sig
+            ):
+                raise InvalidStateError(
+                    "revision_conflict",
+                    f"Bounty '{clean_id}' changed while merge re-verification was running; refresh and retry Merge.",
+                    extra={"id": clean_id, "headCommit": str(rnow.get("head_commit") or ""), "expectedHeadCommit": orig_head_c},
+                )
+            _assert_expected_bounty_revision(ledger, repo_hash, rnow, effective_expected_rev, expected_attention_id=expected_attention_id)
             if _run_git(resolved_repo, ["rev-parse", "HEAD"], check=True).stdout.strip() != repo_head:
                 raise BountyError("merge_head_moved", "Target repository HEAD advanced during merge re-verification; please retry Merge.", status_code=409)
             merge_sha = merge_worktree_to_repo(repo_root=resolved_repo, worktree_path=pathlib.Path(rnow["worktree_path"]), branch_name=str(rnow["branch_name"]), head_commit=rebased_commit, base_commit=repo_head, protected_paths=effective_protected, agent_lens_home=home_dir, repo_hash=repo_hash, bounty_id=clean_id)
@@ -2039,13 +2565,28 @@ def merge_bounty(
             purge_worktree(repo_root=resolved_repo, worktree_path=tmp_wt, branch_name=tmp_branch, protected_paths=effective_protected)
 
 
-def purge_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+def purge_bounty(
+    repo_root: pathlib.Path,
+    bounty_id: str,
+    *,
+    agent_lens_home: Optional[pathlib.Path] = None,
+    expected_statuses: Optional[Sequence[str]] = None,
+    expected_revision: Optional[str] = None,
+    expected_attention_id: Optional[str] = None,
+) -> Dict[str, Any]:
     resolved_repo, home_dir, clean_id = resolve_repo_root(repo_root), resolve_agent_lens_home(agent_lens_home), sanitize_bounty_id(bounty_id)
     repo_hash, ledger = compute_repo_hash(resolved_repo), BountyLedger(home_dir)
 
     with repo_transition_lock(home_dir, repo_hash):
         if (row := ledger.get_bounty(repo_hash, clean_id)) is None:
             raise BountyNotFoundError(clean_id)
+        if expected_statuses is not None and str(row["status"]) not in set(expected_statuses):
+            raise InvalidStateError(
+                "bounty_state_changed",
+                f"Bounty '{clean_id}' is now '{row['status']}', expected one of {list(expected_statuses)}.",
+                extra={"id": clean_id, "status": row["status"]},
+            )
+        _assert_expected_bounty_revision(ledger, repo_hash, row, expected_revision, expected_attention_id=expected_attention_id)
         if row["status"] in ("MERGED", "REVERTED"):
             raise InvalidStateError("cannot_purge_merged_bounty", f"Bounty '{clean_id}' is already {row['status']}; use Revert instead.", extra={"status": row["status"]})
         rec_pgid, rec_owner = row.get("active_pgid"), row.get("owner_pid")
@@ -2053,18 +2594,19 @@ def purge_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: Op
             updated = row
         else:
             now_iso = utc_now_iso()
+            allowed_for_purge = tuple(expected_statuses) if expected_statuses is not None else ("PENDING", "RUNNING", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE", "GATE_BLOCKED")
             updated = ledger.update_bounty_if_status(
-                repo_hash, clean_id, expected_statuses=("PENDING", "RUNNING", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE", "GATE_BLOCKED"),
+                repo_hash, clean_id, expected_statuses=allowed_for_purge,
                 status="PURGED", owner_pid=None, active_pgid=None, decided_at=row.get("decided_at") or now_iso,
                 summary_line="Purged worktree", updated_at=now_iso, **({"ready_at": now_iso} if not row.get("ready_at") else {}),
             )
             if updated is None:
                 ref = ledger.get_bounty(repo_hash, clean_id)
-                if ref is not None and ref["status"] == "PURGED":
+                if ref is not None and ref["status"] == "PURGED" and expected_statuses is None:
                     updated = ref
                 else:
                     cs = str((ref or {}).get("status") or "UNKNOWN")
-                    raise InvalidStateError("cannot_purge_merged_bounty", f"Bounty '{clean_id}' is already {cs}; use Revert instead.", extra={"status": cs})
+                    raise InvalidStateError("bounty_state_changed" if expected_statuses is not None else "cannot_purge_merged_bounty", f"Bounty '{clean_id}' is now {cs}.", extra={"status": cs})
 
     if (arun := _get_active_run(repo_hash, clean_id)) is not None:
         arun.cancel_event.set()
@@ -2153,6 +2695,14 @@ def archive_impossible_bounty(repo_root: pathlib.Path, bounty_id: str, *, cleanu
             raise BountyNotFoundError(clean_id)
         if row["status"] != "GATE_BLOCKED":
             raise InvalidStateError("bounty_not_gate_blocked", f"Only GATE_BLOCKED bounties can be archived to IMPOSSIBLE.md (current: {row['status']}).", extra={"status": row["status"]})
+        if bool(row.get("impossible_archived")):
+            return {
+                "ok": True,
+                "bounty": ledger.to_public_card(row),
+                "impossiblePath": str(resolved_repo / "IMPOSSIBLE.md"),
+                "alreadyArchived": True,
+                "metrics": ledger.compute_metrics(repo_hash),
+            }
         last_rep, invs = {}, []
         try:
             if isinstance(p := json.loads(str(row.get("last_gate_report_json") or "{}")), dict):
@@ -2204,7 +2754,7 @@ def open_bounty_in_antigravity(repo_root: pathlib.Path, bounty_id: str, *, app_n
             raise InvalidStateError("worktree_missing", f"Isolated worktree for bounty '{clean_id}' is no longer present on disk.", extra={"status": row["status"]})
         _ensure_worktree_git_excludes(wt_path)
         _link_repo_node_modules(resolved_repo, wt_path)
-        (wt_path / ".gate_artifacts").mkdir(parents=True, exist_ok=True)
+        _ensure_safe_worktree_artifacts_dir(wt_path, create_logs=False)
         bc = str(row.get("base_commit") or "").strip()
         if bc:
             restore_legacy_injected_hooks(wt_path, bc)
@@ -2275,7 +2825,7 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
         gstage, gcmd = ("oracle", spec.oracle_cmd) if (spec and spec.oracle_cmd) else (("spike_smoke", manifest.spike_smoke_cmd) if mode == "explore" else ("merge_gate", manifest.merge_gate_cmd))
         _ensure_worktree_git_excludes(wt_path)
         _link_repo_node_modules(resolved_repo, wt_path)
-        (wt_path / ".gate_artifacts").mkdir(parents=True, exist_ok=True)
+        _ensure_safe_worktree_artifacts_dir(wt_path, create_logs=False)
         restore_legacy_injected_hooks(wt_path, base_c)
         if mode == "deliver" and eff_prot:
             lock_protected_paths(wt_path, eff_prot)
@@ -2309,9 +2859,8 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
     try:
         if (ab := _chk_abort()) is not None:
             return ab
-        art = wt_path / ".gate_artifacts"
+        art = _ensure_safe_worktree_artifacts_dir(wt_path, create_logs=True)
         logs_d = art / "logs"
-        logs_d.mkdir(parents=True, exist_ok=True)
         diag_f, rep_f = art / "gate_diagnostics.txt", art / "last_gate_report.json"
         prior_runs = ledger.get_gate_runs(repo_hash, clean_id)
         v_seq = len(prior_runs) + 1
@@ -2342,7 +2891,7 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
             gate_err = gate_reason
         else:
             clean_ignored_worktree_artifacts(wt_path, protected_paths=eff_prot)
-            if rep_f.is_file():
+            if rep_f.is_file() and not rep_f.is_symlink():
                 rep_f.unlink()
             gres = proc_runner.run_shell(gcmd, cwd=wt_path, env=genv, timeout_sec=eff_gt) if proc_runner is not None else _run_cancellable_shell(gcmd, cwd=wt_path, env=genv, timeout_sec=eff_gt, active_run=active_run, on_pgid_change=_on_pgid, is_cancelled_fn=lambda: _is_bounty_cancelled(ledger, repo_hash, clean_id, active_run), stdout_path=v_out_log, stderr_path=v_err_log, idle_timeout_sec=eff_gt, max_timeout_sec=eff_gt, on_heartbeat=_on_vhb)
             if _is_bounty_cancelled(ledger, repo_hash, clean_id, active_run):
@@ -2360,11 +2909,12 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
             return _purged_result(ledger, repo_hash, clean_id)
 
         diag_txt = _build_diagnostics_text(bounty_id=clean_id, strike=rep_strike, max_strikes=max_s, stage=actual_stage, exit_code=gate_ec, reason=gate_reason, gate_cmd=exec_gcmd, gate_stdout=gate_out, gate_stderr=gate_err, runner_exit_code=0, runner_stderr="")
-        diag_f.write_text(diag_txt, encoding="utf-8")
+        skip_v_art = bool(sym_esc or actual_stage == "sandbox_symlink_escape")
+        _try_safe_write_worktree_artifact(wt_path, "gate_diagnostics.txt", diag_txt, skip=skip_v_art)
         now_iso = utc_now_iso()
         rep_dict = GateReport(clean_id, rep_strike, actual_stage, gate_passed, gate_ec, gate_reason, exec_gcmd, gate_dur, diag_txt, now_iso).to_dict()
         rep_json = json.dumps(rep_dict, ensure_ascii=False, indent=2)
-        rep_f.write_text(rep_json + "\n", encoding="utf-8")
+        _try_safe_write_worktree_artifact(wt_path, "last_gate_report.json", rep_json + "\n", skip=skip_v_art)
         comb_out = _clip_tail(f"=== manual_verify ({actual_stage}, exit {gate_ec}) ===\n{gate_out}", _MAX_LOG_CHARS)
         v_entry = _build_strike_transcript_entry(attempt_id=f"verify-{v_seq}", strike=rep_strike, max_strikes=max_s, kind="manual_verify", status="passed" if gate_passed else ("timed_out" if to_kind else "failed"), retryable=False, timeout_kind=to_kind or None, resume_strategy="interactive_verify", prompt_summary="", runner_exit_code=None, runner_duration_ms=0, gate_stage=actual_stage, gate_passed=gate_passed, gate_exit_code=gate_ec, gate_duration_ms=gate_dur, verdict_reason=gate_reason, started_at=verify_started_iso, completed_at=now_iso, verify_index=v_idx)
         rec_rid = ledger.record_gate_run(
@@ -2395,7 +2945,7 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
                 gate_passed, actual_stage, gate_ec, gate_reason = False, "empty_diff", 1, "Deliver run produced no committed changes (empty diff)."
                 ets = utc_now_iso()
                 rep_json = json.dumps(GateReport(clean_id, rep_strike, actual_stage, False, 1, gate_reason, exec_gcmd, gate_dur, gate_reason, ets).to_dict(), ensure_ascii=False, indent=2)
-                rep_f.write_text(rep_json + "\n", encoding="utf-8")
+                _try_safe_write_worktree_artifact(wt_path, "last_gate_report.json", rep_json + "\n")
                 ledger.record_gate_run(repo_hash=repo_hash, bounty_id=clean_id, strike=rep_strike, stage=actual_stage, command=exec_gcmd, exit_code=1, passed=False, reason=gate_reason, duration_ms=gate_dur, diagnostics=gate_reason, raw_stdout=comb_out, raw_stderr=gate_reason, stack_trace="", transcript="[manual_verify] empty_diff -> fail", report_json=rep_json, created_at=ets)
 
         if gate_passed:
@@ -2414,7 +2964,8 @@ def verify_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: O
             if (ab := _chk_abort()) is not None:
                 return ab
             updated = _vfenced(status="GATE_BLOCKED", last_gate_report_json=rep_json, summary_line=safe_r, owner_pid=None, active_pgid=None, phase="", stop_reason=actual_stage, ready_at=bts, updated_at=bts)
-        _write_worktree_handoff(resolved_repo=resolved_repo, worktree_path=wt_path, row=updated, effective_protected=eff_prot, last_report=rep_dict, diagnostics_text=diag_txt)
+        if not skip_v_art:
+            _write_worktree_handoff(resolved_repo=resolved_repo, worktree_path=wt_path, row=updated, effective_protected=eff_prot, last_report=rep_dict, diagnostics_text=diag_txt)
         return {"ok": False, "passed": False, "bounty": ledger.to_public_card(updated), "metrics": ledger.compute_metrics(repo_hash), "error": "gate_blocked", "reason": safe_r}
     except LeaseFencedError:
         return {**_fenced_or_stopped_result(ledger, repo_hash, clean_id, active_run), "passed": False}
@@ -2581,7 +3132,7 @@ def inspect_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: 
     vis_avail, vis_reason = _cached_visual_probe_availability(resolved_repo)
     eff_pol = str(row.get("execution_policy") or DEFAULT_EXECUTION_POLICY).strip()
     payload = {
-        "ok": True, "id": clean_id, "status": status, "mode": mode, "executionBackend": _normalize_concrete_backend(row.get("execution_backend")),
+        "ok": True, "id": clean_id, "status": status, "mode": mode, "revision": compute_bounty_row_revision(repo_hash, row), "executionBackend": _normalize_concrete_backend(row.get("execution_backend")),
         "executionPolicy": eff_pol if eff_pol in VALID_EXECUTION_POLICIES else DEFAULT_EXECUTION_POLICY,
         "strikes": strikes, "maxStrikes": max_s, "stopReason": stop_r, "bountyFile": str(row.get("bounty_file") or ""),
         "objective": str(row.get("objective") or ""), "hardInvariants": invs, "full_worktree_path": wt_s,
@@ -2590,6 +3141,7 @@ def inspect_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: 
         "heartbeat": hb, "gateStages": _build_gate_stages(last_rep, status=status, summary_line=str(row.get("summary_line") or ""), gate_stdout=str(latest_run.get("gate_stdout") or "") if latest_run else "", gate_stderr=str(latest_run.get("gate_stderr") or "") if latest_run else ""),
         "diffSummary": diff_sum, "logAttempts": log_attempts, "transcriptEntries": te_list,
         "handoff": _build_handoff_info(resolved_repo=resolved_repo, row=row, last_report=last_rep, diff_summary=diff_sum),
+        "latestCheckpoint": to_public_checkpoint_dto(get_latest_checkpoint(ledger, repo_hash, clean_id)),
         "visualArtifacts": vis_arts, "visualProbeAvailable": vis_avail, "visualProbeReason": vis_reason,
     }
     if status != "RUNNING":
@@ -2694,13 +3246,12 @@ def pause_bounty(repo_root: pathlib.Path, bounty_id: str, *, reason: str = "Paus
         if (row := ledger.get_bounty(repo_hash, clean_id)) is None:
             raise BountyNotFoundError(clean_id)
         if row["status"] == "PAUSED":
-            return {"ok": True, "bounty": ledger.to_public_card(row), "checkpoint": get_latest_checkpoint(ledger, repo_hash, clean_id), "metrics": ledger.compute_metrics(repo_hash)}
+            return {"ok": True, "bounty": ledger.to_public_card(row), "checkpoint": to_public_checkpoint_dto(get_latest_checkpoint(ledger, repo_hash, clean_id)), "metrics": ledger.compute_metrics(repo_hash)}
         if row["status"] not in ("RUNNING", "PENDING"):
             raise InvalidStateError("bounty_not_pausable", f"Bounty '{clean_id}' cannot be paused from status '{row['status']}'.", extra={"id": clean_id, "status": row["status"]})
         rec_pgid, rec_owner = row.get("active_pgid"), row.get("owner_pid")
-        updated = ledger.update_bounty_if_status(repo_hash, clean_id, expected_statuses=("RUNNING", "PENDING"), status="PAUSED", owner_pid=None, active_pgid=None, active_lease_token="", lease_expires_mono=None, phase="paused", stop_reason="human_paused", summary_line=sanitize_summary_line(reason or "Paused by user", max_len=120), updated_at=utc_now_iso())
-        if updated is None:
-            raise InvalidStateError("bounty_state_changed", f"Bounty '{clean_id}' changed state before pause.")
+        # Fence worker lease without prematurely publishing PAUSED before checkpoint & attention exist
+        ledger.update_bounty_if_status(repo_hash, clean_id, expected_statuses=("RUNNING", "PENDING"), active_lease_token="", lease_expires_mono=None, phase="pausing", updated_at=utc_now_iso())
         with ledger._tx_immediate() as conn:
             conn.execute("DELETE FROM bounty_leases WHERE repo_hash = ? AND bounty_id = ?", (repo_hash, clean_id))
 
@@ -2716,27 +3267,101 @@ def pause_bounty(repo_root: pathlib.Path, bounty_id: str, *, reason: str = "Paus
         opid, opgrp = _owner_pgrp(rec_owner)
         _safe_kill_child_pgid(rec_pgid, owner_pid=opid, owner_pgrp=opgrp, grace_sec=1.5)
 
-    wt_p = pathlib.Path(s) if (s := str(updated.get("worktree_path") or "").strip()) else None
-    cs = int(updated.get("strikes") or 0)
-    out_t = read_log_file_tail(wt_p / ".gate_artifacts" / "logs" / f"strike-{cs}.runner.stdout.log", max_bytes=4000)[0] if (wt_p and wt_p.is_dir()) else ""
-    err_t = read_log_file_tail(wt_p / ".gate_artifacts" / "logs" / f"strike-{cs}.runner.stderr.log", max_bytes=4000)[0] if (wt_p and wt_p.is_dir()) else ""
-    cp = capture_worktree_checkpoint(ledger, repo_hash, clean_id, strike=cs, phase="paused", session_id=str(updated.get("session_id") or ""), base_commit=str(updated.get("base_commit") or ""), worktree_path=wt_p, runner_stdout_tail=out_t, runner_stderr_tail=err_t, reason=reason)
-    create_attention_item(ledger, repo_hash, clean_id, category="paused", severity="high", rule_id="human_paused", title=f"Paused: {updated['title']}", detail=reason or "Paused mid-run; ready for human steering.", evidence={"checkpointId": cp["checkpointId"], "changedFiles": cp["changedFiles"][:10]})
-    return {"ok": True, "bounty": ledger.to_public_card(ledger.get_bounty(repo_hash, clean_id) or updated), "checkpoint": cp, "metrics": ledger.compute_metrics(repo_hash)}
+    with repo_transition_lock(home_dir, repo_hash):
+        cur_row = ledger.get_bounty(repo_hash, clean_id)
+        if cur_row is None:
+            raise BountyNotFoundError(clean_id)
+        if cur_row["status"] == "PAUSED":
+            return {"ok": True, "bounty": ledger.to_public_card(cur_row), "checkpoint": to_public_checkpoint_dto(get_latest_checkpoint(ledger, repo_hash, clean_id)), "metrics": ledger.compute_metrics(repo_hash)}
+        if cur_row["status"] not in ("RUNNING", "PENDING"):
+            raise InvalidStateError("bounty_state_changed", f"Bounty '{clean_id}' changed state to '{cur_row['status']}' before pause completed.")
+        wt_p = pathlib.Path(s) if (s := str(cur_row.get("worktree_path") or "").strip()) else None
+        cs = int(cur_row.get("strikes") or 0)
+        out_t = read_log_file_tail(wt_p / ".gate_artifacts" / "logs" / f"strike-{cs}.runner.stdout.log", max_bytes=4000)[0] if (wt_p and wt_p.is_dir()) else ""
+        err_t = read_log_file_tail(wt_p / ".gate_artifacts" / "logs" / f"strike-{cs}.runner.stderr.log", max_bytes=4000)[0] if (wt_p and wt_p.is_dir()) else ""
+        cp = capture_worktree_checkpoint(ledger, repo_hash, clean_id, strike=cs, phase="paused", session_id=str(cur_row.get("session_id") or ""), base_commit=str(cur_row.get("base_commit") or ""), worktree_path=wt_p, runner_stdout_tail=out_t, runner_stderr_tail=err_t, reason=reason)
+        create_attention_item(ledger, repo_hash, clean_id, category="paused", severity="high", rule_id="human_paused", title=f"Paused: {cur_row['title']}", detail=reason or "Paused mid-run; ready for human steering.", evidence={"checkpointId": cp["checkpointId"], "changedFiles": cp["changedFiles"][:10]})
+        updated = ledger.update_bounty_if_status(repo_hash, clean_id, expected_statuses=("RUNNING", "PENDING"), status="PAUSED", owner_pid=None, active_pgid=None, active_lease_token="", lease_expires_mono=None, phase="paused", stop_reason="human_paused", summary_line=sanitize_summary_line(reason or "Paused by user", max_len=120), updated_at=utc_now_iso())
+        if updated is None:
+            raise InvalidStateError("bounty_state_changed", f"Bounty '{clean_id}' changed state before pause finalized.")
+        return {"ok": True, "bounty": ledger.to_public_card(updated), "checkpoint": to_public_checkpoint_dto(cp), "metrics": ledger.compute_metrics(repo_hash)}
 
 
-def steer_bounty(repo_root: pathlib.Path, bounty_id: str, *, steering_note: str, auto_resume: bool = True, interrupt_if_running: bool = False, execution_backend: str = "auto", annotation_ids: Optional[Sequence[str]] = None, risk_ack: Optional[Dict[str, Any]] = None, isolation_mode: Optional[str] = None, run_sync: bool = False, agent_lens_home: Optional[pathlib.Path] = None, runner_cmd: Optional[str] = None, proc_runner: Optional[ProcessGroupRunner] = None) -> Dict[str, Any]:
+def steer_bounty(
+    repo_root: pathlib.Path,
+    bounty_id: str,
+    *,
+    steering_note: str,
+    auto_resume: bool = True,
+    interrupt_if_running: bool = False,
+    execution_backend: str = "auto",
+    annotation_ids: Optional[Sequence[str]] = None,
+    risk_ack: Optional[Dict[str, Any]] = None,
+    isolation_mode: Optional[str] = None,
+    run_sync: bool = False,
+    agent_lens_home: Optional[pathlib.Path] = None,
+    runner_cmd: Optional[str] = None,
+    proc_runner: Optional[ProcessGroupRunner] = None,
+    expected_checkpoint_id: Optional[int] = None,
+    expected_revision: Optional[str] = None,
+) -> Dict[str, Any]:
     resolved_repo, home_dir, clean_id = resolve_repo_root(repo_root), resolve_agent_lens_home(agent_lens_home), sanitize_bounty_id(bounty_id)
     repo_hash, ledger = compute_repo_hash(resolved_repo), BountyLedger(home_dir)
+    clean_note = validate_steering_note(steering_note, allow_empty=bool(auto_resume))
+    eff_expected_rev = expected_revision
+    eff_expected_cp = expected_checkpoint_id
     if (row := ledger.get_bounty(repo_hash, clean_id)) is None:
         raise BountyNotFoundError(clean_id)
     if str(row["status"]) == "RUNNING" and interrupt_if_running:
+        with repo_transition_lock(home_dir, repo_hash):
+            cur = ledger.get_bounty(repo_hash, clean_id)
+            if cur is None:
+                raise BountyNotFoundError(clean_id)
+            _assert_expected_bounty_revision(ledger, repo_hash, cur, expected_revision)
         pause_bounty(resolved_repo, clean_id, reason="Paused for human steering", agent_lens_home=home_dir)
+        eff_expected_rev = None
+        eff_expected_cp = None
     if not auto_resume:
-        if (cp := get_latest_checkpoint(ledger, repo_hash, clean_id)) is not None:
-            mark_checkpoint_resumed(ledger, repo_hash, clean_id, checkpoint_id=int(cp["checkpointId"]), steering_note=steering_note)
-        return {"ok": True, "bounty": ledger.to_public_card(ledger.get_bounty(repo_hash, clean_id) or row), "checkpoint": get_latest_checkpoint(ledger, repo_hash, clean_id), "metrics": ledger.compute_metrics(repo_hash)}
-    return resume_bounty(resolved_repo, clean_id, execution_backend=execution_backend, steering_note=steering_note, include_open_annotations=True, annotation_ids=annotation_ids, risk_ack=risk_ack, isolation_mode=isolation_mode, run_sync=run_sync, agent_lens_home=home_dir, runner_cmd=runner_cmd, proc_runner=proc_runner)
+        with repo_transition_lock(home_dir, repo_hash):
+            if (locked_row := ledger.get_bounty(repo_hash, clean_id)) is None:
+                raise BountyNotFoundError(clean_id)
+            cur_st = str(locked_row.get("status") or "")
+            if cur_st not in ("PAUSED", "GATE_BLOCKED", "AWAITING_TRIAGE"):
+                raise InvalidStateError(
+                    "bounty_not_steerable",
+                    f"Cannot save steering draft while bounty '{clean_id}' is in status '{cur_st}'.",
+                    extra={"id": clean_id, "status": cur_st},
+                )
+            _assert_expected_bounty_revision(ledger, repo_hash, locked_row, eff_expected_rev)
+            wt_raw = str(locked_row.get("worktree_path") or "").strip()
+            wt_p = pathlib.Path(wt_raw) if (wt_raw and pathlib.Path(wt_raw).is_dir()) else None
+            saved_cp = save_checkpoint_steering_draft(
+                ledger,
+                repo_hash,
+                clean_id,
+                steering_note=clean_note,
+                strike=int(locked_row.get("strikes") or 0),
+                session_id=str(locked_row.get("session_id") or ""),
+                base_commit=str(locked_row.get("base_commit") or ""),
+                worktree_path=wt_p,
+                checkpoint_id=eff_expected_cp,
+            )
+            fresh_row = ledger.get_bounty(repo_hash, clean_id) or locked_row
+            return {
+                "ok": True,
+                "draftSaved": True,
+                "revision": compute_bounty_row_revision(repo_hash, fresh_row),
+                "bounty": ledger.to_public_card(fresh_row),
+                "checkpoint": to_public_checkpoint_dto(saved_cp),
+                "metrics": ledger.compute_metrics(repo_hash),
+            }
+    return resume_bounty(
+        resolved_repo, clean_id, execution_backend=execution_backend, steering_note=clean_note,
+        include_open_annotations=True, annotation_ids=annotation_ids, risk_ack=risk_ack,
+        isolation_mode=isolation_mode, run_sync=run_sync, agent_lens_home=home_dir,
+        runner_cmd=runner_cmd, proc_runner=proc_runner,
+        expected_revision=eff_expected_rev, expected_checkpoint_id=eff_expected_cp,
+    )
 
 
 def request_targeted_fix(repo_root: pathlib.Path, bounty_id: str, *, steering_note: str = "", annotation_ids: Optional[Sequence[str]] = None, execution_backend: str = "auto", isolation_mode: Optional[str] = None, run_sync: bool = False, agent_lens_home: Optional[pathlib.Path] = None, runner_cmd: Optional[str] = None, proc_runner: Optional[ProcessGroupRunner] = None) -> Dict[str, Any]:
@@ -2797,12 +3422,21 @@ def create_dag_bounties(repo_root: pathlib.Path, *, dag_id: Optional[str] = None
         if (dr := str(pick(n, "deferredReason", "deferred_reason", "") or "").strip()):
             def_reasons[nid] = dr
         rpp, ro, rpar = pick(n, "protectedPaths", "protected_paths"), pick(n, "oracleCmd", "oracle_cmd"), str(pick(n, "parentId", "parent_id", "") or "").strip()
+        raw_am = pick(n, "autoMerge", "auto_merge", False)
+        if raw_am is None:
+            raw_am = False
+        if not isinstance(raw_am, bool):
+            raise BountyError(
+                "invalid_boolean_field",
+                f"Field 'autoMerge' must be a JSON boolean (true or false) for DAG node '{nid}'.",
+                status_code=400,
+            )
         spec = BountySpec(
             id=nid, mode=cm, max_strikes=rms, objective=co, hard_invariants=slist("hardInvariants", "hard_invariants"),
             oracle_cmd=ro.strip() if isinstance(ro, str) and ro.strip() else None,
             protected_paths=tuple(str(p).strip() for p in rpp if str(p).strip()) if isinstance(rpp, (list, tuple)) and rpp else None,
             execution_backend=be, execution_policy=pol, title=ct, parent_id=sanitize_bounty_id(rpar) if rpar else (cdeps[0] if cdeps else ""),
-            dag_id=eff_dag_id, depends_on=tuple(cdeps), dependency_policy=dp, auto_merge=bool(pick(n, "autoMerge", "auto_merge", False)),
+            dag_id=eff_dag_id, depends_on=tuple(cdeps), dependency_policy=dp, auto_merge=raw_am,
             allowed_sensitive_paths=slist("allowedSensitivePaths", "allowed_sensitive_paths"), isolation_mode=iso,
             repo=str(n.get("repo") or "").strip(), touch_scope=slist("touchScope", "touch_scope"), sensitive_paths=slist("sensitivePaths", "sensitive_paths"),
         )
@@ -2968,19 +3602,75 @@ def get_multi_repo_attention_inbox(repos: Sequence[pathlib.Path], *, agent_lens_
     return {"ok": True, "count": len(items), "criticalCount": sum(1 for i in items if i.get("severity") == "critical"), "highCount": sum(1 for i in items if i.get("severity") == "high"), "items": items}
 
 
-def resolve_attention_inbox_batch(repo_root: pathlib.Path, *, bounty_ids: Sequence[str], action: str, steering_note: str = "", risk_acknowledge: bool = True, run_sync: bool = False, agent_lens_home: Optional[pathlib.Path] = None, runner_cmd: Optional[str] = None, proc_runner: Optional[ProcessGroupRunner] = None) -> Dict[str, Any]:
+def resolve_attention_inbox_batch(
+    repo_root: pathlib.Path,
+    *,
+    bounty_ids: Sequence[str] = (),
+    items: Optional[Sequence[Mapping[str, Any]]] = None,
+    action: str,
+    steering_note: str = "",
+    risk_acknowledge: bool = False,
+    persist_risk_ack: bool = False,
+    require_reviewed_state: bool = True,
+    run_sync: bool = False,
+    agent_lens_home: Optional[pathlib.Path] = None,
+    runner_cmd: Optional[str] = None,
+    proc_runner: Optional[ProcessGroupRunner] = None,
+) -> Dict[str, Any]:
     rr, hd = resolve_repo_root(repo_root), resolve_agent_lens_home(agent_lens_home)
+    rh = compute_repo_hash(rr)
     return resolve_inbox_batch(
-        BountyLedger(hd), compute_repo_hash(rr), bounty_ids=bounty_ids, action=action, steering_note=steering_note, risk_acknowledge=risk_acknowledge,
-        on_approve=lambda bid, ctx: resume_bounty(rr, bid, steering_note=str(ctx.get("steeringNote") or ""), risk_ack=ctx.get("riskAck") if isinstance(ctx.get("riskAck"), dict) else None, run_sync=run_sync, agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner),
-        on_retry=lambda bid: resume_bounty(rr, bid, steering_note=steering_note, run_sync=run_sync, agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner),
-        on_terminate=lambda bid: purge_bounty(rr, bid, agent_lens_home=hd),
-        on_merge=lambda bid: merge_bounty(rr, bid, agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner),
+        BountyLedger(hd),
+        rh,
+        bounty_ids=bounty_ids,
+        items=items,
+        repo_path=str(rr),
+        action=action,
+        steering_note=steering_note,
+        risk_acknowledge=risk_acknowledge,
+        persist_risk_ack=persist_risk_ack,
+        require_reviewed_state=require_reviewed_state,
+        on_approve=lambda bid, ctx: resume_bounty(
+            rr, bid,
+            steering_note=str(ctx.get("steeringNote") or ""),
+            risk_ack=ctx.get("riskAck") if isinstance(ctx.get("riskAck"), dict) else None,
+            expected_status=str(ctx.get("expectedStatus") or "") or None,
+            expected_revision=str(ctx.get("expectedRevision") or "") or None,
+            expected_attention_id=str(ctx.get("attentionId") or "") or None,
+            _close_attention_ids=ctx.get("closeAttentionIds"),
+            _close_attention_status="approved",
+            _close_attention_disposition=str(action or "approve").strip().lower(),
+            run_sync=run_sync, agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner,
+        ),
+        on_retry=lambda bid, ctx: resume_bounty(
+            rr, bid,
+            steering_note=steering_note,
+            expected_status=str(ctx.get("expectedStatus") or "") or None,
+            expected_revision=str(ctx.get("expectedRevision") or "") or None,
+            expected_attention_id=str(ctx.get("attentionId") or "") or None,
+            _close_attention_ids=ctx.get("closeAttentionIds"),
+            _close_attention_status="retried",
+            _close_attention_disposition="retry",
+            run_sync=run_sync, agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner,
+        ),
+        on_terminate=lambda bid, ctx: purge_bounty(
+            rr, bid,
+            agent_lens_home=hd,
+            expected_statuses=(str(ctx["expectedStatus"]),) if ctx.get("expectedStatus") else None,
+            expected_revision=str(ctx.get("expectedRevision") or "") or None,
+            expected_attention_id=str(ctx.get("attentionId") or "") or None,
+        ),
+        on_merge=lambda bid, ctx: merge_bounty(
+            rr, bid,
+            agent_lens_home=hd, runner_cmd=runner_cmd, proc_runner=proc_runner,
+            expected_revision=str(ctx.get("expectedRevision") or "") or None,
+            expected_attention_id=str(ctx.get("attentionId") or "") or None,
+        ),
     )
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-lens", description="Agent Lens Worktree Bounty Control Plane CLI.")
+    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: recent, sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
     sub = parser.add_subparsers(dest="command")
 
     def _add(name: str, *, need_id: bool = False, with_json: bool = True) -> argparse.ArgumentParser:
@@ -3080,7 +3770,7 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         if as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            print(f"Agent Lens Doctor ({res['repoPath']}): {'READY' if res['ready'] else 'ACTION REQUIRED'}")
+            print(f"Backread Doctor ({res['repoPath']}): {'READY' if res['ready'] else 'ACTION REQUIRED'}")
             for c in res["checks"]:
                 print(f"  [{c['status'].upper()}] {c['label']}: {c['detail']}")
                 if c.get("hint"):

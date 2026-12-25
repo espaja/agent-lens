@@ -435,6 +435,7 @@ Explore feature B.
                 agent_lens_home=home,
                 mock_only=True,
                 body=body,
+                host="127.0.0.1:4318",
                 origin="http://127.0.0.1:4318",
             )
             self.assertEqual(status_imp_mock, 403)
@@ -450,6 +451,7 @@ Explore feature B.
                 agent_lens_home=home,
                 mock_only=False,
                 body=dry_body,
+                host="127.0.0.1:4318",
                 origin="http://127.0.0.1:4318",
             )
             self.assertEqual(status_dry, 200)
