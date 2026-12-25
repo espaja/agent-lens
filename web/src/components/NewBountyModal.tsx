@@ -36,7 +36,9 @@ export function NewBountyModal({
 
   const [launchMode, setLaunchMode] = useState<"open_app" | "background">(initialLaunchMode);
   const [mode, setMode] = useState<BountyMode>(draftIntent?.mode ?? "deliver");
-  const [repoPath, setRepoPath] = useState<string>(draftIntent?.repoPath ?? defaultRepoPath);
+  const [repoPath, setRepoPath] = useState<string>(
+    draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "",
+  );
   const [objective, setObjective] = useState<string>(draftIntent?.objective ?? "");
   const [invariantsText, setInvariantsText] = useState<string>(
     draftIntent?.hardInvariants?.join("\n") ?? "",
@@ -55,19 +57,27 @@ export function NewBountyModal({
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       setLaunchMode(initialLaunchMode);
-      if (draftIntent?.mode) setMode(draftIntent.mode);
-      if (draftIntent?.repoPath) setRepoPath(draftIntent.repoPath);
-      else if (!repoPath && defaultRepoPath) setRepoPath(defaultRepoPath);
-      if (draftIntent?.objective) setObjective(draftIntent.objective);
-      if (draftIntent?.hardInvariants?.length) {
-        setInvariantsText(draftIntent.hardInvariants.join("\n"));
-      }
+      setMode(draftIntent?.mode ?? "deliver");
+      setRepoPath(draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "");
+      setObjective(draftIntent?.objective ?? "");
+      setInvariantsText(draftIntent?.hardInvariants?.join("\n") ?? "");
+      setMaxStrikes("2");
+      setBountyId("");
+      setExecutionBackend("auto");
+      setRepoMenuOpen(false);
+      setAdvancedOpen(false);
       setErrorMsg(null);
+    } else if (!open && prevOpenRef.current) {
       setRepoMenuOpen(false);
     }
     prevOpenRef.current = open;
-  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);
+  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repos]);
 
+  useEffect(() => {
+    if (!open || repoPath) return;
+    const fallback = defaultRepoPath || repos[0]?.repoPath || "";
+    if (fallback) setRepoPath(fallback);
+  }, [open, repoPath, defaultRepoPath, repos]);
   if (!open) return null;
 
   const handleSubmit = async (e: FormEvent) => {
@@ -84,12 +94,14 @@ export function NewBountyModal({
       .map((ln) => ln.replace(/^[-*•]\s*/, "").trim())
       .filter(Boolean);
 
+    const resolvedRepoPath = repoPath.trim() || defaultRepoPath.trim() || repos[0]?.repoPath || "";
+
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await createBounty({
         id: bountyId.trim() || undefined,
-        repoPath: repoPath.trim() || undefined,
+        repoPath: resolvedRepoPath || undefined,
         mode,
         launchMode,
         executionBackend: launchMode === "open_app" ? "auto" : executionBackend,
@@ -176,10 +188,7 @@ export function NewBountyModal({
                   aria-pressed={mode === m}
                   disabled={busy}
                   className={`bh-mode-option${mode === m ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setMode(m);
-                    setLaunchMode("background");
-                  }}
+                  onClick={() => setMode(m)}
                 >
                   <span className="bh-launch-title">
                     {tx(m === "deliver" ? "bounty.mode.deliver" : "bounty.mode.explore")}

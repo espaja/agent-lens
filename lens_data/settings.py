@@ -1,4 +1,4 @@
-"""Zero-database, mtime-cached runtime settings loader for Agent Lens."""
+"""Load and cache Backread settings."""
 
 from __future__ import annotations
 

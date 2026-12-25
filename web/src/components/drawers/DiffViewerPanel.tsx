@@ -8,7 +8,7 @@ import { VisualDiffPanel } from "./VisualDiffPanel";
 
 export interface DiffAnchorTarget { filePath?: string; line?: number; }
 export interface DiffViewerPanelProps {
-  bountyId?: string | null; diff: string; diffSummary?: DiffSummary | null; status?: BountyStatus;
+  bountyId?: string | null; repoPath?: string | null; diff: string; diffSummary?: DiffSummary | null; status?: BountyStatus;
   linkage?: BountyLinkageResponse | null; activeAnchor?: DiffAnchorTarget | null;
   visualArtifacts?: VisualArtifactItem[] | null; visualProbeAvailable?: boolean; visualProbeReason?: string | null; mockState?: string | null;
   onVisualArtifactsCaptured?: (artifacts: VisualArtifactItem[]) => void; onJumpToTranscript?: (attemptId?: string) => void; onJumpToOverview?: () => void;
@@ -29,7 +29,7 @@ function computeInitialExpanded(files: ParsedDiffFile[]): Record<string, boolean
 }
 
 export const DiffViewerPanel = memo(function DiffViewerPanel({
-  bountyId, diff, diffSummary, status, linkage, activeAnchor, visualArtifacts, visualProbeAvailable, visualProbeReason, mockState,
+  bountyId, repoPath, diff, diffSummary, status, linkage, activeAnchor, visualArtifacts, visualProbeAvailable, visualProbeReason, mockState,
   onVisualArtifactsCaptured, onJumpToTranscript, onJumpToOverview, onAddAnnotation, onDismissAnnotation, onRequestTargetedFix,
 }: DiffViewerPanelProps) {
   const locale = useLocale();
@@ -70,7 +70,7 @@ export const DiffViewerPanel = memo(function DiffViewerPanel({
   };
 
   const changedFilePaths = useMemo(() => files.map((f) => f.path), [files]);
-  const visualSection = bountyId ? <VisualDiffPanel bountyId={bountyId} artifacts={Array.isArray(visualArtifacts) ? visualArtifacts : []} changedFilePaths={changedFilePaths} probeAvailable={visualProbeAvailable} probeReason={visualProbeReason} mockState={mockState} onArtifactsCaptured={onVisualArtifactsCaptured} /> : null;
+  const visualSection = bountyId ? <VisualDiffPanel bountyId={bountyId} repoPath={repoPath} artifacts={Array.isArray(visualArtifacts) ? visualArtifacts : []} changedFilePaths={changedFilePaths} probeAvailable={visualProbeAvailable} probeReason={visualProbeReason} mockState={mockState} onArtifactsCaptured={onVisualArtifactsCaptured} /> : null;
 
   if (files.length === 0) {
     return (

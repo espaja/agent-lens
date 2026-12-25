@@ -41,6 +41,12 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   });
 }
 
+function isInsideAnotherModalDialog(node: EventTarget | null, currentContainer: HTMLElement): boolean {
+  if (!(node instanceof Element)) return false;
+  const dialog = node.closest('[role="dialog"][aria-modal="true"]');
+  return Boolean(dialog && dialog !== currentContainer);
+}
+
 export interface UseFocusTrapOptions {
   active: boolean;
   containerRef: RefObject<HTMLElement | null>;
@@ -113,6 +119,7 @@ export function useFocusTrap({
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (isInsideAnotherModalDialog(activeEl, currentContainer)) return;
 
       if (e.shiftKey) {
         if (!activeEl || activeEl === first || !currentContainer.contains(activeEl)) {
@@ -130,6 +137,7 @@ export function useFocusTrap({
       const currentContainer = containerRef.current;
       if (!currentContainer) return;
       const target = e.target;
+      if (isInsideAnotherModalDialog(target, currentContainer)) return;
       if (target instanceof Node && !currentContainer.contains(target)) {
         const focusables = getFocusableElements(currentContainer);
         if (focusables.length > 0) {

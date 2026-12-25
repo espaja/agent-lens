@@ -45,6 +45,7 @@ export type DialogOverlayProps = AccessibleDialogName & {
   closeOnBackdrop?: boolean;
   busy?: boolean;
   escapeSuppressed?: boolean;
+  onBeforeEscape?: () => boolean;
   initialFocusRef?: RefObject<HTMLElement | null>;
   restoreFocus?: boolean;
   dataSlot?: string;
@@ -66,6 +67,7 @@ export function DialogOverlay({
   closeOnBackdrop = true,
   busy = false,
   escapeSuppressed = false,
+  onBeforeEscape,
   initialFocusRef,
   restoreFocus = true,
   dataSlot,
@@ -77,6 +79,8 @@ export function DialogOverlay({
   const backdropPointerDownRef = useRef(false);
   const overlayIdRef = useRef<symbol | null>(null);
   const inertAcquiredRef = useRef(false);
+  const onBeforeEscapeRef = useRef(onBeforeEscape);
+  onBeforeEscapeRef.current = onBeforeEscape;
 
   const handleAfterCapture = useCallback(() => {
     if (!inertAcquiredRef.current) {
@@ -112,6 +116,7 @@ export function DialogOverlay({
       if (e.key !== "Escape" || e.defaultPrevented || busy || escapeSuppressed) return;
       if (openOverlayStack[openOverlayStack.length - 1] !== overlayId) return;
       e.preventDefault();
+      if (onBeforeEscapeRef.current?.()) return;
       onClose();
     };
 

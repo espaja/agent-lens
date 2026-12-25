@@ -50,7 +50,7 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
       onClose={onClose}
       variant="drawer"
       as="aside"
-      ariaLabel={t("bounty.policy.title")}
+      ariaLabelledBy="bh-gate-policy-title"
       initialFocusRef={closeBtnRef}
       backdropClassName="tp-sheet-backdrop bh-drawer-backdrop"
       dialogClassName="tp-sheet bh-drawer bh-policy-drawer"
@@ -59,7 +59,7 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
     >
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
-            <h2 className="tp-sheet-title bh-policy-head-title"><ShieldCheck size={16} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.policy.title")}</span></h2>
+            <h2 id="bh-gate-policy-title" className="tp-sheet-title bh-policy-head-title"><ShieldCheck size={16} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.policy.title")}</span></h2>
             <span className="tp-sheet-sub">{t("bounty.policy.sub")}</span>
           </div>
           <div className="tp-sheet-actions">

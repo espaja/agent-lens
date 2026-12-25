@@ -152,7 +152,6 @@ def build_runner_sbpl_profile(policy: SandboxPolicy) -> str:
         "(allow file-write*",
         '  (literal "/dev/null")', '  (literal "/dev/zero")', '  (literal "/dev/tty")', '  (literal "/dev/dtracehelper")',
         '  (regex #"^/dev/fd/[0-9]+$")', '  (regex #"^/dev/ttys[0-9]+$")',
-        f"  (subpath {_sbpl_quote(scratch_real)})",
     ]
     seen_tmp: set[str] = set()
     for raw_tmp in (os.environ.get("TMPDIR", ""), "/tmp", "/private/tmp"):
@@ -173,6 +172,19 @@ def build_runner_sbpl_profile(policy: SandboxPolicy) -> str:
         "(deny file-write*", f"  (subpath {_sbpl_quote(home_real)})", f"  (subpath {_sbpl_quote(repo_real)})", ")",
         "(allow file-write*", f"  (subpath {_sbpl_quote(wt_real)})",
     ])
+    # Strictly allow scratch writes ONLY when scratch_real resolves strictly inside `<home_real>/tmp/`
+    # and neither falls inside `<repo_real>` nor contains `<repo_real>` as a descendant.
+    home_tmp_prefix = f"{home_real.rstrip('/')}/tmp/"
+    repo_prefix = f"{repo_real.rstrip('/')}/"
+    scratch_prefix = f"{scratch_real.rstrip('/')}/"
+    if (
+        scratch_real != "/"
+        and scratch_real.startswith(home_tmp_prefix)
+        and scratch_real != repo_real
+        and not scratch_real.startswith(repo_prefix)
+        and not repo_real.startswith(scratch_prefix)
+    ):
+        lines.append(f"  (subpath {_sbpl_quote(scratch_real)})")
 
     wt_git_dir, repo_git_dir = policy.worktree_git_dir, policy.repo_git_dir
     if wt_git_dir is None or repo_git_dir is None:

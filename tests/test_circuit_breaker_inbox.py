@@ -108,9 +108,15 @@ class TestCircuitBreakerAndInbox(unittest.TestCase):
             self.assertEqual(inbox["items"][0]["category"], "circuit_breaker_high_risk")
 
             # Human approves once via unified inbox batch -> riskAck records .env.production & completes cleanly!
+            it0 = inbox["items"][0]
             batch_res = resolve_attention_inbox_batch(
                 repo,
-                bounty_ids=["risk-env-001"],
+                items=[{
+                    "bountyId": it0["bountyId"],
+                    "attentionId": it0["attentionId"],
+                    "expectedRevision": it0["revision"],
+                    "expectedStatus": it0["bountyStatus"],
+                }],
                 action="approve",
                 risk_acknowledge=True,
                 run_sync=True,
@@ -179,7 +185,16 @@ class TestCircuitBreakerAndInbox(unittest.TestCase):
 
             batch_term = resolve_attention_inbox_batch(
                 repo,
-                bounty_ids=["mass-del-001", "spin-001", "burst-001"],
+                items=[
+                    {
+                        "bountyId": it["bountyId"],
+                        "attentionId": it["attentionId"],
+                        "expectedRevision": it["revision"],
+                        "expectedStatus": it["bountyStatus"],
+                    }
+                    for it in inbox["items"]
+                    if it["bountyId"] in {"mass-del-001", "spin-001", "burst-001"}
+                ],
                 action="terminate",
                 agent_lens_home=home,
             )
@@ -215,7 +230,15 @@ class TestCircuitBreakerAndInbox(unittest.TestCase):
             self.assertEqual(inbox["count"], 4)
             term = resolve_attention_inbox_batch(
                 repo,
-                bounty_ids=[f"inj-{i}" for i in range(4)],
+                items=[
+                    {
+                        "bountyId": it["bountyId"],
+                        "attentionId": it["attentionId"],
+                        "expectedRevision": it["revision"],
+                        "expectedStatus": it["bountyStatus"],
+                    }
+                    for it in inbox["items"]
+                ],
                 action="terminate",
                 agent_lens_home=home,
             )

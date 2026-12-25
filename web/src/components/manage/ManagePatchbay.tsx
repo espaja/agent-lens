@@ -1,3 +1,5 @@
+import { HookEditor } from "./HookEditor";
+import { ObserverSettings } from "./ObserverSettings";
 import {
   useCallback,
   useEffect,
@@ -32,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  ApiError,
   checkSkillUpdates,
   saveRuleFile,
   syncManagedCopies,
@@ -234,7 +237,6 @@ function InlineRuleEditor({
 
   useEffect(() => {
     setDraft(rule.content);
-    setFeedback(null);
   }, [rule.id, rule.content]);
 
   const isDirty = draft !== rule.content;
@@ -244,7 +246,7 @@ function InlineRuleEditor({
     setSaving(true);
     setFeedback(null);
     try {
-      const res = await saveRuleFile({ path: rule.path, content: draft });
+      const res = await saveRuleFile({ path: rule.path, content: draft, revision: rule.revision });
       if (!res.ok) {
         setFeedback({
           kind: "danger",
@@ -262,12 +264,14 @@ function InlineRuleEditor({
     } catch (err: unknown) {
       setFeedback({
         kind: "danger",
-        text: normalizeManageError(err, t("manage.rule.saveRetry")),
+        text: err instanceof ApiError && err.status === 409
+          ? (locale === "zh-CN" ? "文件已被修改。请复制草稿，刷新后再核对。" : "The file changed on disk. Copy your draft, then refresh to compare.")
+          : normalizeManageError(err, t("manage.rule.saveRetry")),
       });
     } finally {
       setSaving(false);
     }
-  }, [rule.readOnlyOnDisk, rule.path, isDirty, saving, draft, onReloadInventory, onMutated]);
+  }, [locale, rule.readOnlyOnDisk, rule.path, rule.revision, isDirty, saving, draft, onReloadInventory, onMutated]);
 
   useEffect(() => {
     const h: ActivePanelKeyHandler = {
@@ -1137,13 +1141,22 @@ export function ManagePatchbay({
   }, [scopeQuery, sortedWorkspaces, effectiveScopeId, wsSkillMountCounts, inventory.defaultWorkspaceId]);
 
   const q = search.trim().toLowerCase();
+  const zh = locale === "zh-CN";
+  const [section, setSection] = useState<"all" | "rules" | "skills" | "hooks" | "plugins">("all");
+  const [everyProject, setEveryProject] = useState(false);
+  const crossProject = everyProject && (section === "rules" || section === "hooks");
+  const showRules = section === "all" || section === "rules";
+  const showSkills = section === "all" || section === "skills";
+  const showHooks = section === "all" || section === "hooks";
+  const showPlugins = section === "all" || section === "plugins";
+
 
   const scopeRules = useMemo(() => {
     const allR = inventory.rules || [];
     const inScope = allR
       .filter(
         (r) =>
-          r.scope === "global" ||
+          crossProject || r.scope === "global" ||
           (!isGlobalMode && r.workspaceId === effectiveScopeId),
       )
       .sort((a, b) => {
@@ -1154,11 +1167,11 @@ export function ManagePatchbay({
       });
     if (!q) return inScope;
     return inScope.filter((r) =>
-      [r.title, localizeBackendText(r.title, locale), r.displayPath, r.workspaceLabel].some((v) =>
+      [r.title, localizeBackendText(r.title, locale), r.displayPath, r.workspaceLabel, r.content].some((v) =>
         v.toLowerCase().includes(q),
       ),
     );
-  }, [inventory.rules, isGlobalMode, effectiveScopeId, q, locale]);
+  }, [inventory.rules, isGlobalMode, effectiveScopeId, q, locale, crossProject]);
 
   const allSkills = useMemo(() => inventory.skills || [], [inventory.skills]);
   const userSkills = useMemo(
@@ -1356,14 +1369,14 @@ export function ManagePatchbay({
     () =>
       (inventory.hooks || []).filter(
         (h) =>
-          (h.scope === "global" ||
+          (crossProject || h.scope === "global" ||
             (!isGlobalMode && h.workspaceId === effectiveScopeId)) &&
           (!q ||
-            [h.name, h.eventName, h.commandSummary, h.displayPath].some((v) =>
+            [h.name, h.eventName, h.commandSummary, h.displayPath, h.agent, h.matcher || "", h.command || ""].some((v) =>
               v.toLowerCase().includes(q),
             )),
       ),
-    [inventory.hooks, isGlobalMode, effectiveScopeId, q],
+    [inventory.hooks, isGlobalMode, effectiveScopeId, q, crossProject],
   );
 
   const scopeSessions = isGlobalMode ? 0 : activeWorkspace?.sessionCount ?? 0;
@@ -1561,18 +1574,27 @@ export function ManagePatchbay({
   const toggleExpand = (key: string) =>
     onExpandedKeyChange(expandedKey === key ? null : key);
 
-  const filteredTotal =
-    scopeRules.length +
-    displayedUserSkills.length +
-    (q ? matchingHostBundledSkills.length : 0) +
-    mcpServers.length +
-    plugins.length +
-    scopeHooks.length;
+  const catalog = (inventory.codexCatalog || []).filter(entry =>
+    !q || [entry.name, entry.path, entry.plugin, entry.description].some(v => v.toLowerCase().includes(q))
+  );
+  const systemCount = catalog.filter(entry => entry.kind === "system").length;
+  const skillCount = displayedUserSkills.length + matchingHostBundledSkills.length + catalog.length;
+  const pluginCount = mcpServers.length + plugins.length;
+  const mcpPluginHookCount = (showPlugins ? pluginCount : 0) + (showHooks ? scopeHooks.length : 0);
+  const filteredTotal = (showRules ? scopeRules.length : 0) + (showSkills ? skillCount : 0) + mcpPluginHookCount;
+  const categories = [
+    ["all", zh ? "全部" : "All", null],
+    ["rules", zh ? "规则" : "Rules", scopeRules.length],
+    ["skills", zh ? "技能" : "Skills", skillCount],
+    ["hooks", "Hooks", scopeHooks.length],
+    ["plugins", zh ? "插件与 MCP" : "Plugins & MCP", pluginCount],
+  ] as const;
 
   const renderProjectSkillUsage = (
     usage: EntityUsageStats | undefined,
     st: ScopeSocketState,
   ) => {
+    if (!inventory.usageTelemetry) return <span className="wb-usage-muted">—</span>;
     if (scopeSessions <= 0) {
       return <span className="wb-usage-muted">{tx("manage.wb.noSessionsYet")}</span>;
     }
@@ -1649,7 +1671,7 @@ export function ManagePatchbay({
     );
   };
 
-  const mcpPluginHookCount = mcpServers.length + plugins.length + scopeHooks.length;
+
   const globalRulesCount = (inventory.rules || []).filter((r) => r.scope === "global").length;
   const globalHooksCount = (inventory.hooks || []).filter((h) => h.scope === "global").length;
   const showBundledList = Boolean(q) || bundledOpen;
@@ -1884,7 +1906,19 @@ export function ManagePatchbay({
           </div>
         </header>
 
-        {isGlobalMode ? (
+        <div className="br-config-tabs">
+          {categories.map(([id, label, count]) => <button key={id} aria-pressed={section === id}
+            data-config-section={id} onClick={() => {setSection(id); setEveryProject(false);}}>
+            {label}{count !== null && <span>{count}</span>}
+          </button>)}
+        </div>
+        {(section === "rules" || section === "hooks") && <label className="br-every">
+          <input type="checkbox" checked={everyProject} onChange={e => setEveryProject(e.target.checked)} />
+          {zh ? "包括其他项目" : "Include other projects"}
+        </label>}
+        <details className="br-usage">
+          <summary>{zh ? "上下文估算与使用记录" : "Context estimates and usage"}</summary>
+        {!inventory.usageTelemetry ? <p>{zh ? "暂无使用统计" : "No usage data yet"}</p> : isGlobalMode ? (
           <div className="wb-telemetry-strip" data-slot="scope-telemetry-strip">
             <div className="wb-telemetry-metrics is-global-grid">
               <div className="wb-stat-block">
@@ -2056,6 +2090,8 @@ export function ManagePatchbay({
           </div>
         )}
 
+        </details>
+
         {bannerErr && (
           <div className="manage-feedback-banner" role="alert">
             <span>{bannerErr}</span>
@@ -2087,7 +2123,7 @@ export function ManagePatchbay({
           </div>
         ) : (
           <div className="wb-sections">
-            {(scopeRules.length > 0 || !q) && (
+            {showRules && (scopeRules.length > 0 || !q) && (
               <section className="wb-section" data-slot="wb-rules-section">
                 <div className="wb-section-head">
                   <span className="pb-group-kicker">
@@ -2106,6 +2142,9 @@ export function ManagePatchbay({
                     const rowKey = `rule:${r.id}`;
                     const isOpen = expandedKey === rowKey;
                     const isInherited = r.scope === "global" && !isGlobalMode;
+                    const identical = inventory.rules.filter(other =>
+                      other.id !== r.id && r.content.trim() && other.content === r.content
+                    );
                     return (
                       <div
                         key={r.id}
@@ -2131,6 +2170,9 @@ export function ManagePatchbay({
                                       : "manage.wb.tagWorkspace",
                                 )}
                               </span>
+                              {identical.length > 0 && <span className="wb-tag" title={identical.map(rule => rule.displayPath).join("\n")}>
+                                {zh ? `${identical.length + 1} 份内容相同` : `${identical.length + 1} identical`}
+                              </span>}
                               <span className="wb-row-subpath">{r.displayPath}</span>
                             </span>
                             <span className="wb-row-metrics">
@@ -2179,7 +2221,7 @@ export function ManagePatchbay({
               </section>
             )}
 
-            <section className="wb-section" data-slot="wb-skills-section">
+            {showSkills && <section className="wb-section" data-slot="wb-skills-section">
               <div className="wb-section-head">
                 <span className="pb-group-kicker">
                   <Sparkles size={11} aria-hidden="true" />{" "}
@@ -2327,7 +2369,7 @@ export function ManagePatchbay({
               </div>
 
               {displayedUserSkills.length === 0 ? (
-                <p className="wb-empty-note">
+                q && skillCount > 0 ? null : <p className="wb-empty-note">
                   {tx(
                     isGlobalMode
                       ? "manage.wb.emptyLibraryFiltered"
@@ -2741,22 +2783,38 @@ export function ManagePatchbay({
                   )}
                 </div>
               )}
-            </section>
+              {catalog.length > 0 && <details className="br-catalog" open={q ? true : undefined}>
+                <summary>
+                  {zh ? `Codex 内置 ${systemCount} · 插件缓存 ${catalog.length - systemCount}`
+                      : `Codex built-ins ${systemCount} · Plugin cache ${catalog.length - systemCount}`}
+                </summary>
+                <p>{zh ? "仅显示本机文件。缓存不代表已启用，修改请到所属插件。"
+                       : "Read-only files. Cached skills may be inactive. Manage them in the owning plugin."}</p>
+                {catalog.map(entry => <details key={entry.path}>
+                  <summary>{entry.name} <span>{entry.plugin ? entry.plugin + " · " + entry.version : "Codex"}</span></summary>
+                  <p>{entry.description}</p>
+                  <code>{entry.path}</code>
+                  <button className="wb-btn-ghost" onClick={() => onCopy(entry.path, entry.path)}>
+                    {tx(copiedKey === entry.path ? "manage.common.copied" : "manage.common.copyPath")}
+                  </button>
+                </details>)}
+              </details>}
+            </section>}
 
-            {(mcpPluginHookCount > 0 || !q) && (
+            {(showHooks || showPlugins) && (mcpPluginHookCount > 0 || !q) && (
               <section className="wb-section" data-slot="wb-mcp-hooks-section">
                 <div className="wb-section-head">
                   <span className="pb-group-kicker">
                     <Plug size={11} aria-hidden="true" />{" "}
-                    {tx("manage.wb.sectionMcpHooks", { count: mcpPluginHookCount })}
+                    {section === "hooks" ? "Hooks" : section === "plugins" ? (zh ? "插件与 MCP" : "Plugins & MCP") : tx("manage.wb.sectionMcpHooks", { count: mcpPluginHookCount })}
                   </span>
                 </div>
 
                 {mcpPluginHookCount === 0 ? (
-                  <p className="wb-empty-note">{tx("manage.wb.emptyScopeMcp")}</p>
+                  <p className="wb-empty-note">{section === "hooks" ? (zh ? "此范围未找到 Hook" : "No hooks in this scope") : tx("manage.wb.emptyScopeMcp")}</p>
                 ) : (
                   <div className="wb-list">
-                    {mcpServers.map((m) => {
+                    {showPlugins && mcpServers.map((m) => {
                       const rowKey = `mcp:${m.id}`;
                       const isOpen = expandedKey === rowKey;
                       const name = resolveEntryDisplayName(m);
@@ -2866,7 +2924,7 @@ export function ManagePatchbay({
                       );
                     })}
 
-                    {plugins.map((p) => {
+                    {showPlugins && plugins.map((p) => {
                       const rowKey = `plugin:${p.id}`;
                       const isOpen = expandedKey === rowKey;
                       const name = resolveEntryDisplayName(p);
@@ -2957,7 +3015,7 @@ export function ManagePatchbay({
                       );
                     })}
 
-                    {scopeHooks.map((hk) => {
+                    {showHooks && scopeHooks.map((hk) => {
                       const rowKey = `hook:${hk.id}`;
                       const isOpen = expandedKey === rowKey;
                       const isInherited = hk.scope === "global" && !isGlobalMode;
@@ -2980,7 +3038,7 @@ export function ManagePatchbay({
                                 <SocketDot state={isInherited ? "inherited" : "mounted"} />
                                 <span className="wb-row-title">{hk.name}</span>
                                 <span className="wb-tag">
-                                  {tx("manage.wb.tagHook")} · {hk.eventName}
+                                  {hk.agent} · {hk.eventName}
                                 </span>
                                 <span className="wb-row-subpath">{hk.displayPath}</span>
                               </span>
@@ -3052,13 +3110,7 @@ export function ManagePatchbay({
                                   </button>
                                 </div>
                               </div>
-                              <pre className="manage-hook-cmd">
-                                {hk.command || hk.commandSummary}
-                              </pre>
-                              <p className="manage-readonly-caption">
-                                <Lock size={11} className="icon-shrink" aria-hidden="true" />{" "}
-                                <span>{tx("manage.hooks.readOnlyNote")}</span>
-                              </p>
+                              <HookEditor hook={hk} reload={async () => { await onReloadInventory({preserveRightMode: true}); onMutated(); }}/>
                             </div>
                           )}
                         </div>
@@ -3066,6 +3118,7 @@ export function ManagePatchbay({
                     })}
                   </div>
                 )}
+                {showHooks && <ObserverSettings onMutated={onMutated} />}
               </section>
             )}
           </div>

@@ -1,4 +1,7 @@
-export const MANAGE_ZH_CN: Record<string, string> = {
+import type { MANAGE_EN } from "./manage.en";
+import type { Paired } from "../paired";
+
+const translated = {
   "manage.tab.skills": "技能",
   "manage.tab.rules": "规则",
   "manage.tab.hooks": "钩子",
@@ -129,7 +132,6 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.skill.outOfSyncBannerSingle": "1 个工作区副本未同步",
   "manage.skill.outOfSyncBannerPlural": "{count} 个工作区副本未同步",
   "manage.skill.overwriteAndSync": "覆盖并同步",
-  "manage.skill.syncWorkspaces": "同步 {count} 个工作区",
   "manage.skill.uninstallTitle": "卸载「{name}」？",
   "manage.skill.uninstallDescStore": "将从所有工作区解除挂载；如同时删除本地库副本，会先自动备份。",
   "manage.skill.uninstallDescLocal": "该技能来自本地目录。卸载仅解除挂载，不会删除原始文件。",
@@ -149,13 +151,11 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.skill.noPreview": "暂无源码预览。",
   "manage.skill.scopeUpdateFailed": "更新挂载范围失败。",
   "manage.skill.scopeUpdateRetry": "更新挂载范围失败，请重试。",
-  "manage.skill.scopeUpdated": "范围已更新：{count} 处生效挂载（新会话生效）{extra}",
   "manage.skill.scopeExcludeAdded": "；已写入本地 .git/info/exclude",
   "manage.skill.scopeGitNoteSingle": "；注意：{labels} 未忽略 .agents/skills",
   "manage.skill.scopeGitNotePlural": "；注意：{labels} 未忽略 .agents/skills",
   "manage.skill.uninstallFailed": "卸载失败。",
   "manage.skill.uninstallRetry": "卸载请求失败，请重试。",
-  "manage.skill.uninstallDone": "已卸载「{name}」（解除 {count} 处挂载）。",
   "manage.skill.updateCheckFailed": "检查更新失败。",
   "manage.skill.updateCheckRetry": "检查更新失败，请重试。",
   "manage.skill.upgradeFailed": "升级失败，请确认远端链接有效。",
@@ -163,7 +163,6 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.skill.upgradeDone": "已更新至最新版（{lines} 行）并同步已挂载工作区副本。",
   "manage.skill.syncCopiesFailed": "同步工作区副本失败。",
   "manage.skill.syncCopiesRetry": "同步工作区副本失败，请重试。",
-  "manage.skill.syncCopiesDone": "已将最新版本同步至 {count} 个工作区。",
   "manage.source.remoteUrl": "远端直链",
   "manage.source.uploadedArchive": "上传压缩包",
   "manage.source.localImport": "本地导入",
@@ -258,7 +257,7 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.audit.manifest_path_error.guideFixable": "点击上方「规范化路径」将 ~ 展开为绝对路径（自动备份）。",
   "manage.audit.manifest_path_error.guideManual": "请删除越界条目并在「技能」标签页重新挂载。",
   "manage.audit.legacy_config_drift.label": "已退役旧配置",
-  "manage.audit.legacy_config_drift.impact": "磁盘上仍残留已退役的配置目录或令牌文件，容易与当前 ADK/Agent Lens 配置路径混淆。",
+  "manage.audit.legacy_config_drift.impact": "磁盘上仍残留已退役的配置目录或令牌文件，容易与当前 ADK/Backread 配置路径混淆。",
   "manage.audit.legacy_config_drift.guide": "确认无旧脚本依赖后，手动归档或清理该路径。",
   "manage.audit.adk_ssh_alias_drift.label": "ADK SSH 别名漂移",
   "manage.audit.adk_ssh_alias_drift.impact": "ADK 连接配置使用了裸 IPv4 地址，或引用了未在本地 SSH 配置中定义的 Host 别名。",
@@ -283,7 +282,7 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.bundle.ariaLabel": "技能清单 JSON",
   "manage.bundle.emptyError": "请先选择清单 JSON 文件或粘贴内容。",
   "manage.bundle.invalidJson": "JSON 语法无效，请检查粘贴内容。",
-  "manage.bundle.dryRunFailed": "预检失败，请确认这是有效的 Agent Lens 清单文件。",
+  "manage.bundle.dryRunFailed": "预检失败，请确认这是有效的 Backread 清单文件。",
   "manage.bundle.dryRunVerify": "预检失败，请核对清单格式。",
   "manage.bundle.importFailed": "导入未完成。",
   "manage.bundle.importRetry": "导入请求失败，请重试。",
@@ -495,8 +494,8 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.wb.statGlobalMcpValue": "{mcp} MCP · {plugins} 插件",
   "manage.wb.statGlobalMcpHooksHint": "{hooks} 钩子",
   "manage.wb.sectionGlobalRules": "规则 ({count})",
-  "manage.wb.sectionProjectSkills": "技能 ({count})",
-  "manage.wb.sectionSkillLibrary": "技能 ({count})",
+  "manage.wb.sectionProjectSkills": "可管理技能 ({count})",
+  "manage.wb.sectionSkillLibrary": "可管理技能 ({count})",
   "manage.wb.libFilterAll": "全部 ({count})",
   "manage.wb.libFilterMounted": "已挂 ({count})",
   "manage.wb.libFilterUnmounted": "本地 ({count})",
@@ -516,4 +515,6 @@ export const MANAGE_ZH_CN: Record<string, string> = {
   "manage.wb.bundledGlobalSummary": "内置插件技能 ({total})",
   "manage.wb.bundledRightMeta": "{tokens} tok",
   "manage.wb.emptyLibraryFiltered": "无匹配技能",
-};
+} as const;
+
+export const MANAGE_ZH_CN: Paired<typeof MANAGE_EN, typeof translated> = translated;

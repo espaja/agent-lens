@@ -286,6 +286,41 @@ def build_heartbeat_from_row(row: Dict[str, Any], *, now_ts: Optional[float] = N
     }
 
 
+def compute_bounty_metrics_from_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Canonical pure metrics calculation shared by writable ledger and read-only projections."""
+    counts = {
+        "total": len(rows), "running": 0, "paused": 0, "readyToMerge": 0,
+        "awaitingTriage": 0, "gateBlocked": 0, "merged": 0, "mergedEver": 0,
+        "purged": 0, "reverted": 0,
+    }
+    status_map = {
+        "PENDING": "running", "RUNNING": "running", "PAUSED": "paused",
+        "READY_TO_MERGE": "readyToMerge", "AWAITING_TRIAGE": "awaitingTriage",
+        "GATE_BLOCKED": "gateBlocked", "MERGED": "merged", "PURGED": "purged",
+        "REVERTED": "reverted",
+    }
+    latencies: List[float] = []
+    for row in rows:
+        st = str(row.get("status") or "")
+        if st in status_map:
+            counts[status_map[st]] += 1
+        if (isinstance(row.get("merge_commit_sha"), str) and row["merge_commit_sha"].strip()) or st in ("MERGED", "REVERTED"):
+            counts["mergedEver"] += 1
+        if st in ("MERGED", "PURGED", "REVERTED"):
+            tr, td = parse_iso_ts(row.get("ready_at")), parse_iso_ts(row.get("decided_at"))
+            if tr is not None and td is not None:
+                latencies.append(max(0.0, td - tr))
+    revert_rate = (counts["reverted"] / counts["mergedEver"]) if counts["mergedEver"] > 0 else 0.0
+    purge_denom = counts["purged"] + counts["mergedEver"]
+    purge_ratio = (counts["purged"] / purge_denom) if purge_denom > 0 else 0.0
+    return {
+        "revertRate": round(revert_rate, 6), "revertRatePct": round(revert_rate * 100.0, 1),
+        "decisionLatencySec": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+        "purgeRatio": round(purge_ratio, 6), "purgeRatioPct": round(purge_ratio * 100.0, 1),
+        "entryLocked": revert_rate > 0.10, "counts": counts,
+    }
+
+
 class BountyLedger:
     def __init__(self, agent_lens_home: Optional[Union[str, pathlib.Path]] = None) -> None:
         self.home_dir = resolve_agent_lens_home(agent_lens_home)
@@ -570,14 +605,18 @@ class BountyLedger:
         all_rows.sort(key=lambda r: (str(r.get("updated_at") or ""), str(r.get("created_at") or "")), reverse=True)
         return all_rows
 
-    def find_bounty_repo_hash(self, bounty_id: str, repo_hashes: Sequence[str]) -> Optional[str]:
+    def find_bounty_repo_hashes(self, bounty_id: str, repo_hashes: Sequence[str]) -> List[str]:
         unique = list(dict.fromkeys(str(h) for h in repo_hashes if str(h).strip()))
         if not unique or not bounty_id:
-            return None
+            return []
         ph = ", ".join("?" for _ in unique)
         with self._connect() as conn:
             found = {str(r["repo_hash"]) for r in conn.execute(f"SELECT repo_hash FROM bounties WHERE id = ? AND repo_hash IN ({ph})", [bounty_id, *unique]).fetchall()}
-        return next((rh for rh in unique if rh in found), None)
+        return [rh for rh in unique if rh in found]
+
+    def find_bounty_repo_hash(self, bounty_id: str, repo_hashes: Sequence[str]) -> Optional[str]:
+        hits = self.find_bounty_repo_hashes(bounty_id, repo_hashes)
+        return hits[0] if hits else None
 
     def record_gate_run(
         self, *, repo_hash: str, bounty_id: str, strike: int, stage: str, command: str, exit_code: int,
@@ -623,28 +662,7 @@ class BountyLedger:
 
     def compute_metrics(self, repo_hash: str, rows: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
         rows = self.list_bounties(repo_hash) if rows is None else rows
-        counts = {"total": len(rows), "running": 0, "paused": 0, "readyToMerge": 0, "awaitingTriage": 0, "gateBlocked": 0, "merged": 0, "mergedEver": 0, "purged": 0, "reverted": 0}
-        status_map = {"PENDING": "running", "RUNNING": "running", "PAUSED": "paused", "READY_TO_MERGE": "readyToMerge", "AWAITING_TRIAGE": "awaitingTriage", "GATE_BLOCKED": "gateBlocked", "MERGED": "merged", "PURGED": "purged", "REVERTED": "reverted"}
-        latencies: List[float] = []
-        for row in rows:
-            st = str(row.get("status") or "")
-            if st in status_map:
-                counts[status_map[st]] += 1
-            if (isinstance(row.get("merge_commit_sha"), str) and row["merge_commit_sha"].strip()) or st in ("MERGED", "REVERTED"):
-                counts["mergedEver"] += 1
-            if st in ("MERGED", "PURGED", "REVERTED"):
-                tr, td = parse_iso_ts(row.get("ready_at")), parse_iso_ts(row.get("decided_at"))
-                if tr is not None and td is not None:
-                    latencies.append(max(0.0, td - tr))
-        revert_rate = (counts["reverted"] / counts["mergedEver"]) if counts["mergedEver"] > 0 else 0.0
-        purge_denom = counts["purged"] + counts["mergedEver"]
-        purge_ratio = (counts["purged"] / purge_denom) if purge_denom > 0 else 0.0
-        return {
-            "revertRate": round(revert_rate, 6), "revertRatePct": round(revert_rate * 100.0, 1),
-            "decisionLatencySec": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
-            "purgeRatio": round(purge_ratio, 6), "purgeRatioPct": round(purge_ratio * 100.0, 1),
-            "entryLocked": revert_rate > 0.10, "counts": counts,
-        }
+        return compute_bounty_metrics_from_rows(rows)
 
     @staticmethod
     def to_public_card(row: Dict[str, Any]) -> Dict[str, Any]:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Default headless CLI runner bridge for Agent Lens Bounty Hall (AGENT_LENS_RUNNER_CMD).
+# Default headless CLI runner bridge for Backread Bounty Hall (AGENT_LENS_RUNNER_CMD).
 # Consumes BOUNTY_FILE, BOUNTY_STRIKE, and GATE_DIAGNOSTICS_FILE injected by lens_data.bounty.engine.
 #
 # Tiered KV-Cache & Context Strategy:
@@ -22,10 +22,28 @@ NO_RESUME="${AGENT_LENS_NO_RESUME:-0}"
 
 FULL_PROMPT="Complete the following bounty specification strictly within the current repository worktree. Do not modify read-only protected paths:"$'\n\n'"$(cat "${BOUNTY_FILE}")"
 
-if [[ "${STRIKE}" -gt 0 && -n "${GATE_DIAGNOSTICS_FILE:-}" && -s "${GATE_DIAGNOSTICS_FILE}" ]]; then
+# Only trust an explicit engine-owned steering file outside the runner-writable worktree (R2).
+# Fail closed if BOUNTY_STEERING_FILE is explicitly set in the environment (even empty "") and cannot be safely loaded (R11).
+STEERING_CONTENT=""
+if [[ -n "${BOUNTY_STEERING_FILE+x}" ]]; then
+  if [[ -z "${BOUNTY_STEERING_FILE}" || -L "${BOUNTY_STEERING_FILE}" || ! -f "${BOUNTY_STEERING_FILE}" || ! -r "${BOUNTY_STEERING_FILE}" || ! -s "${BOUNTY_STEERING_FILE}" ]]; then
+    echo "[bounty_runner] Error: BOUNTY_STEERING_FILE is missing, symlinked, empty, or unreadable." >&2
+    exit 2
+  fi
+  STEERING_CONTENT="$(cat "${BOUNTY_STEERING_FILE}")"
+fi
+
+if [[ "${STRIKE}" -gt 0 && -n "${GATE_DIAGNOSTICS_FILE:-}" && ! -L "${GATE_DIAGNOSTICS_FILE}" && -f "${GATE_DIAGNOSTICS_FILE}" && -s "${GATE_DIAGNOSTICS_FILE}" ]]; then
   DIAG_CONTENT="$(cat "${GATE_DIAGNOSTICS_FILE}")"
   FULL_PROMPT="${FULL_PROMPT}"$'\n\n'"Previous gate check failed on strike ${STRIKE}. Fix all reported issues below:"$'\n'"${DIAG_CONTENT}"
   RESUME_PROMPT="Previous gate check failed on strike ${STRIKE}. Keep all hard invariants from ${BOUNTY_FILE} and read-only protected paths intact, and fix all reported issues below:"$'\n\n'"${DIAG_CONTENT}"
+  if [[ -n "${STEERING_CONTENT}" && "${STEERING_CONTENT}" != "${DIAG_CONTENT}" ]]; then
+    FULL_PROMPT="${FULL_PROMPT}"$'\n\n'"Human steering and preserved checkpoint context (follow strictly):"$'\n'"${STEERING_CONTENT}"
+    RESUME_PROMPT="${RESUME_PROMPT}"$'\n\n'"Human steering and preserved checkpoint context (follow strictly):"$'\n'"${STEERING_CONTENT}"
+  fi
+elif [[ -n "${STEERING_CONTENT}" ]]; then
+  FULL_PROMPT="${FULL_PROMPT}"$'\n\n'"Human steering and preserved checkpoint context (follow strictly):"$'\n'"${STEERING_CONTENT}"
+  RESUME_PROMPT="${FULL_PROMPT}"
 else
   RESUME_PROMPT="${FULL_PROMPT}"
 fi
@@ -57,6 +75,34 @@ else
   esac
 fi
 
+_exec_with_handoff_ack() {
+  local target_bin="$1"
+  local ack_file="${BOUNTY_HANDOFF_ACK_FILE:-}"
+  local ack_token="${BOUNTY_HANDOFF_ACK_TOKEN:-}"
+  unset BOUNTY_HANDOFF_ACK_FILE BOUNTY_HANDOFF_ACK_TOKEN
+  # Verify target executable before writing receipt so missing/non-executable binaries never touch ack_file
+  local resolved_bin=""
+  if ! resolved_bin="$(command -v -- "${target_bin}" 2>/dev/null)" || [[ -z "${resolved_bin}" ]]; then
+    echo "[bounty_runner] exec: ${target_bin}: not found" >&2
+    exit 127
+  fi
+  if [[ ! -x "${resolved_bin}" || -d "${resolved_bin}" ]]; then
+    echo "[bounty_runner] exec: ${resolved_bin}: cannot execute: Permission denied" >&2
+    exit 126
+  fi
+  if [[ -n "${ack_file}" && -n "${ack_token}" && ! -L "${ack_file}" ]]; then
+    printf '%s\n' "${ack_token}" > "${ack_file}"
+  fi
+  shopt -s execfail
+  set +e
+  exec "$@"
+  local rc=$?
+  if [[ -n "${ack_file}" && ! -L "${ack_file}" ]]; then
+    rm -f "${ack_file}"
+  fi
+  exit "${rc}"
+}
+
 run_with_cli() {
   local cli="$1"
   local -a extra_flags=()
@@ -67,9 +113,9 @@ run_with_cli() {
   case "$cli" in
     agy)
       if [[ "${USE_RESUME}" == "1" ]]; then
-        exec agy -p "${RESUME_PROMPT}" --continue ${extra_flags[@]+"${extra_flags[@]}"}
+        _exec_with_handoff_ack agy -p "${RESUME_PROMPT}" --continue ${extra_flags[@]+"${extra_flags[@]}"}
       else
-        exec agy -p "${FULL_PROMPT}" ${extra_flags[@]+"${extra_flags[@]}"}
+        _exec_with_handoff_ack agy -p "${FULL_PROMPT}" ${extra_flags[@]+"${extra_flags[@]}"}
       fi
       ;;
     claude)
@@ -89,18 +135,18 @@ run_with_cli() {
           ;;
       esac
       if [[ "${USE_RESUME}" == "1" ]]; then
-        exec claude -c -p "${RESUME_PROMPT}" ${claude_flags[@]+"${claude_flags[@]}"}
+        _exec_with_handoff_ack claude -c -p "${RESUME_PROMPT}" ${claude_flags[@]+"${claude_flags[@]}"}
       else
-        exec claude -p "${FULL_PROMPT}" ${claude_flags[@]+"${claude_flags[@]}"}
+        _exec_with_handoff_ack claude -p "${FULL_PROMPT}" ${claude_flags[@]+"${claude_flags[@]}"}
       fi
       ;;
     codex)
       if [[ "${USE_RESUME}" == "1" ]]; then
-        exec codex exec resume --last "${RESUME_PROMPT}"
+        _exec_with_handoff_ack codex exec resume --last "${RESUME_PROMPT}"
       elif [[ "${EXEC_POLICY}" == "review" ]]; then
-        exec codex exec "${FULL_PROMPT}"
+        _exec_with_handoff_ack codex exec "${FULL_PROMPT}"
       else
-        exec codex exec --full-auto "${FULL_PROMPT}"
+        _exec_with_handoff_ack codex exec --full-auto "${FULL_PROMPT}"
       fi
       ;;
     gemini)
@@ -120,9 +166,9 @@ run_with_cli() {
           ;;
       esac
       if [[ "${USE_RESUME}" == "1" ]]; then
-        exec gemini --resume latest -p "${RESUME_PROMPT}" ${gemini_flags[@]+"${gemini_flags[@]}"}
+        _exec_with_handoff_ack gemini --resume latest -p "${RESUME_PROMPT}" ${gemini_flags[@]+"${gemini_flags[@]}"}
       else
-        exec gemini -p "${FULL_PROMPT}" ${gemini_flags[@]+"${gemini_flags[@]}"}
+        _exec_with_handoff_ack gemini -p "${FULL_PROMPT}" ${gemini_flags[@]+"${gemini_flags[@]}"}
       fi
       ;;
     *)

@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 from contextlib import closing, ExitStack
 from datetime import datetime
 from pathlib import Path
@@ -293,10 +294,42 @@ def codex_input(body: str) -> tuple[str, str]:
     return "user", body
 
 
+_READ_MESSAGES_CACHE_LOCK = threading.Lock()
+_READ_MESSAGES_CACHE: dict[tuple, tuple[tuple, bool, int]] = {}
+_MAX_READ_MESSAGES_CACHE = 256
+
+
+def _source_file_cache_key(source: Source) -> tuple | None:
+    if source.inline:
+        return None
+    paths = (source.path, *source.parts)
+    sigs = []
+    for p in paths:
+        try:
+            st = os.stat(str(p))
+            sigs.append((str(p), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            return None
+    return (source.app, bool(source.system), tuple(sigs))
+
+
 def read_messages(source: Source):
     """Select visible text only. Never ingest system prompts, reasoning or tool payloads."""
+    cache_key = _source_file_cache_key(source)
+    if cache_key is not None:
+        with _READ_MESSAGES_CACHE_LOCK:
+            hit = _READ_MESSAGES_CACHE.get(cache_key)
+        if hit is not None:
+            return list(hit[0]), hit[1], hit[2]
+
     if source.app == "Trae CN":
-        return read_summaries(source)
+        res_rows, res_auto, res_bad = read_summaries(source)
+        if cache_key is not None and res_bad == 0:
+            with _READ_MESSAGES_CACHE_LOCK:
+                if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
+                    _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)
+                _READ_MESSAGES_CACHE[cache_key] = (tuple(res_rows), res_auto, res_bad)
+        return res_rows, res_auto, res_bad
     messages = list(source.inline)
     posts = []
     fallback = []
@@ -450,7 +483,13 @@ def read_messages(source: Source):
             "you are executing agent lens flywheel",
         )
     )
-    return result, system or automated or not turn, malformed
+    is_auto = system or automated or not turn
+    if cache_key is not None and malformed == 0:
+        with _READ_MESSAGES_CACHE_LOCK:
+            if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
+                _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)
+            _READ_MESSAGES_CACHE[cache_key] = (tuple(result), is_auto, malformed)
+    return result, is_auto, malformed
 
 
 _SCHEMA = """
@@ -540,7 +579,7 @@ def sync_archive(home: Path) -> dict:
                     system = source.system
                     key = "partial:" + key
                 first = next((m[2] for m in messages if m[1] in ("user", "intent")), "")
-                title = scrub_sensitive_text(" ".join((source.title or first).split())[:160])
+                title = " ".join(scrub_sensitive_text(source.title or first).split())[:160]
                 if not title and system and messages:
                     title = (
                         source.app + " · " + datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
@@ -708,7 +747,7 @@ def browse(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Import local conversation text into a private archive")
+    parser = argparse.ArgumentParser(prog="backread sync-sessions", description="Import local conversation text into a private archive")
     parser.add_argument("--dry-run", action="store_true", help="Count available sources without writing")
     if parser.parse_args().dry_run:
         from collections import Counter
