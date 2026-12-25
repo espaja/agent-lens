@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Command, RefreshCw } from "lucide-react";
+import { ApiError } from "../../api/client";
 import { fetchUsageDashboard } from "../../api/usageClient";
 import { t, useLocale } from "../../i18n/locale";
 import type {
@@ -172,7 +173,12 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) {
-          const msg = err instanceof Error ? err.message : t("usage.status.error", undefined, locale);
+          const isStale404 = err instanceof ApiError && err.status === 404;
+          const msg = isStale404
+            ? t("usage.status.staleServer", undefined, locale)
+            : err instanceof Error
+              ? err.message
+              : t("usage.status.error", undefined, locale);
           setError(msg);
           setLoading(false);
           setSyncing(false);

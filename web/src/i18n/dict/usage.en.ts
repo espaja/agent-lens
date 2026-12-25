@@ -130,6 +130,7 @@ export const USAGE_EN: Record<string, string> = {
 
   "usage.status.loading": "Scanning local agent logs…",
   "usage.status.error": "Failed to load usage statistics.",
+  "usage.status.staleServer": "The running Backread server does not include /api/usage yet (404). Restart Backread (./scripts/dev.sh --prod or Backread.command) and reload.",
   "usage.status.stale": "Refresh failed; keeping previous snapshot.",
   "usage.status.empty": "No local token usage events matched the current filters.",
   "usage.status.meta": "{events} events · {files} files · {ms}ms",

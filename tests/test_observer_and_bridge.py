@@ -1662,6 +1662,130 @@ class TestObserverBridgeAndHardening(unittest.TestCase):
             self.assertEqual(json.loads(raw1.decode("utf-8"))["version"], 1)
             self.assertEqual(json.loads(raw2.decode("utf-8"))["version"], 2)
 
+            # 5. Matter mutations: strict same-local-origin, no-CORS (including OPTIONS & validation errors), and strict booleans BEFORE backup/mutation
+            old_xdg_m = os.environ.get("XDG_DATA_HOME")
+            xdg_m = root / "xdg_matters_p0"
+            os.environ["XDG_DATA_HOME"] = str(xdg_m)
+            try:
+                matter_post_routes = (
+                    "/api/matters/init",
+                    "/api/matters/seed",
+                    "/api/matters/playbooks",
+                    "/api/matters/buffer",
+                    "/api/matters/import",
+                    "/api/matters/attach",
+                    "/api/matters/m-test/focus",
+                    "/api/matters/m-test/claim",
+                    "/api/matters/m-test/external-chat",
+                    "/api/matters/m-test/trace",
+                    "/api/matters/m-test/wait",
+                    "/api/matters/m-test/resolve",
+                    "/api/matters/m-test/link",
+                    "/api/matters/m-test/review",
+                    "/api/matters/m-test/fold",
+                    "/api/matters/m-test/note",
+                )
+                for mpath in matter_post_routes:
+                    st_cp, h_cp, _ = dispatch_request(
+                        "POST", mpath, store, host="127.0.0.1:4318", origin="http://127.0.0.1:9999", body=b"{}",
+                    )
+                    self.assertEqual(st_cp, 403, f"Cross-port origin must be blocked on {mpath}")
+                    self.assertNotIn("Access-Control-Allow-Origin", h_cp)
+
+                    st_no, h_no, _ = dispatch_request(
+                        "POST", mpath, store, host="127.0.0.1:4318", origin="", body=b"{}",
+                    )
+                    self.assertEqual(st_no, 403, f"Originless POST must be blocked on {mpath}")
+                    self.assertNotIn("Access-Control-Allow-Origin", h_no)
+
+                    st_opt_bad, h_opt_bad, _ = dispatch_request(
+                        "OPTIONS", mpath, store, host="127.0.0.1:4318", origin="http://127.0.0.1:9999",
+                    )
+                    self.assertEqual(st_opt_bad, 403, f"Cross-port OPTIONS must be blocked on {mpath}")
+                    self.assertNotIn("Access-Control-Allow-Origin", h_opt_bad)
+
+                    st_opt_ok, h_opt_ok, _ = dispatch_request(
+                        "OPTIONS", mpath, store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    )
+                    self.assertEqual(st_opt_ok, 204, f"Same-origin OPTIONS must succeed without CORS on {mpath}")
+                    self.assertNotIn("Access-Control-Allow-Origin", h_opt_ok)
+
+                # Seed a real matter (verify 201 no-CORS), then confirm invalid booleans fail with 400 no-CORS and ZERO new .bak files
+                st_seed, h_seed, b_seed = dispatch_request(
+                    "POST", "/api/matters/seed", store,
+                    host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    body=json.dumps({"seedText": "Strict boolean matter", "isPinned": False, "scheduleReview": True}).encode("utf-8"),
+                    repo_path=repo,
+                )
+                self.assertEqual(st_seed, 201, b_seed.decode("utf-8"))
+                self.assertNotIn("Access-Control-Allow-Origin", h_seed)
+                seeded_code = json.loads(b_seed.decode("utf-8"))["matter"]["code"]
+                self.assertEqual(json.loads(b_seed.decode("utf-8"))["matter"]["reviewIntervalDays"], 1)
+
+                # scheduleReview=false and scheduleReview=3 both work cleanly
+                st_sr_false, _, b_sr_false = dispatch_request(
+                    "POST", "/api/matters/seed", store,
+                    host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    body=json.dumps({"seedText": "No review matter", "scheduleReview": False}).encode("utf-8"),
+                    repo_path=repo,
+                )
+                self.assertEqual(st_sr_false, 201, b_sr_false.decode("utf-8"))
+                self.assertIsNone(json.loads(b_sr_false.decode("utf-8"))["matter"]["reviewDueDate"])
+
+                st_sr_int, _, b_sr_int = dispatch_request(
+                    "POST", "/api/matters/seed", store,
+                    host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    body=json.dumps({"seedText": "3-day review matter", "scheduleReview": 3}).encode("utf-8"),
+                    repo_path=repo,
+                )
+                self.assertEqual(st_sr_int, 201, b_sr_int.decode("utf-8"))
+                self.assertEqual(json.loads(b_sr_int.decode("utf-8"))["matter"]["reviewIntervalDays"], 3)
+
+                ledger_dir = xdg_m / "agent-lens"
+                baks_before = sorted(p.name for p in ledger_dir.glob("*.bak"))
+                invalid_bool_cases = [
+                    ("/api/matters/seed", {"seedText": "x", "isPinned": "false"}),
+                    ("/api/matters/seed", {"seedText": "x", "localOnly": "false"}),
+                    ("/api/matters/seed", {"seedText": "x", "scheduleReview": "false"}),
+                    ("/api/matters/seed", {"seedText": "x", "scheduleReview": -1}),
+                    ("/api/matters/import", {"content": "hello", "dryRun": "false"}),
+                    (f"/api/matters/{seeded_code}/trace", {"summary": "step", "setResumePoint": "false"}),
+                    (f"/api/matters/{seeded_code}/fold", {"brief": "b", "auto": "false"}),
+                    (f"/api/matters/{seeded_code}/fold", {"brief": "b", "force": "false"}),
+                    (f"/api/matters/{seeded_code}/fold", {"brief": "b", "clearBrief": "false"}),
+                    (f"/api/matters/{seeded_code}/fold", {"brief": "b", "lockBrief": "false"}),
+                ]
+                for bpath, bpayload in invalid_bool_cases:
+                    st_bad_b, h_bad_b, raw_bad_b = dispatch_request(
+                        "POST", bpath, store,
+                        host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                        body=json.dumps(bpayload).encode("utf-8"),
+                        repo_path=repo,
+                    )
+                    self.assertEqual(st_bad_b, 400, f"Expected 400 on {bpath} {bpayload}: {raw_bad_b.decode('utf-8')}")
+                    self.assertEqual(json.loads(raw_bad_b.decode("utf-8"))["error"], "invalid_boolean_field")
+                    self.assertNotIn("Access-Control-Allow-Origin", h_bad_b)
+
+                # Zero backup files created when validation fails
+                baks_after = sorted(p.name for p in ledger_dir.glob("*.bak"))
+                self.assertEqual(baks_after, baks_before, "Invalid boolean payloads must fail BEFORE snapshot_backup")
+
+                # Mock-only POST /api/matters/import also rejects dryRun="false" with 400 no-CORS
+                st_mock_b, h_mock_b, raw_mock_b = dispatch_request(
+                    "POST", "/api/matters/import", store,
+                    host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    body=json.dumps({"content": "a\tb", "dryRun": "false"}).encode("utf-8"),
+                    mock_only=True,
+                )
+                self.assertEqual(st_mock_b, 400)
+                self.assertEqual(json.loads(raw_mock_b.decode("utf-8"))["error"], "invalid_boolean_field")
+                self.assertNotIn("Access-Control-Allow-Origin", h_mock_b)
+            finally:
+                if old_xdg_m is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg_m
+
 
 if __name__ == "__main__":
     unittest.main()

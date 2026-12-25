@@ -130,6 +130,7 @@ export const USAGE_ZH_CN: Record<string, string> = {
 
   "usage.status.loading": "正在扫描本机 Agent 日志…",
   "usage.status.error": "加载用量统计失败。",
+  "usage.status.staleServer": "当前运行中的 Backread 后端版本过旧（/api/usage 返回 404）。请重启 Backread 服务（运行 ./scripts/dev.sh --prod 或重新打开 Backread.command）后刷新页面。",
   "usage.status.stale": "本次刷新失败，继续保留上一次统计快照。",
   "usage.status.empty": "当前筛选条件下暂无本地用量记录。",
   "usage.status.meta": "{events} 条调用 · {files} 个文件 · {ms}ms",

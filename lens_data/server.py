@@ -401,8 +401,18 @@ def _is_sensitive_bounty_path(path: str, verb: str = "") -> bool:
     return path.startswith("/api/bounties/") and any(path.endswith(sfx) for sfx in _SENSITIVE_BOUNTY_SUFFIXES)
 
 
+def _is_sensitive_matter_path(path: str, verb: str = "") -> bool:
+    if not (path == "/api/matters" or path.startswith("/api/matters/")):
+        return False
+    return verb.upper() in ("POST", "OPTIONS")
+
+
 def _uses_no_cors_strict_policy(path: str, verb: str = "") -> bool:
-    return _is_strict_option2_path(path) or _is_sensitive_bounty_path(path, verb=verb)
+    return (
+        _is_strict_option2_path(path)
+        or _is_sensitive_bounty_path(path, verb=verb)
+        or _is_sensitive_matter_path(path, verb=verb)
+    )
 
 
 def _is_loopback_peer(client_address: str) -> bool:
@@ -1070,7 +1080,8 @@ def dispatch_request(
     path, query = parsed.path, parse_qs(parsed.query)
     is_strict_opt2 = _is_strict_option2_path(path)
     is_sensitive_bounty = _is_sensitive_bounty_path(path, verb=verb)
-    is_no_cors_route = is_strict_opt2 or is_sensitive_bounty
+    is_sensitive_matter = _is_sensitive_matter_path(path, verb=verb)
+    is_no_cors_route = is_strict_opt2 or is_sensitive_bounty or is_sensitive_matter
 
     if verb == "OPTIONS":
         if is_no_cors_route:
@@ -1079,7 +1090,7 @@ def dispatch_request(
             return int(HTTPStatus.NO_CONTENT), {"Vary": "Origin", "Content-Length": "0"}, b""
         return int(HTTPStatus.NO_CONTENT), {**_cors_headers(origin), "Content-Length": "0"}, b""
 
-    if is_strict_opt2 or (
+    if is_strict_opt2 or is_sensitive_matter or (
         is_sensitive_bounty
         and (bool(host) or bool(origin) or bool(sec_fetch_site) or bool(expected_local_token))
     ):
@@ -1130,39 +1141,43 @@ def dispatch_request(
                 return _json_response(HTTPStatus.OK, report, origin=origin)
             except BountyError as exc:
                 return _bounty_error_response(exc, origin=origin)
-        if mock_only and path == "/api/matters/import" and bool(payload.get("dryRun", False)):
-            from .matter_ledger.sync import import_legacy_text
-
+        if mock_only and path == "/api/matters/import":
             try:
-                imp_res = import_legacy_text(
-                    None,
-                    str(payload.get("content") or ""),
-                    source_name=str(payload.get("sourceName") or "clipboard"),
-                    dry_run=True,
-                    read_existing=False,
-                )
-                return _json_response(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "dryRun": True,
-                        "importResult": {
-                            "importedCount": imp_res["imported_count"],
-                            "pinnedCount": imp_res["pinned_count"],
-                            "waitingCount": imp_res["waiting_count"],
-                            "resolvedCount": imp_res["resolved_count"],
-                            "ungroundedActiveCount": imp_res["ungrounded_active_count"],
-                            "skippedCount": imp_res["skipped_count"],
-                            "localOnlyCount": imp_res["local_only_count"],
-                            "previewTitles": imp_res["preview_titles"],
+                dry_run_mock = _strict_bool(payload, "dryRun", False)
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message})
+            if dry_run_mock:
+                from .matter_ledger.sync import import_legacy_text
+
+                try:
+                    imp_res = import_legacy_text(
+                        None,
+                        str(payload.get("content") or ""),
+                        source_name=str(payload.get("sourceName") or "clipboard"),
+                        dry_run=True,
+                        read_existing=False,
+                    )
+                    return _json_response_no_cors(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "dryRun": True,
+                            "importResult": {
+                                "importedCount": imp_res["imported_count"],
+                                "pinnedCount": imp_res["pinned_count"],
+                                "waitingCount": imp_res["waiting_count"],
+                                "resolvedCount": imp_res["resolved_count"],
+                                "ungroundedActiveCount": imp_res["ungrounded_active_count"],
+                                "skippedCount": imp_res["skipped_count"],
+                                "localOnlyCount": imp_res["local_only_count"],
+                                "previewTitles": imp_res["preview_titles"],
+                            },
                         },
-                    },
-                    origin=origin,
-                )
-            except Exception as exc:
-                code_err = getattr(exc, "code", "ERR_IMPORT_PARSE")
-                msg_err = getattr(exc, "message", str(exc))
-                return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": code_err, "message": msg_err}, origin=origin)
+                    )
+                except Exception as exc:
+                    code_err = getattr(exc, "code", "ERR_IMPORT_PARSE")
+                    msg_err = getattr(exc, "message", str(exc))
+                    return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": code_err, "message": msg_err})
         if mock_only and path.startswith("/api/"):
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."})
@@ -1219,7 +1234,7 @@ def dispatch_request(
         if path == "/api/matters" or path.startswith("/api/matters/"):
             from .matter_ledger.http_api import handle_matters_post_api
             st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
-            return _json_response(st, res_obj, origin=origin)
+            return _json_response_no_cors(st, res_obj)
         if path == "/api/bounties" or path.startswith("/api/bounties/"):
             return _handle_bounty_post(path, payload, query, store, repo_path, agent_lens_home, origin)
         return _handle_manage_post(path, payload, store, skill_manager, repo_path, origin)

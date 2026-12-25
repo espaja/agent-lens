@@ -722,6 +722,16 @@ def handle_matters_post_api(
         for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint", "playbookId", "statusGate", "targetCode", "relation", "direction", "slug", "prompt"):
             if payload.get(field) is not None and not isinstance(payload[field], str):
                 raise LedgerError("ERR_INVALID_FIELD", f"{field} must be text")
+        for bfield in ("isPinned", "localOnly", "dryRun", "setResumePoint", "auto", "force", "clearBrief", "lockBrief"):
+            if bfield in payload and not isinstance(payload[bfield], bool):
+                raise LedgerError("invalid_boolean_field", f"Field '{bfield}' must be a JSON boolean (true or false).")
+        if "scheduleReview" in payload and payload["scheduleReview"] is not None:
+            sr_val = payload["scheduleReview"]
+            if not isinstance(sr_val, bool) and (not isinstance(sr_val, int) or sr_val < 0):
+                raise LedgerError(
+                    "invalid_boolean_field",
+                    "Field 'scheduleReview' must be a JSON boolean or non-negative integer.",
+                )
         from pathlib import Path
         from ..session_archive import snapshot_backup
         if "rawRef" in payload or "resumePoint" in payload or path.endswith("/claim"):
@@ -736,7 +746,7 @@ def handle_matters_post_api(
                 if not isinstance(ref, str) or not ref.strip().lower().startswith(("session://", "conversation://")):
                     continue
                 verify_session_ref(ref.strip(), environ=env)
-        if os.path.isfile(_db_path) and not (path.endswith("/import") and payload.get("dryRun")):
+        if os.path.isfile(_db_path) and not (path.endswith("/import") and payload.get("dryRun") is True):
             snapshot_backup(Path(_db_path))
         if path == "/api/matters/init":
             res = store.init_schema()
@@ -798,7 +808,7 @@ def handle_matters_post_api(
                 else None
             )
             curated = True
-            is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+            is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                 seed_text,
                 next_action,
                 done_when,
@@ -815,7 +825,7 @@ def handle_matters_post_api(
                 seed_text,
                 actor_source="human",
                 status_gate=raw_gate,
-                is_pinned=bool(payload.get("isPinned")),
+                is_pinned=(payload.get("isPinned") is True),
                 is_grounded=True,
                 visibility="local_only" if is_sens else "normal",
                 scope_hint=eff_scope,
@@ -843,8 +853,8 @@ def handle_matters_post_api(
                     if t_code and rel in VALID_LINK_RELATIONS:
                         store.add_link(created.code, t_code, rel)
             sched_raw = payload.get("scheduleReview")
-            if sched_raw:
-                days_val = int(sched_raw) if isinstance(sched_raw, int) and not isinstance(sched_raw, bool) else 1
+            if sched_raw is True or (isinstance(sched_raw, int) and not isinstance(sched_raw, bool) and sched_raw > 0):
+                days_val = 1 if sched_raw is True else int(sched_raw)
                 store.update_review(created.code, action="schedule", next_days=days_val)
             _, detail = get_matter_detail_api_payload(created.code, home_dir=home_dir)
             return int(HTTPStatus.CREATED), {
@@ -865,7 +875,7 @@ def handle_matters_post_api(
             verified_ref = verify_raw_ref(raw_ref_in, cwd=eff_cwd, environ=env)
             raw_scope = str(payload.get("scopeHint") or "").strip() or None
             occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
-            is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+            is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                 summary,
                 verified_ref,
                 raw_scope,
@@ -893,7 +903,7 @@ def handle_matters_post_api(
 
             raw_content = str(payload.get("content") or payload.get("rawText") or "")
             src_name = str(payload.get("sourceName") or payload.get("sourceLabel") or "clipboard").strip() or "clipboard"
-            dry_run = bool(payload.get("dryRun", False))
+            dry_run = payload.get("dryRun") is True
             db_exists = os.path.isfile(_db_path)
             if not dry_run:
                 store.init_schema()
@@ -960,7 +970,7 @@ def handle_matters_post_api(
                         store.update_gate(
                             existing.code,
                             status_gate="active",
-                            is_pinned=bool(payload.get("isPinned", False)),
+                            is_pinned=(payload.get("isPinned") is True),
                             wake_condition=None,
                         )
                     elif mode == "reopen":
@@ -1081,7 +1091,7 @@ def handle_matters_post_api(
                     short_tok = generate_ulid()[-8:].lower()
                     ref_val = raw_url if raw_url else f"extchat://{urllib.parse.quote(source_lbl)}/{short_tok}"
                     occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                         title,
                         ref_val,
                         source_lbl,
@@ -1126,7 +1136,7 @@ def handle_matters_post_api(
                     if kind == "blocker" and not step:
                         raise LedgerError("ERR_HUMAN_COPY_DRIFT", "start with an action and name its object")
                     curated = True
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                         summary,
                         step,
                         verified_ref,
@@ -1146,7 +1156,7 @@ def handle_matters_post_api(
                         next_action=step,
                         curated=curated,
                     )
-                    if bool(payload.get("setResumePoint")) and verified_ref:
+                    if (payload.get("setResumePoint") is True) and verified_ref:
                         store.fold_matter(
                             existing.code,
                             resume_point=verified_ref,
@@ -1276,8 +1286,8 @@ def handle_matters_post_api(
                     if existing is None:
                         return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
                     preview = store.fold_matter(existing.code)
-                    is_auto = bool(payload.get("auto"))
-                    force = bool(payload.get("force"))
+                    is_auto = payload.get("auto") is True
+                    force = payload.get("force") is True
                     has_brief_key = "brief" in payload
                     has_next_act_key = "nextAction" in payload
                     has_done_key = "doneWhen" in payload
@@ -1303,7 +1313,7 @@ def handle_matters_post_api(
                         facts = [t for t in preview.delta_traces if t.actor_source not in ("git", "hook", "import") and t.kind in ("progress", "grounding", "blocker")]
                         raw_brief = max(facts, key=lambda t: (t.occurred_at or t.created_at, t.id)).summary if facts else (preview.matter.current_brief or preview.matter.seed_text)
 
-                    allow_clear_brief = bool(payload.get("clearBrief"))
+                    allow_clear_brief = payload.get("clearBrief") is True
                     if not has_meta_update and not allow_clear_brief and not raw_brief:
                         return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_BRIEF", "message": "Brief summary text is required."}
 
@@ -1353,7 +1363,7 @@ def handle_matters_post_api(
 
                     lock_val: Optional[bool] = None
                     if "lockBrief" in payload:
-                        lock_val = bool(payload.get("lockBrief"))
+                        lock_val = payload["lockBrief"] is True
                     elif not is_auto and (has_brief_key or has_next_act_key or has_done_key or has_resume_key):
                         lock_val = True
 
@@ -1393,7 +1403,7 @@ def handle_matters_post_api(
                     if not raw_text:
                         return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_SUMMARY", "message": "Write a short update."}
                     low_t = raw_text.lower()
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(raw_text, existing.scope_hint, paths=(existing.scope_hint,))
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(raw_text, existing.scope_hint, paths=(existing.scope_hint,))
                     vis = "local_only" if is_sens else "normal"
 
                     done_exact = {"已完成", "已办完", "办完了", "发完了", "搞定了", "解决了", "处理完了", "done", "completed", "resolved", "fixed", "shipped"}
