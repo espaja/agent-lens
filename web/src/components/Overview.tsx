@@ -18,6 +18,7 @@ import type { MatterProfileItem } from "../types/matters";
 import { localized } from "../utils/matterCopy";
 import { AttentionEvidence } from "./AttentionEvidence";
 import { AttentionQueue } from "./AttentionQueue";
+import { UsageDashboard } from "./usage/UsageDashboard";
 
 import {
   TracePanel,
@@ -55,13 +56,35 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
   const [source, setSource] = useState("");
   const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
   const [limit, setLimit] = useState(6);
-  const [activity, setActivity] = useState(false);
-  const reading = !mockState && !activity;
+  const [viewMode, setViewMode] = useState<"recent" | "activity" | "usage">(() => {
+    if (typeof window === "undefined") return "recent";
+    const v = new URLSearchParams(window.location.search).get("view")?.trim().toLowerCase();
+    if (v === "usage") return "usage";
+    if (v === "activity") return "activity";
+    return "recent";
+  });
+  const usageMode = viewMode === "usage" && (!mockState || (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "usage"));
+  const reading = !mockState && viewMode === "recent";
+  const showActivity = !reading && !usageMode;
   const panel = useRef<HTMLDivElement>(null);
   const evidenceRef = useRef<HTMLDivElement>(null);
 
+  const selectViewMode = (next: "recent" | "activity" | "usage") => {
+    setViewMode(next);
+    if (typeof window !== "undefined" && !mockState) {
+      const params = new URLSearchParams(window.location.search);
+      if (next === "recent") params.delete("view");
+      else params.set("view", next);
+      const qs = params.toString();
+      const url = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+      if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+        window.history.replaceState(window.history.state, "", url);
+      }
+    }
+  };
+
   useEffect(() => {
-    if (reading) return;
+    if (!showActivity) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
@@ -117,7 +140,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [tick, mockState, reading]);
+  }, [tick, mockState, showActivity]);
 
   const profiles = useMemo(() => (matters ?? []).map((m) => localized(m, locale)), [matters, locale]);
   const priorities = profiles
@@ -209,32 +232,35 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
         <h1 className={mockState ? undefined : "br-title-accessible"}>{zh ? "工作概览" : "Work overview"}</h1>
         {!mockState && (
           <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
-            <button aria-pressed={!activity} onClick={() => setActivity(false)}>{zh ? "近期工作" : "Recent work"}</button>
-            <button aria-pressed={activity} onClick={() => setActivity(true)}>{zh ? "活动记录" : "Activity"}</button>
+            <button aria-pressed={viewMode === "recent"} onClick={() => selectViewMode("recent")}>{zh ? "近期工作" : "Recent work"}</button>
+            <button aria-pressed={viewMode === "activity"} onClick={() => selectViewMode("activity")}>{zh ? "活动记录" : "Activity"}</button>
+            <button aria-pressed={viewMode === "usage"} data-overview-tab="usage" onClick={() => selectViewMode("usage")}>{zh ? "用量统计" : "Usage"}</button>
           </div>
         )}
-        <button
-          className="br-refresh"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setTick((x) => x + 1);
-          }}
-          title={reading ? (zh ? "重新读取本机会话" : "Recheck local sources") : zh ? "页面可见时每 15 秒更新" : "Updates every 15 seconds while visible"}
-        >
-          {busy
-            ? zh
-              ? "正在读取"
-              : "Reading"
-            : !reading && hasAnyError
+        {!usageMode && (
+          <button
+            className="br-refresh"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setTick((x) => x + 1);
+            }}
+            title={reading ? (zh ? "重新读取本机会话" : "Recheck local sources") : zh ? "页面可见时每 15 秒更新" : "Updates every 15 seconds while visible"}
+          >
+            {busy
               ? zh
-                ? "重试"
-                : "Retry"
-              : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(lastUpdatedIso, true)}
-          <RefreshCw size={14} />
-        </button>
+                ? "正在读取"
+                : "Reading"
+              : !reading && hasAnyError
+                ? zh
+                  ? "重试"
+                  : "Retry"
+                : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(lastUpdatedIso, true)}
+            <RefreshCw size={14} />
+          </button>
+        )}
       </header>
-      {!reading && (hasAnyError || degradedSources.length > 0) && (
+      {showActivity && (hasAnyError || degradedSources.length > 0) && (
         <div role="alert" className="br-alert">
           {[
             activityError && (zh ? "会话读取失败" : "Session scan failed"),
@@ -255,7 +281,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
       )}
       {!mockState && (
         <>
-          <div hidden={activity}>
+          <div hidden={viewMode !== "recent"}>
             <LiveRecent
               tick={tick}
               onBusy={setBusy}
@@ -264,7 +290,13 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
           </div>
         </>
       )}
-      <div hidden={reading}>
+      {usageMode && (
+        <UsageDashboard
+          mockState={mockState}
+          onOpenSession={(sessionId) => onSession(sessionId)}
+        />
+      )}
+      <div hidden={!showActivity}>
       {attentionItems.length > 0 && (
         <div className="br-triage-layout" data-slot="attention-triage-workbench">
           <AttentionQueue

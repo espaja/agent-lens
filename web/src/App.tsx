@@ -283,9 +283,9 @@ export function App() {
     fetchAttention(mockState, controller.signal)
       .then((res) => {
         if (!cancelled && !controller.signal.aborted && seq === metricsReqSeqRef.current) {
-          metricsLoadedKeyRef.current = scopeKey;
           const bountyOk = Boolean(res.sourceStatus?.bounty?.available && !res.sourceStatus?.bounty?.error);
           if (bountyOk && res.metrics) {
+            metricsLoadedKeyRef.current = scopeKey;
             setMetrics(res.metrics);
           }
         }

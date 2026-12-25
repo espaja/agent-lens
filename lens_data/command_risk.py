@@ -12,7 +12,7 @@ import pathlib
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .schema import _decode_ansic_escape, scrub_sensitive_text
+from .schema import _decode_ansic_escape, _scrub_pem_keys, scrub_sensitive_text
 
 MAX_COMMAND_CHARS = 8192
 MAX_FALLBACK_SCAN_CHARS = 512 * 1024
@@ -1277,17 +1277,21 @@ def analyze_command_risk(command: str, *, truncated: bool = False) -> Dict[str, 
             "segments": [],
         }
 
+    has_pem = "PRIVATE KEY-----" in raw_full
     overflow = len(raw_segments) > MAX_SEGMENTS
     parsed_segments: List[Dict[str, Any]] = []
     highest = "safe"
     prev_head = ""
     danger_count = 0
+    first_danger_reason = ""
     overflow_danger_reason = ""
 
     for idx, (op, seg_text) in enumerate(raw_segments, start=1):
         cls, reason, head = _classify_segment(seg_text, prev_head=prev_head, operator=op)
         if cls == "danger":
             danger_count += 1
+            if not first_danger_reason:
+                first_danger_reason = reason
             if idx > MAX_SEGMENTS and not overflow_danger_reason:
                 overflow_danger_reason = reason
         elif (had_complex or input_truncated) and cls == "safe" and ("$(" in seg_text or "`" in seg_text):
@@ -1295,7 +1299,7 @@ def analyze_command_risk(command: str, *, truncated: bool = False) -> Dict[str, 
         if _RISK_RANK[cls] > _RISK_RANK[highest]:
             highest = cls
 
-        if idx <= MAX_SEGMENTS:
+        if not has_pem and idx <= MAX_SEGMENTS:
             clean_disp = " ".join(scrub_sensitive_text(seg_text[:2048]).split())
             if len(clean_disp) > MAX_SEGMENT_DISPLAY_CHARS:
                 clean_disp = clean_disp[: MAX_SEGMENT_DISPLAY_CHARS - 3].rstrip() + "..."
@@ -1309,6 +1313,35 @@ def analyze_command_risk(command: str, *, truncated: bool = False) -> Dict[str, 
                 }
             )
         prev_head = head
+
+    # Collapse multiline complete/truncated PEM blocks BEFORE segmentation for displayText
+    # while preserving all risk verdicts computed on the untouched raw command above.
+    if has_pem:
+        pem_safe_full = _scrub_pem_keys(raw_full)
+        disp_segments, _ = _tokenize_shell_chains(pem_safe_full)
+        if len(disp_segments) > MAX_SEGMENTS:
+            overflow = True
+        disp_prev_head = ""
+        for idx, (op, seg_text) in enumerate(disp_segments[:MAX_SEGMENTS], start=1):
+            cls_d, reason_d, head_d = _classify_segment(seg_text, prev_head=disp_prev_head, operator=op)
+            if (had_complex or input_truncated) and cls_d == "safe" and ("$(" in seg_text or "`" in seg_text):
+                cls_d, reason_d = "unknown", "command_substitution"
+            clean_disp = " ".join(scrub_sensitive_text(seg_text[:2048]).split())
+            if len(clean_disp) > MAX_SEGMENT_DISPLAY_CHARS:
+                clean_disp = clean_disp[: MAX_SEGMENT_DISPLAY_CHARS - 3].rstrip() + "..."
+            parsed_segments.append(
+                {
+                    "index": idx,
+                    "operator": op,
+                    "classification": cls_d,
+                    "reasonCode": reason_d,
+                    "displayText": clean_disp,
+                }
+            )
+            disp_prev_head = head_d
+        if danger_count > 0 and parsed_segments and all(s["classification"] != "danger" for s in parsed_segments):
+            parsed_segments[-1]["classification"] = "danger"
+            parsed_segments[-1]["reasonCode"] = first_danger_reason or overflow_danger_reason or "dangerous_command"
 
     if overflow_danger_reason and parsed_segments and all(s["classification"] != "danger" for s in parsed_segments):
         parsed_segments[-1]["classification"] = "danger"

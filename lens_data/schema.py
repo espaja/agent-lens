@@ -42,13 +42,8 @@ _URL_USERINFO_RE = re.compile(r"\b((?:https?|ftp|ssh|git|postgres(?:ql)?|mysql|r
 _AUTH_SCHEME_HEADER_RE = re.compile(r"(?i)\b(Authorization\s*:\s*)(Bearer|Basic|Token)\s+([^\s'\",;]+)")
 _AUTH_BARE_HEADER_RE = re.compile(r"(?i)\b(Authorization\s*:\s*)([^\s'\",;]+)")
 _BEARER_STANDALONE_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})")
-_KNOWN_TOKEN_RE = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}"
-    r"|glpat-[A-Za-z0-9_\-]{12,}"
-    r"|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|pk-(?:live-|test-)?[A-Za-z0-9_-]{12,}"
-    r"|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
-)
+_COOKIE_HEADER_PREFIX_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(?:Set-)?Cookie[ \t]*:[ \t]*")
+_TOKEN_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 _SECRET_KEY_NAMES = (
     r"(?:[A-Z0-9_]*_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passphrase|cookie)"
@@ -67,17 +62,27 @@ _JSON_SCALAR_SECRET_RE = re.compile(rf'(?i)("{_SECRET_KEY_NAMES}"\s*:\s*)(-?\d+(
 _SHELL_FLAG_SPACE_RE = re.compile(
     r"(?i)^--?(?:password|passwd|passphrase|token|secret|"
     r"api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|"
-    r"client[-_]?secret|private[-_]?key|secret[-_]?key)$"
+    r"client[-_]?secret|private[-_]?key|secret[-_]?key|"
+    r"cookie|proxy[-_]?user|(?:oauth2[-_])?bearer|http[-_]?password|ftp[-_]?password)$"
 )
 _SHELL_FLAG_EQ_KEY_RE = re.compile(
     r"(?i)^--?(?:[A-Z0-9_-]*[-_])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
-    r"client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passphrase|cookie)$"
+    r"client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|passphrase|cookie|"
+    r"proxy[-_]?user|(?:oauth2[-_])?bearer)$"
 )
 _SHELL_ENV_EQ_KEY_RE = re.compile(rf"(?i)^{_SECRET_KEY_NAMES}$")
 _KV_EQ_SECRET_RE = re.compile(rf"(?i)\b({_SECRET_KEY_NAMES})\b(\s*=\s*)({_KV_EQ_VAL_RE_PART})")
 _KV_COLON_SECRET_RE = re.compile(rf"(?i)\b({_SECRET_KEY_NAMES})\b(\s*:\s*)({_KV_COLON_VAL_RE_PART})")
 _KNOWN_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-", "pk-", "AIza", "xox", "AKIA", "eyJ")
 _SECRET_STEMS = ("pass", "token", "secret", "key", "cookie")
+_SHELL_SCAN_STEMS = (
+    "pass", "token", "secret", "key", "cookie", "user", "bearer",
+    "curl", "wget", "http", "ftp", "lftp", "aria2c", "xh",
+)
+_SHELL_CMD_WRAPPERS = frozenset({
+    "sudo", "env", "command", "nohup", "time", "builtin", "exec", "nice", "ionice", "stdbuf", "xargs", "timeout",
+})
+_AUTH_USER_FLAG_CMDS = frozenset({"curl", "wget", "http", "httpie", "xh", "ftp", "lftp", "aria2c"})
 _SHELL_OBFUSCATION_CHARS = ("'", '"', "\\", "$", "`")
 _IPV4_RE = re.compile(r"(?<![\d.])((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])")
 
@@ -298,28 +303,318 @@ _OCT_DIGITS = frozenset("01234567")
 
 
 def _scrub_pem_keys(text: str) -> str:
-    """Strictly linear O(N) PEM private key redactor immune to repeated unterminated headers."""
-    if "PRIVATE KEY-----" not in text or "-----END " not in text:
+    """Strictly linear O(N) PEM private key redactor that fails closed on unterminated blocks."""
+    if "PRIVATE KEY-----" not in text or "-----BEGIN " not in text:
         return text
+    n = len(text)
     last_end = text.rfind("-----END ")
-    if last_end < 0:
-        return text
-    out_parts: List[str] = []
+    has_more_end = last_end >= 0
+    out_parts: list[str] = []
     pos = 0
-    while pos <= last_end:
-        m_beg = _PEM_BEGIN_RE.search(text, pos, last_end)
+    while pos < n:
+        m_beg = _PEM_BEGIN_RE.search(text, pos)
         if m_beg is None:
-            break
-        m_end = _PEM_END_RE.search(text, m_beg.end())
-        if m_end is None:
             break
         out_parts.append(text[pos : m_beg.start()])
         out_parts.append("<REDACTED_PRIVATE_KEY>")
-        pos = m_end.end()
+        m_end = None
+        if has_more_end and m_beg.end() <= last_end:
+            m_end = _PEM_END_RE.search(text, m_beg.end())
+            if m_end is None:
+                has_more_end = False
+        if m_end is not None:
+            pos = m_end.end()
+            continue
+        # Unterminated PEM block (e.g. truncated by preview/line budget): fail closed
+        # monotonically to the enclosing quote terminator or end-of-text in O(N).
+        end_pos = m_beg.end()
+        delim = ""
+        if m_beg.start() >= 2 and text[m_beg.start() - 2 : m_beg.start()] in ('\\"', "\\'"):
+            delim = text[m_beg.start() - 2 : m_beg.start()]
+        elif m_beg.start() >= 1 and text[m_beg.start() - 1] in ('"', "'"):
+            delim = text[m_beg.start() - 1]
+        if delim:
+            if len(delim) == 2:
+                while end_pos < n:
+                    if text.startswith(delim, end_pos):
+                        break
+                    end_pos += 1
+            else:
+                while end_pos < n:
+                    c = text[end_pos]
+                    if delim == '"' and c == "\\" and end_pos + 1 < n:
+                        end_pos += 2
+                        continue
+                    if c == delim:
+                        break
+                    end_pos += 1
+        else:
+            end_pos = n
+        pos = end_pos
     if not out_parts:
         return text
     out_parts.append(text[pos:])
     return "".join(out_parts)
+
+
+def _scrub_cookie_headers(text: str) -> str:
+    """Strictly linear O(N) redactor for multi-value Cookie / Set-Cookie HTTP headers."""
+    if ":" not in text or "cookie" not in text.lower():
+        return text
+    n = len(text)
+    repls: list[tuple[int, int, str]] = []
+    cursor = 0
+    for m in _COOKIE_HEADER_PREFIX_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        val_start = m.end()
+        if val_start >= n or text[val_start] in ("\r", "\n"):
+            continue
+        delim = ""
+        if m.start() >= 2 and text[m.start() - 2 : m.start()] in ('\\"', "\\'"):
+            delim = text[m.start() - 2 : m.start()]
+        elif m.start() >= 1 and text[m.start() - 1] in ('"', "'"):
+            delim = text[m.start() - 1]
+        is_ansic_sq = delim == "'" and m.start() >= 2 and text[m.start() - 2] == "$"
+        pos = val_start
+        if delim:
+            if len(delim) == 2:
+                while pos < n and text[pos] not in ("\r", "\n"):
+                    if text.startswith(delim, pos):
+                        break
+                    pos += 1
+            else:
+                while pos < n and text[pos] not in ("\r", "\n"):
+                    c = text[pos]
+                    if (delim == '"' or is_ansic_sq) and c == "\\" and pos + 1 < n:
+                        pos += 2
+                        continue
+                    if c == delim:
+                        break
+                    pos += 1
+        else:
+            if text[val_start] in ('"', "'"):
+                q_ch = text[val_start]
+                pos = val_start + 1
+                while pos < n and text[pos] not in ("\r", "\n"):
+                    c = text[pos]
+                    if q_ch == '"' and c == "\\" and pos + 1 < n:
+                        pos += 2
+                        continue
+                    if c == q_ch:
+                        pos += 1
+                        break
+                    pos += 1
+                peek = pos
+                while peek < n and text[peek] in (" ", "\t"):
+                    peek += 1
+                if peek < n and text[peek] == ";":
+                    in_q = ""
+                    pos = peek + 1
+                    while pos < n and text[pos] not in ("\r", "\n"):
+                        c = text[pos]
+                        if in_q:
+                            if in_q == '"' and c == "\\" and pos + 1 < n:
+                                pos += 2
+                                continue
+                            if c == in_q:
+                                in_q = ""
+                            pos += 1
+                            continue
+                        if c in ('"', "'"):
+                            in_q = c
+                            pos += 1
+                            continue
+                        if c == "|" or (c == "&" and pos + 1 < n and text[pos + 1] == "&"):
+                            break
+                        pos += 1
+            else:
+                in_q = ""
+                while pos < n and text[pos] not in ("\r", "\n"):
+                    c = text[pos]
+                    if in_q:
+                        if in_q == '"' and c == "\\" and pos + 1 < n:
+                            pos += 2
+                            continue
+                        if c == in_q:
+                            in_q = ""
+                        pos += 1
+                        continue
+                    if c in ('"', "'"):
+                        in_q = c
+                        pos += 1
+                        continue
+                    if c == "|" or (c == "&" and pos + 1 < n and text[pos + 1] == "&"):
+                        break
+                    pos += 1
+        raw_val = text[val_start:pos]
+        trimmed = raw_val.rstrip(" \t")
+        if trimmed:
+            end_trim = val_start + len(trimmed)
+            red = _redact_shell_word_value(trimmed) if (not delim and trimmed[0] in ('"', "'")) else (
+                trimmed if _is_full_redacted(trimmed) else "<REDACTED_SECRET>"
+            )
+            if red != trimmed:
+                repls.append((val_start, end_trim, red))
+        cursor = pos
+    return _apply_replacements(text, repls)
+
+
+def _is_word_ch(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _scrub_known_token_segment(
+    seg: str,
+    base_offset: int,
+    start_is_boundary: bool,
+    end_is_boundary: bool,
+    repls: list[tuple[int, int, str]],
+) -> None:
+    """Strictly linear O(len(seg)) scanner for non-JWT known tokens inside a dot-free `[A-Za-z0-9_-]+` segment."""
+    m = len(seg)
+    if m < 14:
+        return
+    last_w = m - 1
+    if not end_is_boundary:
+        while last_w >= 0 and seg[last_w] != "-":
+            last_w -= 1
+    while last_w >= 0 and seg[last_w] == "-":
+        last_w -= 1
+    if last_w < 13:
+        return
+
+    xox_fail_until = -1
+    p = 0
+    while p <= last_w:
+        if seg[p] == "-":
+            p += 1
+            continue
+        dash = seg.find("-", p)
+        if dash < 0:
+            dash = m
+        if p > 0 or start_is_boundary:
+            if seg.startswith("glpat-", p):
+                if (last_w + 1) - (p + 6) >= 12:
+                    repls.append((base_offset + p, base_offset + last_w + 1, "<REDACTED_SECRET>"))
+                    return
+            elif seg.startswith("sk-", p) or seg.startswith("pk-", p):
+                if (last_w + 1) - (p + 3) >= 12:
+                    repls.append((base_offset + p, base_offset + last_w + 1, "<REDACTED_SECRET>"))
+                    return
+            elif seg.startswith("AIza", p):
+                if (last_w + 1) - (p + 4) >= 20:
+                    repls.append((base_offset + p, base_offset + last_w + 1, "<REDACTED_SECRET>"))
+                    return
+            elif p > xox_fail_until and p + 5 <= m and seg.startswith("xox", p) and seg[p + 3] in "baprs" and seg[p + 4] == "-":
+                stop = seg.find("_", p + 5)
+                if stop < 0:
+                    stop = m
+                x_end = stop - 1
+                if (stop < m and seg[stop] == "_") or (stop == m and not end_is_boundary):
+                    while x_end >= p + 5 and seg[x_end] != "-":
+                        x_end -= 1
+                while x_end >= p + 5 and seg[x_end] == "-":
+                    x_end -= 1
+                if (x_end + 1) - (p + 5) >= 10:
+                    repls.append((base_offset + p, base_offset + x_end + 1, "<REDACTED_SECRET>"))
+                    p = x_end + 1
+                    continue
+                xox_fail_until = stop
+            elif dash < m or end_is_boundary:
+                if p + 4 <= dash and seg.startswith("gh", p) and seg[p + 2] in "pousr" and seg[p + 3] == "_" and (dash - (p + 4)) >= 10:
+                    repls.append((base_offset + p, base_offset + dash, "<REDACTED_SECRET>"))
+                    p = dash + 1
+                    continue
+                if seg.startswith("github_pat_", p) and (dash - (p + 11)) >= 10:
+                    repls.append((base_offset + p, base_offset + dash, "<REDACTED_SECRET>"))
+                    p = dash + 1
+                    continue
+                if dash - p == 20 and seg.startswith("AKIA", p):
+                    ok_akia = True
+                    for ch_a in seg[p + 4 : p + 20]:
+                        if not (("0" <= ch_a <= "9") or ("A" <= ch_a <= "Z")):
+                            ok_akia = False
+                            break
+                    if ok_akia:
+                        repls.append((base_offset + p, base_offset + dash, "<REDACTED_SECRET>"))
+                        p = dash + 1
+                        continue
+        p = dash + 1
+
+
+def _scrub_known_tokens(text: str) -> str:
+    """Strictly linear O(N) known-token redactor replacing backtracking regex scans."""
+    if not any(pfx in text for pfx in _KNOWN_TOKEN_PREFIXES):
+        return text
+    n = len(text)
+    repls: list[tuple[int, int, str]] = []
+    for m_run in _TOKEN_RUN_RE.finditer(text):
+        r_start, r_end = m_run.start(), m_run.end()
+        if r_end - r_start < 14:
+            continue
+        run = m_run.group(0)
+        if not any(pfx in run for pfx in _KNOWN_TOKEN_PREFIXES):
+            continue
+        run_start_b = r_start == 0 or not _is_word_ch(text[r_start - 1])
+        run_end_b = r_end == n or not _is_word_ch(text[r_end])
+        if "." not in run:
+            _scrub_known_token_segment(run, r_start, run_start_b, run_end_b, repls)
+            continue
+
+        m_len = len(run)
+        segs: list[tuple[int, int]] = []
+        s_idx = 0
+        while True:
+            dot = run.find(".", s_idx)
+            if dot < 0:
+                segs.append((s_idx, m_len))
+                break
+            segs.append((s_idx, dot))
+            s_idx = dot + 1
+
+        num_segs = len(segs)
+        k = 0
+        while k < num_segs:
+            s0, e0 = segs[k]
+            matched_jwt = False
+            if k + 2 < num_segs and (e0 - s0) >= 13:
+                s1, e1 = segs[k + 1]
+                s2, e2 = segs[k + 2]
+                if (e1 - s1) >= 10 and (e2 - s2) >= 10:
+                    seg2_end_b = (k + 2 < num_segs - 1) or run_end_b
+                    w2 = e2 - 1
+                    if not seg2_end_b:
+                        while w2 >= s2 and run[w2] != "-":
+                            w2 -= 1
+                    while w2 >= s2 and run[w2] == "-":
+                        w2 -= 1
+                    if (w2 + 1) - s2 >= 10:
+                        seg0_start_b = (k > 0) or run_start_b
+                        search_p = s0
+                        jwt_start = -1
+                        while search_p <= e0 - 13:
+                            hit = run.find("eyJ", search_p, e0)
+                            if hit < 0 or (e0 - hit) < 13:
+                                break
+                            if (hit == s0 and seg0_start_b) or (hit > s0 and run[hit - 1] == "-"):
+                                jwt_start = hit
+                                break
+                            search_p = hit + 3
+                        if jwt_start >= 0:
+                            if jwt_start > s0:
+                                _scrub_known_token_segment(
+                                    run[s0:jwt_start], r_start + s0, seg0_start_b, True, repls
+                                )
+                            repls.append((r_start + jwt_start, r_start + w2 + 1, "<REDACTED_SECRET>"))
+                            matched_jwt = True
+                            k += 3
+            if not matched_jwt:
+                seg_start_b = (k > 0) or run_start_b
+                seg_end_b = (k < num_segs - 1) or run_end_b
+                _scrub_known_token_segment(run[s0:e0], r_start + s0, seg_start_b, seg_end_b, repls)
+                k += 1
+    return _apply_replacements(text, repls)
 
 
 def _decode_ansic_escape(text: str, pos: int) -> tuple[str, int]:
@@ -598,12 +893,15 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
         return []
     if not any(ch in text for ch in _SHELL_OBFUSCATION_CHARS):
         low_t = text.lower()
-        if not any(stem in low_t for stem in _SECRET_STEMS):
+        if not any(stem in low_t for stem in _SHELL_SCAN_STEMS):
             return []
     n = len(text)
     i = 0
     expect_secret_value = False
+    expect_user_colon_value = False
     skip_next_as_redir_target = False
+    cmd_head = ""
+    wrapper_seen = False
     replacements: List[tuple[int, int, str]] = []
 
     while i < n:
@@ -638,12 +936,15 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
             if skip_next_as_redir_target:
                 skip_next_as_redir_target = False
                 continue
-            if expect_secret_value:
+            if expect_secret_value or expect_user_colon_value:
+                was_colon = expect_user_colon_value and not expect_secret_value
                 expect_secret_value = False
+                expect_user_colon_value = False
                 word_raw = text[word_start:word_end]
-                red = _redact_shell_word_value(word_raw)
-                if red != word_raw:
-                    replacements.append((word_start, word_end, red))
+                if (not was_colon) or ":" in word_raw:
+                    red = _redact_shell_word_value(word_raw)
+                    if red != word_raw:
+                        replacements.append((word_start, word_end, red))
             continue
         # Process substitutions `<(...)` / `>(...)` are shell words (not redirect operators)
         if not (ch in ("<", ">") and i + 1 < n and text[i + 1] == "("):
@@ -671,7 +972,10 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                 continue
         if ch in ("\n", "\r", ";", "|", "&", "(", ")"):
             expect_secret_value = False
+            expect_user_colon_value = False
             skip_next_as_redir_target = False
+            cmd_head = ""
+            wrapper_seen = False
             i += 1
             continue
 
@@ -915,8 +1219,66 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                 replacements.append((word_start, word_end, red))
             continue
 
+        if expect_user_colon_value:
+            expect_user_colon_value = False
+            if ":" in word_logical:
+                red = _redact_shell_word_value(word_raw)
+                if red != word_raw:
+                    replacements.append((word_start, word_end, red))
+                continue
+
+        if not cmd_head:
+            if eq_pos >= 0 and not word_logical.startswith("-"):
+                pass
+            elif wrapper_seen and (
+                word_logical.startswith("-")
+                or (word_logical.isascii() and word_logical.replace(".", "", 1).rstrip("smhd").isdigit())
+            ):
+                pass
+            else:
+                cand_head = word_logical.rsplit("/", 1)[-1].lower()
+                if cand_head in _SHELL_CMD_WRAPPERS:
+                    wrapper_seen = True
+                else:
+                    cmd_head = cand_head
+                    wrapper_seen = False
+
+        if (
+            cmd_head == "curl"
+            and len(word_logical) > 2
+            and not word_logical.startswith("--")
+            and word_logical[:2] in ("-u", "-U", "-b")
+        ):
+            if word_raw[:2] in ("-u", "-U", "-b"):
+                val_raw = word_raw[2:]
+                red = _redact_shell_word_value(val_raw)
+                if red != val_raw:
+                    replacements.append((word_start + 2, word_end, red))
+            elif not _is_full_redacted(word_logical[2:]):
+                replacements.append((word_start, word_end, f"{word_logical[:2]}<REDACTED_SECRET>"))
+            continue
+
+        if (
+            cmd_head in ("http", "httpie", "xh")
+            and len(word_logical) > 2
+            and not word_logical.startswith("--")
+            and word_logical[:2] == "-a"
+        ):
+            if word_raw[:2] == "-a":
+                val_raw = word_raw[2:]
+                red = _redact_shell_word_value(val_raw)
+                if red != val_raw:
+                    replacements.append((word_start + 2, word_end, red))
+            elif not _is_full_redacted(word_logical[2:]):
+                replacements.append((word_start, word_end, "-a<REDACTED_SECRET>"))
+            continue
+
         if eq_pos >= 0:
-            is_flag_eq = bool(_SHELL_FLAG_EQ_KEY_RE.fullmatch(eq_prefix))
+            low_eq_prefix = eq_prefix.lower()
+            is_user_eq = low_eq_prefix in ("--user", "-user", "--http-user", "--ftp-user") and (
+                cmd_head in _AUTH_USER_FLAG_CMDS or ":" in word_logical[len(eq_prefix) + 1 :]
+            )
+            is_flag_eq = is_user_eq or bool(_SHELL_FLAG_EQ_KEY_RE.fullmatch(eq_prefix))
             is_env_eq = (not is_flag_eq) and bool(_SHELL_ENV_EQ_KEY_RE.fullmatch(eq_prefix))
             if is_flag_eq or is_env_eq:
                 val_start = eq_pos + 1
@@ -964,9 +1326,23 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                             replacements.append((val_start, val_end, "<REDACTED_SECRET>"))
                 continue
 
-        if eq_pos < 0 and _SHELL_FLAG_SPACE_RE.fullmatch(word_logical):
-            expect_secret_value = True
-            continue
+        if eq_pos < 0:
+            low_word = word_logical.lower()
+            if _SHELL_FLAG_SPACE_RE.fullmatch(word_logical):
+                expect_secret_value = True
+                continue
+            if cmd_head == "curl" and word_logical in ("-u", "-U", "-b"):
+                expect_secret_value = True
+                continue
+            if cmd_head in ("http", "httpie", "xh") and word_logical in ("-a", "--auth"):
+                expect_secret_value = True
+                continue
+            if low_word in ("--user", "-user", "--http-user", "--ftp-user"):
+                if cmd_head in _AUTH_USER_FLAG_CMDS:
+                    expect_secret_value = True
+                else:
+                    expect_user_colon_value = True
+                continue
 
         # Scrub nested shell commands inside quoted args, composite shell words, backslash-spaced words, or substitutions
         has_escaped_ws_word = (not nested_spans) and ("\\" in word_raw) and any(ws in word_logical for ws in (" ", "\t"))
@@ -1484,6 +1860,8 @@ def _scrub_text_non_json(text: str, *, _depth: int = 0) -> str:
     if ":" in out and "authorization" in low:
         out = _AUTH_SCHEME_HEADER_RE.sub(lambda m: m.group(0) if _is_full_redacted(m.group(3)) else f"{m.group(1)}{m.group(2)} <REDACTED_SECRET>", out)
         out = _AUTH_BARE_HEADER_RE.sub(lambda m: m.group(0) if m.group(2).lower() in ("bearer", "basic", "token") or _is_full_redacted(m.group(2)) else f"{m.group(1)}<REDACTED_SECRET>", out)
+    if ":" in out and "cookie" in low:
+        out = _scrub_cookie_headers(out)
     if "bearer" in low or "basic" in low:
         out = _BEARER_STANDALONE_RE.sub(lambda m: m.group(0) if _is_full_redacted(m.group(2)) else f"{m.group(1)} <REDACTED_SECRET>", out)
     out = _scrub_json_text_fallback(out)
@@ -1496,8 +1874,7 @@ def _scrub_text_non_json(text: str, *, _depth: int = 0) -> str:
             out = _KV_EQ_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_redact_shell_word_value(m.group(3) or '')}", out)
         if ":" in out:
             out = _KV_COLON_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_redact_shell_word_value(m.group(3) or '')}", out)
-    if any(pfx in out for pfx in _KNOWN_TOKEN_PREFIXES):
-        out = _KNOWN_TOKEN_RE.sub("<REDACTED_SECRET>", out)
+    out = _scrub_known_tokens(out)
     if "." in out:
         out = _IPV4_RE.sub(lambda m: m.group(1) if m.group(1) == "127.0.0.1" else "<REDACTED_IP>", out)
     return out

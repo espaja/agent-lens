@@ -407,7 +407,7 @@ class TestControlPlaneHardening(unittest.TestCase):
                     "POST",
                     "/api/bounties/ann-val-001/annotations",
                     store,
-                    origin="http://localhost:5173",
+                    origin="http://127.0.0.1:8787",
                     host="127.0.0.1:8787",
                     body=json.dumps({"filePath": "app.py", "lineNumber": bad_line, "comment": "Fix this"}).encode("utf-8"),
                     repo_path=repo,

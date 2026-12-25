@@ -63,17 +63,7 @@ from .skill_manager import SkillManager, invalidate_manage_inventory_cache
 
 _SERVER_CACHE_LOCK = threading.Lock()
 _STATIC_FILE_CACHE: Dict[str, Tuple[int, int, str, bytes]] = {}
-_RECENT_WORK_TTL = 5.0
-_RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], threading.Event] = {}
-_RECENT_WORK_CACHE: Dict[Tuple[Any, ...], Tuple[float, bytes]] = {}
-
-
-def _stat_sig(path: pathlib.Path) -> Tuple[int, int, int]:
-    try:
-        st = os.stat(str(path))
-        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
-    except OSError:
-        return (0, 0, 0)
+_RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[bytes]]]] = {}
 _POLICY_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], float, Dict[str, Any]]] = {}
 _POLICY_CACHE_TTL_SEC = 5.0
 _MAX_STATIC_CACHE_ENTRIES = 128
@@ -363,6 +353,16 @@ _STRICT_OPTION2_EXACT_PATHS = frozenset({
     "/api/bridge/snapshot",
     "/api/bridge/focus",
     "/api/bounties/inbox/batch",
+    "/api/usage",
+    "/api/usage/day",
+    "/api/usage/summary",
+    "/api/usage/pricing",
+})
+
+_SENSITIVE_BOUNTY_POST_EXACT_PATHS = frozenset({
+    "/api/bounties",
+    "/api/bounties/dag",
+    "/api/bounties/bundle/import",
 })
 
 _SENSITIVE_BOUNTY_SUFFIXES = (
@@ -374,6 +374,11 @@ _SENSITIVE_BOUNTY_SUFFIXES = (
     "/revert",
     "/request-fix",
     "/impossible",
+    "/verify",
+    "/replay",
+    "/visual-diff",
+    "/dismiss",
+    "/open",
 )
 
 
@@ -381,14 +386,23 @@ def _is_strict_option2_path(path: str) -> bool:
     return path in _STRICT_OPTION2_EXACT_PATHS or (path.startswith("/api/bounties/") and path.endswith("/steer"))
 
 
-def _is_sensitive_bounty_path(path: str) -> bool:
+def _is_sensitive_bounty_path(path: str, verb: str = "") -> bool:
     if path == "/api/bounties/inbox":
         return True
+    if path == "/api/bounties/bundle/preflight":
+        return False
+    v = verb.upper()
+    if v == "POST" and (path == "/api/bounties" or path.startswith("/api/bounties/")):
+        return True
+    if path in _SENSITIVE_BOUNTY_POST_EXACT_PATHS:
+        return v in ("POST", "OPTIONS")
+    if path.startswith("/api/bounties/") and path.endswith("/annotations"):
+        return v in ("POST", "OPTIONS")
     return path.startswith("/api/bounties/") and any(path.endswith(sfx) for sfx in _SENSITIVE_BOUNTY_SUFFIXES)
 
 
-def _uses_no_cors_strict_policy(path: str) -> bool:
-    return _is_strict_option2_path(path) or _is_sensitive_bounty_path(path)
+def _uses_no_cors_strict_policy(path: str, verb: str = "") -> bool:
+    return _is_strict_option2_path(path) or _is_sensitive_bounty_path(path, verb=verb)
 
 
 def _is_loopback_peer(client_address: str) -> bool:
@@ -613,7 +627,8 @@ def _handle_bounty_post(
             raw_inv = payload.get("hardInvariants")
             inv_list = [ln.strip() for ln in raw_inv.splitlines() if ln.strip()] if isinstance(raw_inv, str) else (_str_list(raw_inv) or [])
             launch_mode = _opt_str(payload.get("launchMode")) or "background"
-            run_sync = bool(payload.get("sync", False))
+            run_sync = _strict_bool(payload, "sync", False)
+            auto_merge = _strict_bool(payload, "autoMerge", False)
             res = create_and_run_bounty(
                 _collection_repo(),
                 mode=str(payload.get("mode") or ""), objective=str(payload.get("objective") or ""),
@@ -626,12 +641,12 @@ def _handle_bounty_post(
                 launch_mode=launch_mode, parent_id=str(payload.get("parentId") or ""),
                 dag_id=str(payload.get("dagId") or ""), depends_on=_str_list(payload.get("dependsOn")),
                 dependency_policy=str(payload.get("dependencyPolicy") or "merged"),
-                auto_merge=bool(payload.get("autoMerge", False)),
+                auto_merge=auto_merge,
                 allowed_sensitive_paths=_str_list(payload.get("allowedSensitivePaths")),
                 isolation_mode=str(payload.get("isolationMode") or "best_effort"),
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.OK if (run_sync or launch_mode == "open_app") else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if (run_sync or launch_mode == "open_app") else HTTPStatus.ACCEPTED, res)
 
         if path == "/api/bounties/bundle/preflight":
             allowed = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
@@ -645,34 +660,40 @@ def _handle_bounty_post(
             allowed = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
             raw_pre = payload.get("preAuthorizedPaths")
             pre_map = {str(k).strip(): _str_list(v) or [] for k, v in raw_pre.items() if str(k).strip() and isinstance(v, list)} if isinstance(raw_pre, dict) else None
-            run_sync = bool(payload.get("sync", False))
+            run_sync = _strict_bool(payload, "sync", False)
+            apply_suggested_chain = _strict_bool(payload, "applySuggestedChain", False)
+            defer_protected = _strict_bool(payload, "deferProtected", False)
+            paused_only = _strict_bool(payload, "pausedOnly", False)
+            dry_run = _strict_bool(payload, "dryRun", False)
             res = import_bounty_bundle(
                 str(payload.get("content") or ""), default_repo=_bundle_default_repo(allowed),
                 allowed_repos=allowed, agent_lens_home=agent_lens_home, format_hint=str(payload.get("format") or "auto"),
                 selected_ids=_str_list(payload.get("selectedIds")), deferred_ids=_str_list(payload.get("deferredIds")),
-                pre_authorized_paths=pre_map, apply_suggested_chain=bool(payload.get("applySuggestedChain", False)),
-                defer_protected=bool(payload.get("deferProtected", False)), paused_only=bool(payload.get("pausedOnly", False)),
-                dry_run=bool(payload.get("dryRun", False)), run_sync=run_sync,
+                pre_authorized_paths=pre_map, apply_suggested_chain=apply_suggested_chain,
+                defer_protected=defer_protected, paused_only=paused_only,
+                dry_run=dry_run, run_sync=run_sync,
             )
-            return _json_response(HTTPStatus.OK if (run_sync or res.get("dryRun")) else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if (run_sync or res.get("dryRun")) else HTTPStatus.ACCEPTED, res)
 
         if path == "/api/bounties/dag":
-            run_sync = bool(payload.get("sync", False))
+            run_sync = _strict_bool(payload, "sync", False)
             res = create_dag_bounties(
                 _collection_repo(), dag_id=_opt_str(payload.get("dagId")),
                 nodes=payload.get("nodes") if isinstance(payload.get("nodes"), list) else [],
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
 
         if path.startswith("/api/bounties/dag/") and path.endswith("/replay"):
+            force_reverify = _strict_bool(payload, "forceReverify", False)
+            run_sync = _strict_bool(payload, "sync", False)
             res = replay_bounty_or_dag(
                 _collection_repo(), idempotency_key=str(payload.get("idempotencyKey") or ""),
                 dag_id=_sub_id(path, "/api/bounties/dag/", "/replay"),
-                force_reverify=bool(payload.get("forceReverify", False)),
-                run_sync=bool(payload.get("sync", False)), agent_lens_home=agent_lens_home,
+                force_reverify=force_reverify,
+                run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.OK, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, res)
 
         if path == "/api/bounties/inbox/batch":
             risk_ack_flag = _strict_bool(payload, "riskAcknowledge", False)
@@ -754,7 +775,7 @@ def _handle_bounty_post(
         if "/annotations/" in path and path.endswith("/dismiss"):
             raw_id_part, ann_part = path[len("/api/bounties/") : -len("/dismiss")].split("/annotations/", 1)
             bid = unquote(raw_id_part).strip("/")
-            return _json_response(HTTPStatus.OK, dismiss_bounty_annotation(_item_repo(bid), bid, unquote(ann_part).strip("/"), agent_lens_home=agent_lens_home), origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, dismiss_bounty_annotation(_item_repo(bid), bid, unquote(ann_part).strip("/"), agent_lens_home=agent_lens_home))
 
         simple_ops = {
             "/verify": verify_bounty, "/merge": merge_bounty, "/purge": purge_bounty,
@@ -764,7 +785,7 @@ def _handle_bounty_post(
             if path.endswith(suffix):
                 bid = _sub_id(path, "/api/bounties/", suffix)
                 res_simple = fn(_item_repo(bid), bid, agent_lens_home=agent_lens_home)
-                if _uses_no_cors_strict_policy(path):
+                if _uses_no_cors_strict_policy(path, verb="POST"):
                     return _json_response_no_cors(HTTPStatus.OK, res_simple)
                 return _json_response(HTTPStatus.OK, res_simple, origin=origin)
 
@@ -776,12 +797,13 @@ def _handle_bounty_post(
                     status_code=400,
                 )
             bid = _sub_id(path, "/api/bounties/", "/resume")
-            run_sync = bool(payload.get("sync", False))
+            run_sync = _strict_bool(payload, "sync", False)
+            include_open_annotations = _strict_bool(payload, "includeOpenAnnotations", True)
             res = resume_bounty(
                 _item_repo(bid), bid, execution_backend=_opt_str(payload.get("executionBackend")) or "auto",
                 additional_strikes=payload.get("additionalStrikes"), idle_timeout_sec=payload.get("idleTimeoutSec"),
                 max_timeout_sec=payload.get("maxTimeoutSec"), steering_note=str(payload.get("steeringNote") or ""),
-                include_open_annotations=bool(payload.get("includeOpenAnnotations", True)),
+                include_open_annotations=include_open_annotations,
                 annotation_ids=_str_list(payload.get("annotationIds")),
                 risk_ack=None,
                 isolation_mode=_opt_str(payload.get("isolationMode")),
@@ -825,7 +847,7 @@ def _handle_bounty_post(
 
         if path.endswith("/request-fix"):
             bid = _sub_id(path, "/api/bounties/", "/request-fix")
-            run_sync = bool(payload.get("sync", False))
+            run_sync = _strict_bool(payload, "sync", False)
             res = request_targeted_fix(
                 _item_repo(bid), bid, steering_note=str(payload.get("steeringNote") or ""),
                 annotation_ids=_str_list(payload.get("annotationIds")),
@@ -836,39 +858,42 @@ def _handle_bounty_post(
 
         if path.endswith("/replay"):
             bid = _sub_id(path, "/api/bounties/", "/replay")
+            force_reverify = _strict_bool(payload, "forceReverify", False)
+            run_sync = _strict_bool(payload, "sync", False)
             res = replay_bounty_or_dag(
                 _item_repo(bid), idempotency_key=str(payload.get("idempotencyKey") or ""),
-                bounty_id=bid, force_reverify=bool(payload.get("forceReverify", False)),
-                run_sync=bool(payload.get("sync", False)), agent_lens_home=agent_lens_home,
+                bounty_id=bid, force_reverify=force_reverify,
+                run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.OK, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, res)
 
         if path.endswith("/annotations"):
             bid = _sub_id(path, "/api/bounties/", "/annotations")
             raw_line = payload.get("lineNumber")
             if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
-                return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_line_number", "message": "lineNumber must be an integer >= 1."}, origin=origin)
+                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_line_number", "message": "lineNumber must be an integer >= 1."})
             res = add_bounty_annotation(
                 _item_repo(bid), bid, file_path=str(payload.get("filePath") or ""), line_number=raw_line,
                 side=str(payload.get("side") or "new"), comment=str(payload.get("comment") or ""),
                 hunk_header=str(payload.get("hunkHeader") or ""), code_anchor=str(payload.get("codeAnchor") or ""),
                 author=str(payload.get("author") or "human"), agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.CREATED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.CREATED, res)
 
         if path.endswith("/open"):
             bid = _sub_id(path, "/api/bounties/", "/open")
             res = open_bounty_in_antigravity(_item_repo(bid), bid, app_name=_opt_str(payload.get("appName")) or "Antigravity", agent_lens_home=agent_lens_home)
-            return _json_response(HTTPStatus.OK, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, res)
 
         if path.endswith("/impossible"):
             bid = _sub_id(path, "/api/bounties/", "/impossible")
-            res = archive_impossible_bounty(_item_repo(bid), bid, cleanup_worktree=bool(payload.get("cleanupWorktree", True)), agent_lens_home=agent_lens_home)
+            cleanup_worktree = _strict_bool(payload, "cleanupWorktree", True)
+            res = archive_impossible_bounty(_item_repo(bid), bid, cleanup_worktree=cleanup_worktree, agent_lens_home=agent_lens_home)
             return _json_response_no_cors(HTTPStatus.OK, res)
 
-        return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
+        return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"})
     except BountyError as exc:
-        if _uses_no_cors_strict_policy(path):
+        if _uses_no_cors_strict_policy(path, verb="POST"):
             return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         return _bounty_error_response(exc, origin=origin)
     finally:
@@ -1021,7 +1046,7 @@ def _handle_bounty_get(
                 return _json_response_no_cors(HTTPStatus.OK, get_mock_inspect_payload(bid, req_mock_state or None))
             return _json_response_no_cors(HTTPStatus.OK, inspect_bounty(_item_repo(bid), bid, agent_lens_home=agent_lens_home))
     except BountyError as exc:
-        if _uses_no_cors_strict_policy(path):
+        if _uses_no_cors_strict_policy(path, verb="GET"):
             return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         return _bounty_error_response(exc, origin=origin)
     return None
@@ -1044,7 +1069,7 @@ def dispatch_request(
     parsed = urlparse(raw_path)
     path, query = parsed.path, parse_qs(parsed.query)
     is_strict_opt2 = _is_strict_option2_path(path)
-    is_sensitive_bounty = _is_sensitive_bounty_path(path)
+    is_sensitive_bounty = _is_sensitive_bounty_path(path, verb=verb)
     is_no_cors_route = is_strict_opt2 or is_sensitive_bounty
 
     if verb == "OPTIONS":
@@ -1066,7 +1091,12 @@ def dispatch_request(
             expected_local_token=expected_local_token,
             sec_fetch_site=sec_fetch_site,
         ):
-            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "strict_local_origin_required"})
+            err_code = (
+                "csrf_origin_forbidden"
+                if verb == "POST" and (not _is_localhost_host(host) or not _is_localhost_origin(origin))
+                else "strict_local_origin_required"
+            )
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": err_code})
 
     if verb == "POST":
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
@@ -1140,6 +1170,10 @@ def dispatch_request(
         if path == "/api/conversations/sync":
             from .session_archive import sync_archive
             return _json_response(HTTPStatus.OK, sync_archive(store.home_dir), origin=origin)
+        if path == "/api/usage/pricing":
+            from .usage_stats import save_pricing_config
+            updated = save_pricing_config(payload, home_dir=store.home_dir)
+            return _json_response_no_cors(HTTPStatus.OK, {"ok": True, **updated})
         if path in ("/api/observer/install", "/api/observer/uninstall", "/api/observer/consume"):
             if path == "/api/observer/consume":
                 from .live_inbox import consume_live_inbox
@@ -1216,41 +1250,24 @@ def dispatch_request(
                                       sid=_q1(query, "id"), turn=int(_q1(query, "turn")))
                 return _json_response(HTTPStatus.OK, result, origin=origin)
             else:
-                from . import recent_work as rw_mod
-                from .session_archive import archive_path as rw_archive_path
-
                 view_mode = _q1(query, "view")
-                plan_p = rw_mod.plan_path(store.home_dir)
-                cache_key = (
-                    id(store),
-                    str(store.home_dir),
-                    view_mode,
-                    _stat_sig(plan_p),
-                    _stat_sig(plan_p.with_name("recent-work.a2ui.json")),
-                    _stat_sig(rw_archive_path(store.home_dir)),
-                )
-                now_rw = time.monotonic()
-                cached_body: Optional[bytes] = None
+                flight_key = (id(store), str(store.home_dir), view_mode)
                 is_owner = False
                 wait_ev: Optional[threading.Event] = None
+                flight_slot: Optional[List[Optional[bytes]]] = None
                 with _SERVER_CACHE_LOCK:
-                    hit_rw = _RECENT_WORK_CACHE.get(cache_key)
-                    if hit_rw is not None and (now_rw - hit_rw[0]) < _RECENT_WORK_TTL:
-                        cached_body = hit_rw[1]
+                    existing = _RECENT_WORK_INFLIGHT.get(flight_key)
+                    if existing is None:
+                        wait_ev = threading.Event()
+                        flight_slot = [None]
+                        _RECENT_WORK_INFLIGHT[flight_key] = (wait_ev, flight_slot)
+                        is_owner = True
                     else:
-                        wait_ev = _RECENT_WORK_INFLIGHT.get(cache_key)
-                        if wait_ev is None:
-                            wait_ev = threading.Event()
-                            _RECENT_WORK_INFLIGHT[cache_key] = wait_ev
-                            is_owner = True
-                if cached_body is not None:
-                    return _json_bytes_response(HTTPStatus.OK, cached_body, origin=origin)
-                if not is_owner and wait_ev is not None:
+                        wait_ev, flight_slot = existing
+                if not is_owner and wait_ev is not None and flight_slot is not None:
                     wait_ev.wait(timeout=8.0)
-                    with _SERVER_CACHE_LOCK:
-                        hit_rw = _RECENT_WORK_CACHE.get(cache_key)
-                        if hit_rw is not None and (time.monotonic() - hit_rw[0]) < _RECENT_WORK_TTL:
-                            return _json_bytes_response(HTTPStatus.OK, hit_rw[1], origin=origin)
+                    if flight_slot[0] is not None:
+                        return _json_bytes_response(HTTPStatus.OK, flight_slot[0], origin=origin)
                 try:
                     result = overview(store.home_dir)
                     if view_mode == "reading":
@@ -1259,17 +1276,15 @@ def dispatch_request(
                             row.pop("question", None)
                             row.pop("answer", None)
                     encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    with _SERVER_CACHE_LOCK:
-                        if len(_RECENT_WORK_CACHE) > 16:
-                            _RECENT_WORK_CACHE.clear()
-                        _RECENT_WORK_CACHE[cache_key] = (time.monotonic(), encoded)
+                    if is_owner and flight_slot is not None:
+                        flight_slot[0] = encoded
                     return _json_bytes_response(HTTPStatus.OK, encoded, origin=origin)
                 finally:
                     if is_owner:
                         with _SERVER_CACHE_LOCK:
-                            done_rw = _RECENT_WORK_INFLIGHT.pop(cache_key, None)
+                            done_rw = _RECENT_WORK_INFLIGHT.pop(flight_key, None)
                         if done_rw is not None:
-                            done_rw.set()
+                            done_rw[0].set()
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             return _json_response(HTTPStatus.CONFLICT, {"error": "recent_work_unavailable"}, origin=origin)
 
@@ -1315,6 +1330,20 @@ def dispatch_request(
                     return _bounty_error_response(exc, origin=origin)
             from .matter_ledger.http_api import list_matters_api_payload
             return _json_response(HTTPStatus.OK, list_matters_api_payload(home_dir=store.home_dir, include_resolved=inc_resolved), origin=origin)
+        if path == "/api/matters/playbooks":
+            if mock_only:
+                from .matter_ledger.playbooks import BUILTIN_PLAYBOOKS
+                return _json_response(
+                    HTTPStatus.OK,
+                    {"ok": True, "mockState": req_mock_state or "default", "playbooksDir": "", "playbooks": list(BUILTIN_PLAYBOOKS)},
+                    origin=origin,
+                )
+            from .matter_ledger.http_api import list_matter_playbooks_api_payload
+            return _json_response(
+                HTTPStatus.OK,
+                list_matter_playbooks_api_payload(home_dir=store.home_dir, repo_path=repo_path),
+                origin=origin,
+            )
         if path == "/api/matters/discover":
             q_str = _q1(query, "q").strip()
             code_str = _q1(query, "code").strip() or None
@@ -1352,6 +1381,82 @@ def dispatch_request(
     if path == "/api/activity" and not mock_only:
         from .activity import recent_sessions
         return _json_response(HTTPStatus.OK, recent_sessions(store), origin=origin)
+
+    if path == "/api/usage":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_usage_payload
+            try:
+                return _json_response_no_cors(
+                    HTTPStatus.OK,
+                    get_mock_usage_payload(
+                        req_mock_state or "ready_race",
+                        range_key=_q1(query, "range", "7d"),
+                        agent=_q1(query, "agent"),
+                    ),
+                )
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+        from .usage_stats import get_usage_dashboard
+        return _json_response_no_cors(
+            HTTPStatus.OK,
+            get_usage_dashboard(
+                store.home_dir,
+                agent_lens_home=agent_lens_home,
+                range_key=_q1(query, "range", "7d"),
+                start_date=_q1(query, "start"),
+                end_date=_q1(query, "end"),
+                agent=_q1(query, "agent"),
+                model=_q1(query, "model"),
+                workspace=_q1(query, "workspace"),
+                limit=_int_or(_q1(query, "limit"), 50) or 50,
+                offset=_int_or(_q1(query, "offset"), 0) or 0,
+                force_refresh=_q1(query, "refresh", "0").strip().lower() in ("1", "true", "yes"),
+            ),
+        )
+
+    if path == "/api/usage/day":
+        start_d = _q1(query, "date") or _q1(query, "start")
+        end_d = _q1(query, "endDate") or _q1(query, "end")
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_usage_day_payload
+            try:
+                return _json_response_no_cors(
+                    HTTPStatus.OK,
+                    get_mock_usage_day_payload(start_d or "2026-12-25", end_d, req_mock_state or "ready_race"),
+                )
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+        from .usage_stats import get_usage_day_drilldown
+        res_day = get_usage_day_drilldown(
+            store.home_dir,
+            agent_lens_home=agent_lens_home,
+            start_date=start_d,
+            end_date=end_d,
+            agent=_q1(query, "agent"),
+            model=_q1(query, "model"),
+            workspace=_q1(query, "workspace"),
+        )
+        return _json_response_no_cors(HTTPStatus.OK if res_day.get("ok") else HTTPStatus.BAD_REQUEST, res_day)
+
+    if path == "/api/usage/summary":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_usage_summary_payload
+            try:
+                return _json_response_no_cors(
+                    HTTPStatus.OK,
+                    get_mock_usage_summary_payload(req_mock_state or "ready_race"),
+                )
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+        from .usage_stats import get_usage_summary
+        return _json_response_no_cors(
+            HTTPStatus.OK,
+            get_usage_summary(
+                store.home_dir,
+                agent_lens_home=agent_lens_home,
+                force_refresh=_q1(query, "refresh", "0").strip().lower() in ("1", "true", "yes"),
+            ),
+        )
 
     if path == "/api/attention":
         if mock_only:

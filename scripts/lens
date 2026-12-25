@@ -22,20 +22,35 @@ for extra_bin in /opt/homebrew/bin /usr/local/bin "${HOME:-}/.local/bin"; do
   esac
 done
 export PATH
-if [ -z "${LENS_PYTHON:-}" ] && [ "$(command -v python3)" = /usr/bin/python3 ] && [ -x /opt/homebrew/bin/python3 ]; then
-  LENS_PYTHON=/opt/homebrew/bin/python3
+if [ -z "${LENS_PYTHON:-}" ] && [ -x /opt/homebrew/bin/python3 ]; then
+  _lens_py=""
+  _old_ifs="${IFS}"
+  IFS=:
+  for _d in $PATH; do
+    if [ -x "${_d:-.}/python3" ]; then
+      _lens_py="${_d:-.}/python3"
+      break
+    fi
+  done
+  IFS="${_old_ifs}"
+  [ "$_lens_py" = /usr/bin/python3 ] && LENS_PYTHON=/opt/homebrew/bin/python3
 fi
 
 case "${1:-}" in
-  recent|replay|write-card|sync-sessions)
+  recent|replay|write-card|sync-sessions|usage)
     case "$1" in
       recent) module=lens_data.recent_work ;;
       replay) module=lens_data.matter_ledger.replay ;;
       write-card) module=lens_data.matter_ledger.card ;;
       sync-sessions) module=lens_data.session_archive ;;
+      usage) module=lens_data.usage_stats ;;
     esac
     shift
     exec "${LENS_PYTHON:-python3}" -B -m "$module" "$@"
+    ;;
+  menubar)
+    shift
+    exec bash "${ROOT_DIR}/scripts/menubar.sh" "$@"
     ;;
   init|brief|seed|focus|unfocus|trace|attach|wait|resolve|fold|matters|import-legacy|sync-cloud|hook)
     exec "${LENS_PYTHON:-python3}" -S -B "${ROOT_DIR}/lens_data/matter_ledger/cli.py" "$@"

@@ -1580,7 +1580,7 @@ class TestMatterTraceLedgerInvariants(unittest.TestCase):
 
             self.assertEqual(connect_calls, 1)
             self.assertTrue(any("BEGIN DEFERRED" in s for s in tx_statements))
-            self.assertEqual(len(select_queries), 4)
+            self.assertEqual(len(select_queries), 5)
             self.assertEqual(payload, payload_migrated)
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["summary"]["unassignedTraceCount"], 1)
@@ -1589,10 +1589,10 @@ class TestMatterTraceLedgerInvariants(unittest.TestCase):
             self.assertEqual(by_code[m_active.code]["linkedSessionCount"], 1)
             self.assertEqual(by_code[m_conv.code]["linkedSessionIds"], ["conv-99"])
 
-            # Verify v6 migration and index plan
+            # Verify v7 migration and index plan
             with sqlite3.connect(str(db_path)) as con:
                 uv = con.execute("PRAGMA user_version;").fetchone()[0]
-                self.assertEqual(uv, 6)
+                self.assertEqual(uv, 7)
                 plan_rows = con.execute(
                     "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE matter_id IN (?, ?) "
                     "ORDER BY matter_id ASC, COALESCE(occurred_at, created_at) ASC, id ASC",

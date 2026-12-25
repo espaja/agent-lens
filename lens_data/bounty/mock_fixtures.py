@@ -896,6 +896,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "Runtime",
+            "playbookId": "builtin:default",
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "supports",
+                    "direction": "incoming",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 110000,
+                }
+            ],
             "sources": [
                 {"kind": "branch", "label": "repo:feat/bsp-timer", "branch": "feat/bsp-timer", "baseBranch": "main", "liveStatus": "unmerged", "statusLabel": "ahead 3 · a1b2c3d", "previewable": False},
             ],
@@ -942,6 +962,38 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "IPC",
+            "playbookId": "builtin:faded-scaffold",
+            "reviewDueDate": "2026-12-01",
+            "reviewIntervalDays": 2,
+            "lastReviewedAt": t0 - 172800,
+            "reviewCount": 1,
+            "isReviewDue": True,
+            "links": [
+                {
+                    "relation": "supports",
+                    "direction": "outgoing",
+                    "targetId": "01JEC00000MOCKMATTER000003",
+                    "targetCode": "m-7c3r",
+                    "targetTitle": "Verify upstream BSP timer patch release tag",
+                    "targetBrief": "Check release tag notes and run 4-core timer regression.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 110000,
+                },
+                {
+                    "relation": "prereq",
+                    "direction": "outgoing",
+                    "targetId": "01JEC00000MOCKMATTER000005",
+                    "targetCode": "m-9d1x",
+                    "targetTitle": "Evaluate external CLI parser dependency for cold-start path",
+                    "targetBrief": "Rejected external CLI parser because import cost exceeded 50ms budget.",
+                    "targetStatusGate": "resolved",
+                    "targetOutcome": "falsified",
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 120000,
+                },
+            ],
             "sources": [
                 {"kind": "doc", "label": "ipc-backpressure-rfc.md", "path": "/mock/repo/docs/ipc-backpressure-rfc.md", "liveStatus": "present", "statusLabel": "2026-12-02", "previewable": True},
             ],
@@ -988,6 +1040,13 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Ops",
             "projectGroup": "Cleanup",
+            "playbookId": None,
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1030,6 +1089,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "Tooling",
+            "playbookId": "builtin:jit-drill",
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 7000,
+                }
+            ],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1072,6 +1151,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "CLI",
+            "playbookId": "builtin:reverse-feynman",
+            "reviewDueDate": "2026-12-30",
+            "reviewIntervalDays": 4,
+            "lastReviewedAt": t0 - 86400,
+            "reviewCount": 2,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "prereq",
+                    "direction": "incoming",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 120000,
+                }
+            ],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1120,6 +1219,7 @@ def get_mock_matters_payload(mock_state: Optional[str] = None, *, include_resolv
             "categories": [],
             "summary": {
                 "needsMeCount": 0,
+                "reviewDueCount": 0,
                 "pinnedCount": 0,
                 "maxPinned": 4,
                 "activeCount": 0,
@@ -1141,6 +1241,7 @@ def get_mock_matters_payload(mock_state: Optional[str] = None, *, include_resolv
         "categories": ["Engineering", "Ops"],
         "summary": {
             "needsMeCount": 1,
+            "reviewDueCount": 1,
             "pinnedCount": 2,
             "maxPinned": 4,
             "activeCount": 2,
@@ -1694,4 +1795,400 @@ def get_mock_bridge_snapshot_payload(pane_id: str = "%1") -> Dict[str, Any]:
         },
         "truncated": False,
         "content": "codex /mock/repo\n• Read-only screen snapshot mirror (zero PTY ownership, no keystroke injection).\n",
+    }
+
+
+def get_mock_usage_payload(
+    mock_state: Optional[str] = None,
+    *,
+    range_key: str = "7d",
+    agent: str = "",
+) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    rk = (range_key or "7d").strip().lower()
+    if rk not in ("today", "24h", "7d", "14d", "30d", "all", "custom"):
+        rk = "7d"
+    from datetime import date, timedelta
+    today = date(2026, 12, 25)
+    heatmap = []
+    days_since_sun = (today.weekday() + 1) % 7
+    start_hm = today - timedelta(days=52 * 7 + days_since_sun)
+    cur = start_hm
+    idx = 0
+    while cur <= today:
+        ds = cur.isoformat()
+        if state_key == "empty" or (today - cur).days > 45:
+            req = 0
+            tok = 0
+            cost = 0.0
+            hr = 0.0
+        else:
+            wave = (idx * 7 + cur.day * 3) % 11
+            req = 0 if wave == 0 else 18 + wave * 9
+            tok = req * 42_000
+            cost = round(req * 0.042, 4)
+            hr = 88.4 if req else 0.0
+        heatmap.append(
+            {
+                "date": ds,
+                "requests": req,
+                "inputTokens": int(tok * 0.09),
+                "outputTokens": int(tok * 0.03),
+                "cacheReadTokens": int(tok * 0.87),
+                "cacheWriteTokens": int(tok * 0.01),
+                "totalTokens": tok,
+                "costUsd": cost,
+                "cacheHitRate": hr,
+            }
+        )
+        cur += timedelta(days=1)
+        idx += 1
+
+    if state_key == "empty":
+        return {
+            "ok": True,
+            "mockState": state_key,
+            "scannedAt": "2026-12-25T17:10:00Z",
+            "cacheStats": {"scanMs": 1.2, "filesTotal": 0, "filesReparsed": 0, "totalEvents": 0},
+            "range": rk,
+            "startDate": (today - timedelta(days=6)).isoformat(),
+            "endDate": today.isoformat(),
+            "granularity": "hour" if rk in ("today", "24h") else "day",
+            "currency": "USD",
+            "exchangeRates": {"USD": 1.0, "CNY": 7.25, "EUR": 0.92, "JPY": 152.0},
+            "pricingCatalog": [],
+            "summary": {
+                "totalCostUsd": 0.0,
+                "totalRequests": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "reasoningTokens": 0,
+                "totalTokens": 0,
+                "cacheHitRate": 0.0,
+                "activeSessions": 0,
+                "activeDays": 0,
+                "avgCostPerDayUsd": 0.0,
+                "avgTokensPerRequest": 0,
+                "todayCostUsd": 0.0,
+                "todayTokens": 0,
+                "todayRequests": 0,
+                "avgEffectiveTps": None,
+                "timedRequests": 0,
+            },
+            "liveSummary": {"runningCount": 0, "recentCount": 0, "liveEffectiveTps": None},
+            "liveSessions": [],
+            "quotas": [],
+            "activeBlock": None,
+            "blocks": [],
+            "heatmap": heatmap,
+            "trends": [],
+            "byModel": [],
+            "byAgent": [],
+            "byWorkspace": [],
+            "logs": {"total": 0, "limit": 50, "offset": 0, "items": []},
+            "filterOptions": {
+                "agents": [
+                    {"id": "antigravity", "label": "Antigravity"},
+                    {"id": "claude", "label": "Claude Code"},
+                    {"id": "codex", "label": "Codex"},
+                    {"id": "pi", "label": "Pi"},
+                ],
+                "models": [],
+                "workspaces": [],
+            },
+        }
+
+    trends = [
+        {
+            "bucket": (today - timedelta(days=6 - i)).isoformat(),
+            "label": (today - timedelta(days=6 - i)).isoformat()[5:],
+            "requests": 45 + i * 11,
+            "inputTokens": 420_000 + i * 80_000,
+            "outputTokens": 110_000 + i * 19_000,
+            "cacheReadTokens": 4_200_000 + i * 710_000,
+            "cacheWriteTokens": 42_000,
+            "totalTokens": 4_772_000 + i * 809_000,
+            "costUsd": round(3.85 + i * 0.72, 4),
+            "byAgent": {
+                "antigravity": {"tokens": 2_400_000 + i * 420_000, "costUsd": round(1.95 + i * 0.35, 4), "requests": 24 + i * 5},
+                "claude": {"tokens": 1_250_000 + i * 210_000, "costUsd": round(1.12 + i * 0.22, 4), "requests": 11 + i * 3},
+                "codex": {"tokens": 922_000 + i * 150_000, "costUsd": round(0.68 + i * 0.13, 4), "requests": 8 + i * 2},
+                "pi": {"tokens": 200_000 + i * 29_000, "costUsd": round(0.10 + i * 0.02, 4), "requests": 2 + i},
+            },
+        }
+        for i in range(7)
+    ]
+    return {
+        "ok": True,
+        "mockState": state_key,
+        "scannedAt": "2026-12-25T17:10:00Z",
+        "cacheStats": {"scanMs": 14.2, "filesTotal": 18, "filesReparsed": 0, "totalEvents": 546},
+        "range": rk,
+        "startDate": (today - timedelta(days=6)).isoformat(),
+        "endDate": today.isoformat(),
+        "granularity": "hour" if rk in ("today", "24h") else "day",
+        "currency": "USD",
+        "exchangeRates": {"USD": 1.0, "CNY": 7.25, "EUR": 0.92, "JPY": 152.0},
+        "pricingCatalog": [
+            {"model": "gemini-4-neon-high", "input": 1.25, "output": 10.0, "cacheRead": 0.3125, "cacheWrite": 0.0, "matchKind": "exact", "isCustom": False},
+            {"model": "claude-opus-5-5", "input": 5.0, "output": 25.0, "cacheRead": 0.5, "cacheWrite": 6.25, "matchKind": "exact", "isCustom": False},
+            {"model": "gpt-6.3-astra", "input": 2.5, "output": 15.0, "cacheRead": 0.25, "cacheWrite": 0.0, "matchKind": "exact", "isCustom": False},
+        ],
+        "summary": {
+            "totalCostUsd": 42.07,
+            "totalRequests": 546,
+            "inputTokens": 4_620_000,
+            "outputTokens": 1_169_000,
+            "cacheReadTokens": 44_310_000,
+            "cacheWriteTokens": 294_000,
+            "reasoningTokens": 182_000,
+            "totalTokens": 50_393_000,
+            "cacheHitRate": 90.02,
+            "activeSessions": 24,
+            "activeDays": 7,
+            "avgCostPerDayUsd": 6.01,
+            "avgTokensPerRequest": 92_295,
+            "todayCostUsd": 8.17,
+            "todayTokens": 9_626_000,
+            "todayRequests": 111,
+            "avgEffectiveTps": 61.4,
+            "timedRequests": 412,
+        },
+        "liveSummary": {"runningCount": 2, "recentCount": 2, "liveEffectiveTps": 68.2},
+        "liveSessions": [
+            {
+                "sessionId": "sess-repo-main-001",
+                "agent": "antigravity",
+                "agentLabel": "Antigravity",
+                "model": "gemini-4-neon-high",
+                "workspaceId": "agent-lens",
+                "workspaceLabel": "agent-lens",
+                "title": "Build usage dashboard and live tok/s monitor",
+                "status": "running",
+                "phase": "tool_use",
+                "lastActivityIso": "2026-12-25T17:09:56Z",
+                "ageSeconds": 4,
+                "requests": 38,
+                "totalTokens": 5_420_000,
+                "outputTokens": 42_600,
+                "costUsd": 4.28,
+                "recentTps": 76.4,
+            },
+            {
+                "sessionId": "codex:sess-mock-002",
+                "agent": "codex",
+                "agentLabel": "Codex",
+                "model": "gpt-6.3-astra",
+                "workspaceId": "api-service",
+                "workspaceLabel": "api-service",
+                "title": "Verify strict local origin checks on bounty routes",
+                "status": "running",
+                "phase": "reasoning",
+                "lastActivityIso": "2026-12-25T17:09:49Z",
+                "ageSeconds": 11,
+                "requests": 19,
+                "totalTokens": 2_180_000,
+                "outputTokens": 18_400,
+                "costUsd": 1.62,
+                "recentTps": 60.0,
+            },
+        ],
+        "quotas": [
+            {
+                "id": "codex-primary",
+                "agent": "codex",
+                "agentLabel": "Codex",
+                "windowLabel": "7d",
+                "windowMinutes": 10080,
+                "usedPercent": 41.0,
+                "remainingPercent": 59.0,
+                "resetsAtIso": "2026-12-28T07:30:00Z",
+                "resetsInSeconds": 224400,
+                "observedAtIso": "2026-12-25T17:05:00Z",
+                "stale": False,
+                "available": True,
+            }
+        ],
+        "activeBlock": {
+            "id": "block-mock-active",
+            "startIso": "2026-12-25T15:00:00Z",
+            "endIso": "2026-12-25T20:00:00Z",
+            "isActive": True,
+            "remainingMinutes": 170,
+            "progressPct": 43.3,
+            "requests": 64,
+            "inputTokens": 480_000,
+            "outputTokens": 118_000,
+            "cacheReadTokens": 5_100_000,
+            "cacheWriteTokens": 32_000,
+            "totalTokens": 5_730_000,
+            "cacheHitRate": 90.88,
+            "costUsd": 4.92,
+            "burnRateTokensPerHour": 2_644_615,
+            "burnRateCostPerHour": 2.27,
+            "models": ["gemini-4-neon-high", "claude-opus-5-5", "gpt-6.3-astra"],
+            "agents": ["antigravity", "claude", "codex"],
+        },
+        "blocks": [
+            {
+                "id": "block-mock-active",
+                "startIso": "2026-12-25T15:00:00Z",
+                "endIso": "2026-12-25T20:00:00Z",
+                "isActive": True,
+                "remainingMinutes": 170,
+                "progressPct": 43.3,
+                "requests": 64,
+                "inputTokens": 480_000,
+                "outputTokens": 118_000,
+                "cacheReadTokens": 5_100_000,
+                "cacheWriteTokens": 32_000,
+                "totalTokens": 5_730_000,
+                "cacheHitRate": 90.88,
+                "costUsd": 4.92,
+                "burnRateTokensPerHour": 2_644_615,
+                "burnRateCostPerHour": 2.27,
+                "models": ["gemini-4-neon-high", "claude-opus-5-5", "gpt-6.3-astra"],
+                "agents": ["antigravity", "claude", "codex"],
+            }
+        ],
+        "heatmap": heatmap,
+        "trends": trends,
+        "byModel": [
+            {"model": "gemini-4-neon-high", "agent": "antigravity", "agents": ["antigravity"], "requests": 273, "inputTokens": 2_310_000, "outputTokens": 590_000, "cacheReadTokens": 22_900_000, "cacheWriteTokens": 0, "reasoningTokens": 60_000, "totalTokens": 25_800_000, "cacheHitRate": 90.84, "avgEffectiveTps": 74.2, "costUsd": 21.15, "shareCost": 50.3, "shareTokens": 51.2, "pricingMatch": "exact"},
+            {"model": "claude-opus-5-5", "agent": "claude", "agents": ["claude"], "requests": 140, "inputTokens": 1_240_000, "outputTokens": 310_000, "cacheReadTokens": 11_800_000, "cacheWriteTokens": 294_000, "reasoningTokens": 82_000, "totalTokens": 13_644_000, "cacheHitRate": 88.49, "avgEffectiveTps": 48.6, "costUsd": 12.64, "shareCost": 30.0, "shareTokens": 27.1, "pricingMatch": "exact"},
+            {"model": "gpt-6.3-astra", "agent": "codex", "agents": ["codex"], "requests": 105, "inputTokens": 870_000, "outputTokens": 225_000, "cacheReadTokens": 8_210_000, "cacheWriteTokens": 0, "reasoningTokens": 40_000, "totalTokens": 9_305_000, "cacheHitRate": 90.42, "avgEffectiveTps": 56.1, "costUsd": 7.12, "shareCost": 16.9, "shareTokens": 18.5, "pricingMatch": "exact"},
+        ],
+        "byAgent": [
+            {"agent": "antigravity", "label": "Antigravity", "requests": 273, "sessions": 12, "inputTokens": 2_310_000, "outputTokens": 590_000, "cacheReadTokens": 22_900_000, "cacheWriteTokens": 0, "reasoningTokens": 60_000, "totalTokens": 25_800_000, "cacheHitRate": 90.84, "avgEffectiveTps": 74.2, "costUsd": 21.15, "shareCost": 50.3, "shareTokens": 51.2, "topModel": "gemini-4-neon-high"},
+            {"agent": "claude", "label": "Claude Code", "requests": 140, "sessions": 6, "inputTokens": 1_240_000, "outputTokens": 310_000, "cacheReadTokens": 11_800_000, "cacheWriteTokens": 294_000, "reasoningTokens": 82_000, "totalTokens": 13_644_000, "cacheHitRate": 88.49, "avgEffectiveTps": 48.6, "costUsd": 12.64, "shareCost": 30.0, "shareTokens": 27.1, "topModel": "claude-opus-5-5"},
+            {"agent": "codex", "label": "Codex", "requests": 105, "sessions": 4, "inputTokens": 870_000, "outputTokens": 225_000, "cacheReadTokens": 8_210_000, "cacheWriteTokens": 0, "reasoningTokens": 40_000, "totalTokens": 9_305_000, "cacheHitRate": 90.42, "avgEffectiveTps": 56.1, "costUsd": 7.12, "shareCost": 16.9, "shareTokens": 18.5, "topModel": "gpt-6.3-astra"},
+            {"agent": "pi", "label": "Pi", "requests": 28, "sessions": 2, "inputTokens": 200_000, "outputTokens": 44_000, "cacheReadTokens": 1_400_000, "cacheWriteTokens": 0, "reasoningTokens": 0, "totalTokens": 1_644_000, "cacheHitRate": 87.5, "avgEffectiveTps": 44.0, "costUsd": 1.16, "shareCost": 2.8, "shareTokens": 3.2, "topModel": "gemini-4-neon"},
+        ],
+        "byWorkspace": [
+            {"workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "requests": 392, "sessions": 16, "totalTokens": 36_800_000, "costUsd": 31.4, "shareCost": 74.6, "topAgent": "antigravity", "topModel": "gemini-4-neon-high"},
+            {"workspaceId": "api-service", "workspaceLabel": "api-service", "requests": 154, "sessions": 8, "totalTokens": 13_593_000, "costUsd": 10.67, "shareCost": 25.4, "topAgent": "claude", "topModel": "claude-opus-5-5"},
+        ],
+        "logs": {
+            "total": 2,
+            "limit": 50,
+            "offset": 0,
+            "items": [
+                {"id": 101, "tsIso": "2026-12-25T17:04:12Z", "tsMs": 1798218252000, "agent": "antigravity", "agentLabel": "Antigravity", "model": "gemini-4-neon-high", "sessionId": "sess-repo-main-001", "workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "inputTokens": 12_400, "outputTokens": 2_180, "cacheReadTokens": 118_500, "cacheWriteTokens": 0, "reasoningTokens": 620, "durationMs": 28400, "effectiveTps": 76.8, "totalTokens": 133_080, "cacheHitRate": 90.53, "costUsd": 0.0743, "sourceKind": "planner_response", "pricingMatch": "exact"},
+                {"id": 102, "tsIso": "2026-12-25T16:58:40Z", "tsMs": 1798217920000, "agent": "codex", "agentLabel": "Codex", "model": "gpt-6.3-astra", "sessionId": "codex:sess-mock-002", "workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "inputTokens": 8_200, "outputTokens": 1_420, "cacheReadTokens": 64_000, "cacheWriteTokens": 0, "reasoningTokens": 410, "durationMs": 23600, "effectiveTps": 60.2, "totalTokens": 73_620, "cacheHitRate": 88.64, "costUsd": 0.0578, "sourceKind": "token_count", "pricingMatch": "exact"},
+            ],
+        },
+        "filterOptions": {
+            "agents": [
+                {"id": "antigravity", "label": "Antigravity"},
+                {"id": "claude", "label": "Claude Code"},
+                {"id": "codex", "label": "Codex"},
+                {"id": "pi", "label": "Pi"},
+            ],
+            "models": ["claude-opus-5-5", "gemini-4-neon-high", "gpt-6.3-astra"],
+            "workspaces": [
+                {"id": "agent-lens", "label": "agent-lens"},
+                {"id": "api-service", "label": "api-service"},
+            ],
+        },
+    }
+
+
+def get_mock_usage_day_payload(
+    start_date: str,
+    end_date: str = "",
+    mock_state: Optional[str] = None,
+) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    end_clean = end_date or start_date
+    single = end_clean == start_date
+    if state_key == "empty":
+        return {
+            "ok": True,
+            "startDate": start_date,
+            "endDate": end_clean,
+            "granularity": "hour" if single else "day",
+            "summary": {"totalCostUsd": 0.0, "totalRequests": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0, "totalTokens": 0, "cacheHitRate": 0.0, "activeSessions": 0, "activeDays": 0, "avgCostPerDayUsd": 0.0, "avgTokensPerRequest": 0},
+            "trends": [],
+            "topModels": [],
+            "byAgent": [],
+        }
+    trends = [
+        {
+            "bucket": f"{start_date} {h:02d}:00",
+            "label": f"{h:02d}:00",
+            "requests": 0 if h < 9 or h > 21 else 4 + (h % 5) * 3,
+            "inputTokens": 0 if h < 9 or h > 21 else 45_000 + (h % 4) * 12_000,
+            "outputTokens": 0 if h < 9 or h > 21 else 11_000 + (h % 3) * 3_000,
+            "cacheReadTokens": 0 if h < 9 or h > 21 else 420_000 + (h % 5) * 90_000,
+            "cacheWriteTokens": 0,
+            "totalTokens": 0 if h < 9 or h > 21 else 476_000 + (h % 5) * 105_000,
+            "costUsd": 0.0 if h < 9 or h > 21 else round(0.32 + (h % 5) * 0.14, 4),
+            "byAgent": {
+                "antigravity": {"tokens": 0 if h < 9 or h > 21 else 280_000, "costUsd": 0.2, "requests": 3},
+                "claude": {"tokens": 0 if h < 9 or h > 21 else 120_000, "costUsd": 0.12, "requests": 2},
+                "codex": {"tokens": 0 if h < 9 or h > 21 else 76_000, "costUsd": 0.08, "requests": 1},
+                "pi": {"tokens": 0, "costUsd": 0.0, "requests": 0},
+            },
+        }
+        for h in range(24)
+    ]
+    return {
+        "ok": True,
+        "startDate": start_date,
+        "endDate": end_clean,
+        "granularity": "hour" if single else "day",
+        "summary": {
+            "totalCostUsd": 8.17,
+            "totalRequests": 111,
+            "inputTokens": 890_000,
+            "outputTokens": 215_000,
+            "cacheReadTokens": 8_480_000,
+            "cacheWriteTokens": 41_000,
+            "reasoningTokens": 38_000,
+            "totalTokens": 9_626_000,
+            "cacheHitRate": 90.11,
+            "activeSessions": 6,
+            "activeDays": 1,
+            "avgCostPerDayUsd": 8.17,
+            "avgTokensPerRequest": 86_721,
+        },
+        "trends": trends,
+        "topModels": [
+            {"model": "gemini-4-neon-high", "agent": "antigravity", "agents": ["antigravity"], "requests": 62, "inputTokens": 480_000, "outputTokens": 120_000, "cacheReadTokens": 4_900_000, "cacheWriteTokens": 0, "reasoningTokens": 18_000, "totalTokens": 5_500_000, "cacheHitRate": 91.08, "costUsd": 4.35, "shareCost": 53.2, "shareTokens": 57.1, "pricingMatch": "exact"},
+        ],
+        "byAgent": [
+            {"agent": "antigravity", "label": "Antigravity", "requests": 62, "sessions": 3, "inputTokens": 480_000, "outputTokens": 120_000, "cacheReadTokens": 4_900_000, "cacheWriteTokens": 0, "reasoningTokens": 18_000, "totalTokens": 5_500_000, "cacheHitRate": 91.08, "costUsd": 4.35, "shareCost": 53.2, "shareTokens": 57.1, "topModel": "gemini-4-neon-high"},
+        ],
+    }
+
+
+def get_mock_usage_summary_payload(mock_state: Optional[str] = None) -> Dict[str, Any]:
+    dash = get_mock_usage_payload(mock_state, range_key="7d")
+    return {
+        "ok": True,
+        "mockState": dash.get("mockState"),
+        "scannedAt": dash["scannedAt"],
+        "cacheStats": dash["cacheStats"],
+        "currency": dash["currency"],
+        "exchangeRates": dash["exchangeRates"],
+        "today": dash["summary"],
+        "last7d": dash["summary"],
+        "last30d": dash["summary"],
+        "liveSummary": dash["liveSummary"],
+        "liveSessions": dash["liveSessions"],
+        "quotas": dash["quotas"],
+        "activeBlock": dash["activeBlock"],
+        "recentBlocksCount": len(dash["blocks"]),
+        "daily7": [
+            {"date": t["bucket"], "label": t["label"], "tokens": t["totalTokens"], "costUsd": t["costUsd"], "requests": t["requests"]}
+            for t in dash["trends"]
+        ],
+        "byAgentToday": dash["byAgent"],
+        "byAgent7d": dash["byAgent"],
+        "byAgent30d": dash["byAgent"],
+        "topModelsToday": dash["byModel"][:5],
+        "topModels7d": dash["byModel"][:5],
+        "topModels30d": dash["byModel"][:5],
     }

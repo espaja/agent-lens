@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from typing import TYPE_CHECKING
+TYPE_CHECKING = False
 
 if TYPE_CHECKING:
     from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -21,12 +21,71 @@ VALID_STATUS_GATES = ("proposed", "active", "resolved")
 VALID_OUTCOMES = ("achieved", "falsified", "dropped")
 VALID_TRACE_KINDS = ("intent", "grounding", "progress", "dead_end", "blocker", "context")
 VALID_VISIBILITIES = ("normal", "local_only")
+VALID_LINK_RELATIONS = ("prereq", "supports", "related")
 
 PROPOSED_SINK_SECONDS = 48 * 3600
 DEFAULT_SESSION_TTL_SECONDS = 12 * 3600
 MAX_ACTIVE_PINNED_MATTERS = 4
-_SCHEMA_USER_VERSION = 6
+MIN_REVIEW_INTERVAL_DAYS = 1
+MAX_REVIEW_INTERVAL_DAYS = 180
+_SCHEMA_USER_VERSION = 7
 _BATCH_IN_CHUNK_SIZE = 500
+
+
+def _local_day_ymd(ts: int) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def _days_from_ymd(ymd: Optional[str]) -> Optional[int]:
+    if not ymd or len(ymd) != 10 or ymd[4] != "-" or ymd[7] != "-":
+        return None
+    ys, ms, ds = ymd[:4], ymd[5:7], ymd[8:10]
+    if not (ys.isdigit() and ms.isdigit() and ds.isdigit()):
+        return None
+    y, m, d = int(ys), int(ms), int(ds)
+    if m < 1 or m > 12 or d < 1 or d > 31:
+        return None
+    y -= 1 if m <= 2 else 0
+    era = (y if y >= 0 else y - 399) // 400
+    yoe = y - era * 400
+    doy = (153 * (m + (-3 if m > 2 else 9)) + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _ymd_from_days(z: int) -> str:
+    z += 719468
+    era = (z if z >= 0 else z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + (3 if mp < 10 else -9)
+    y += 1 if m <= 2 else 0
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+def is_review_due(review_due_date: Optional[str], now_ts: int) -> bool:
+    if _days_from_ymd(review_due_date) is None:
+        return False
+    assert review_due_date is not None
+    return review_due_date <= _local_day_ymd(now_ts)
+
+
+def _clean_playbook_id(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 96:
+        raise LedgerError("ERR_INVALID_PLAYBOOK", "Playbook identifier is too long")
+    for ch in cleaned:
+        if not (ch.isalnum() or ch in ("_", "-", ":", ".")):
+            raise LedgerError("ERR_INVALID_PLAYBOOK", f"Invalid playbook identifier: {cleaned!r}")
+    return cleaned
 
 
 def extract_iso_date_token(text: Optional[str]) -> Optional[str]:
@@ -178,6 +237,11 @@ class MatterRecord:
         "sources_json",
         "next_action",
         "repos_json",
+        "playbook_id",
+        "review_due_date",
+        "review_interval_days",
+        "last_reviewed_at",
+        "review_count",
     )
 
     def __init__(
@@ -205,6 +269,11 @@ class MatterRecord:
         sources_json: Optional[str] = None,
         next_action: Optional[str] = None,
         repos_json: Optional[str] = None,
+        playbook_id: Optional[str] = None,
+        review_due_date: Optional[str] = None,
+        review_interval_days: Optional[int] = None,
+        last_reviewed_at: Optional[int] = None,
+        review_count: int = 0,
     ) -> None:
         self.id = id
         self.code = code
@@ -229,6 +298,11 @@ class MatterRecord:
         self.sources_json = sources_json
         self.next_action = next_action
         self.repos_json = repos_json
+        self.playbook_id = playbook_id
+        self.review_due_date = review_due_date
+        self.review_interval_days = review_interval_days
+        self.last_reviewed_at = last_reviewed_at
+        self.review_count = review_count
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -255,6 +329,11 @@ class MatterRecord:
             "category": self.category,
             "project_group": self.project_group,
             "sources_json": self.sources_json,
+            "playbook_id": self.playbook_id,
+            "review_due_date": self.review_due_date,
+            "review_interval_days": self.review_interval_days,
+            "last_reviewed_at": self.last_reviewed_at,
+            "review_count": self.review_count,
         }
 
     def __eq__(self, other: object) -> bool:
@@ -339,6 +418,27 @@ class SessionBindingRecord:
         }
 
 
+class MatterLinkRecord:
+    __slots__ = ("from_matter_id", "to_matter_id", "relation", "created_at")
+
+    def __init__(self, from_matter_id: str, to_matter_id: str, relation: str, created_at: int) -> None:
+        self.from_matter_id = from_matter_id
+        self.to_matter_id = to_matter_id
+        self.relation = relation
+        self.created_at = created_at
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "from_matter_id": self.from_matter_id,
+            "to_matter_id": self.to_matter_id,
+            "relation": self.relation,
+            "created_at": self.created_at,
+        }
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, MatterLinkRecord) and self.to_dict() == other.to_dict()
+
+
 class MatterProfile:
     __slots__ = (
         "id",
@@ -372,6 +472,11 @@ class MatterProfile:
         "sources_json",
         "next_action",
         "repos_json",
+        "playbook_id",
+        "review_due_date",
+        "review_interval_days",
+        "last_reviewed_at",
+        "review_count",
     )
 
     def __init__(
@@ -407,6 +512,11 @@ class MatterProfile:
         sources_json: Optional[str] = None,
         next_action: Optional[str] = None,
         repos_json: Optional[str] = None,
+        playbook_id: Optional[str] = None,
+        review_due_date: Optional[str] = None,
+        review_interval_days: Optional[int] = None,
+        last_reviewed_at: Optional[int] = None,
+        review_count: int = 0,
     ) -> None:
         self.id = id
         self.code = code
@@ -439,6 +549,11 @@ class MatterProfile:
         self.sources_json = sources_json
         self.next_action = next_action
         self.repos_json = repos_json
+        self.playbook_id = playbook_id
+        self.review_due_date = review_due_date
+        self.review_interval_days = review_interval_days
+        self.last_reviewed_at = last_reviewed_at
+        self.review_count = review_count
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -473,6 +588,11 @@ class MatterProfile:
             "category": self.category,
             "project_group": self.project_group,
             "sources_json": self.sources_json,
+            "playbook_id": self.playbook_id,
+            "review_due_date": self.review_due_date,
+            "review_interval_days": self.review_interval_days,
+            "last_reviewed_at": self.last_reviewed_at,
+            "review_count": self.review_count,
         }
 
 
@@ -599,7 +719,12 @@ SELECT
   m.project_group,
   m.sources_json,
   m.next_action,
-  m.repos_json
+  m.repos_json,
+  m.playbook_id,
+  m.review_due_date,
+  m.review_interval_days,
+  m.last_reviewed_at,
+  m.review_count
 FROM matters m
 LEFT JOIN traces t ON t.matter_id = m.id
 GROUP BY m.id;
@@ -608,30 +733,35 @@ GROUP BY m.id;
 _SCHEMA_SQL = f"""
 BEGIN;
 CREATE TABLE IF NOT EXISTS matters (
-  id                TEXT PRIMARY KEY,
-  code              TEXT NOT NULL UNIQUE,
-  seed_text         TEXT NOT NULL,
-  current_brief     TEXT,
-  done_when         TEXT,
-  resume_point      TEXT,
-  brief_locked      INTEGER NOT NULL DEFAULT 0 CHECK (brief_locked IN (0, 1)),
-  folded_trace_id   TEXT,
-  status_gate       TEXT NOT NULL DEFAULT 'active'
-                    CHECK (status_gate IN ('proposed', 'active', 'resolved')),
-  outcome           TEXT CHECK (outcome IN ('achieved', 'falsified', 'dropped')),
-  is_pinned         INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
-  is_grounded       INTEGER NOT NULL DEFAULT 1 CHECK (is_grounded IN (0, 1)),
-  visibility        TEXT NOT NULL DEFAULT 'normal' CHECK (visibility IN ('normal', 'local_only')),
-  wake_condition    TEXT,
-  scope_hint        TEXT,
-  baseline_sessions INTEGER NOT NULL DEFAULT 0,
-  created_at        INTEGER NOT NULL,
-  updated_at        INTEGER NOT NULL,
-  category          TEXT,
-  project_group     TEXT,
-  sources_json      TEXT,
-  next_action       TEXT,
-  repos_json        TEXT,
+  id                   TEXT PRIMARY KEY,
+  code                 TEXT NOT NULL UNIQUE,
+  seed_text            TEXT NOT NULL,
+  current_brief        TEXT,
+  done_when            TEXT,
+  resume_point         TEXT,
+  brief_locked         INTEGER NOT NULL DEFAULT 0 CHECK (brief_locked IN (0, 1)),
+  folded_trace_id      TEXT,
+  status_gate          TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status_gate IN ('proposed', 'active', 'resolved')),
+  outcome              TEXT CHECK (outcome IN ('achieved', 'falsified', 'dropped')),
+  is_pinned            INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+  is_grounded          INTEGER NOT NULL DEFAULT 1 CHECK (is_grounded IN (0, 1)),
+  visibility           TEXT NOT NULL DEFAULT 'normal' CHECK (visibility IN ('normal', 'local_only')),
+  wake_condition       TEXT,
+  scope_hint           TEXT,
+  baseline_sessions    INTEGER NOT NULL DEFAULT 0,
+  created_at           INTEGER NOT NULL,
+  updated_at           INTEGER NOT NULL,
+  category             TEXT,
+  project_group        TEXT,
+  sources_json         TEXT,
+  next_action          TEXT,
+  repos_json           TEXT,
+  playbook_id          TEXT,
+  review_due_date      TEXT,
+  review_interval_days INTEGER CHECK (review_interval_days IS NULL OR (review_interval_days >= 1 AND review_interval_days <= 180)),
+  last_reviewed_at     INTEGER,
+  review_count         INTEGER NOT NULL DEFAULT 0 CHECK (review_count >= 0),
   CHECK (
     (status_gate = 'resolved' AND outcome IS NOT NULL AND is_pinned = 0) OR
     (status_gate != 'resolved' AND outcome IS NULL)
@@ -713,6 +843,15 @@ CREATE TABLE IF NOT EXISTS session_bindings (
   expires_at        INTEGER NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS matter_links (
+  from_matter_id    TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  to_matter_id      TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+  relation          TEXT NOT NULL CHECK (relation IN ('prereq', 'supports', 'related')),
+  created_at        INTEGER NOT NULL,
+  PRIMARY KEY (from_matter_id, to_matter_id, relation),
+  CHECK (from_matter_id != to_matter_id)
+) STRICT;
+
 CREATE INDEX IF NOT EXISTS idx_matters_status_pin ON matters(status_gate, is_pinned);
 CREATE INDEX IF NOT EXISTS idx_matters_scope_status ON matters(scope_hint, status_gate);
 CREATE INDEX IF NOT EXISTS idx_matters_category ON matters(category, project_group);
@@ -720,6 +859,7 @@ CREATE INDEX IF NOT EXISTS idx_traces_matter_id ON traces(matter_id, id);
 CREATE INDEX IF NOT EXISTS idx_traces_matter_order ON traces(matter_id, COALESCE(occurred_at, created_at), id);
 CREATE INDEX IF NOT EXISTS idx_traces_unassigned ON traces(created_at) WHERE matter_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_session_bindings_expires ON session_bindings(expires_at);
+CREATE INDEX IF NOT EXISTS idx_matter_links_to ON matter_links(to_matter_id, relation);
 
 {_TRIGGERS_AND_VIEW_SQL}
 PRAGMA user_version = {_SCHEMA_USER_VERSION};
@@ -730,7 +870,7 @@ _MATTER_COLS = (
     "id, code, seed_text, current_brief, folded_trace_id, status_gate, outcome, "
     "is_pinned, is_grounded, visibility, wake_condition, scope_hint, baseline_sessions, "
     "created_at, updated_at, done_when, resume_point, brief_locked, category, project_group, sources_json, "
-    "next_action, repos_json"
+    "next_action, repos_json, playbook_id, review_due_date, review_interval_days, last_reviewed_at, review_count"
 )
 _TRACE_COLS = (
     "id, idempotency_key, matter_id, actor_source, kind, summary, raw_ref, scope_hint, visibility, created_at, occurred_at"
@@ -740,7 +880,7 @@ _PROFILE_COLS = (
     "is_pinned, is_grounded, visibility, wake_condition, scope_hint, baseline_sessions, "
     "created_at, updated_at, trace_count, human_pushes, dead_ends_hit, total_sessions, age_days, idle_days, "
     "done_when, resume_point, brief_locked, has_open_blocker, category, project_group, sources_json, "
-    "next_action, repos_json"
+    "next_action, repos_json, playbook_id, review_due_date, review_interval_days, last_reviewed_at, review_count"
 )
 
 
@@ -769,6 +909,11 @@ def _row_to_matter(row: Tuple[Any, ...]) -> MatterRecord:
         sources_json=str(row[20]) if row[20] is not None else None,
         next_action=str(row[21]) if len(row) > 21 and row[21] is not None else None,
         repos_json=str(row[22]) if len(row) > 22 and row[22] is not None else None,
+        playbook_id=str(row[23]) if len(row) > 23 and row[23] is not None else None,
+        review_due_date=str(row[24]) if len(row) > 24 and row[24] is not None else None,
+        review_interval_days=int(row[25]) if len(row) > 25 and row[25] is not None else None,
+        last_reviewed_at=int(row[26]) if len(row) > 26 and row[26] is not None else None,
+        review_count=int(row[27]) if len(row) > 27 and row[27] is not None else 0,
     )
 
 
@@ -821,6 +966,11 @@ def _row_to_profile(row: Tuple[Any, ...]) -> MatterProfile:
         sources_json=str(row[28]) if row[28] is not None else None,
         next_action=str(row[29]) if len(row) > 29 and row[29] is not None else None,
         repos_json=str(row[30]) if len(row) > 30 and row[30] is not None else None,
+        playbook_id=str(row[31]) if len(row) > 31 and row[31] is not None else None,
+        review_due_date=str(row[32]) if len(row) > 32 and row[32] is not None else None,
+        review_interval_days=int(row[33]) if len(row) > 33 and row[33] is not None else None,
+        last_reviewed_at=int(row[34]) if len(row) > 34 and row[34] is not None else None,
+        review_count=int(row[35]) if len(row) > 35 and row[35] is not None else 0,
     )
 
 
@@ -845,15 +995,6 @@ def _ensure_or_migrate_schema(con: sqlite3.Connection, *, existed: bool) -> bool
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('matters', 'traces', 'session_bindings')"
         ).fetchone()
         if tbl_row and int(tbl_row[0]) == 3:
-            if uv_row and int(uv_row[0]) == 5:
-                con.executescript(
-                    "BEGIN;\n"
-                    "CREATE INDEX IF NOT EXISTS idx_traces_matter_order "
-                    "ON traces(matter_id, COALESCE(occurred_at, created_at), id);\n"
-                    f"PRAGMA user_version = {_SCHEMA_USER_VERSION};\n"
-                    "COMMIT;\n"
-                )
-                return False
             m_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(matters);").fetchall()}
             t_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(traces);").fetchall()}
             alter_stmts: List[str] = ["BEGIN;"]
@@ -875,12 +1016,40 @@ def _ensure_or_migrate_schema(con: sqlite3.Connection, *, existed: bool) -> bool
                 alter_stmts.append("ALTER TABLE matters ADD COLUMN next_action TEXT;")
             if "repos_json" not in m_cols:
                 alter_stmts.append("ALTER TABLE matters ADD COLUMN repos_json TEXT;")
+            if "playbook_id" not in m_cols:
+                alter_stmts.append("ALTER TABLE matters ADD COLUMN playbook_id TEXT;")
+            if "review_due_date" not in m_cols:
+                alter_stmts.append("ALTER TABLE matters ADD COLUMN review_due_date TEXT;")
+            if "review_interval_days" not in m_cols:
+                alter_stmts.append(
+                    "ALTER TABLE matters ADD COLUMN review_interval_days INTEGER "
+                    "CHECK (review_interval_days IS NULL OR (review_interval_days >= 1 AND review_interval_days <= 180));"
+                )
+            if "last_reviewed_at" not in m_cols:
+                alter_stmts.append("ALTER TABLE matters ADD COLUMN last_reviewed_at INTEGER;")
+            if "review_count" not in m_cols:
+                alter_stmts.append(
+                    "ALTER TABLE matters ADD COLUMN review_count INTEGER NOT NULL DEFAULT 0 CHECK (review_count >= 0);"
+                )
             if "occurred_at" not in t_cols:
                 alter_stmts.append("ALTER TABLE traces ADD COLUMN occurred_at INTEGER;")
+            alter_stmts.append(
+                """
+                CREATE TABLE IF NOT EXISTS matter_links (
+                  from_matter_id    TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+                  to_matter_id      TEXT NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+                  relation          TEXT NOT NULL CHECK (relation IN ('prereq', 'supports', 'related')),
+                  created_at        INTEGER NOT NULL,
+                  PRIMARY KEY (from_matter_id, to_matter_id, relation),
+                  CHECK (from_matter_id != to_matter_id)
+                ) STRICT;
+                """
+            )
             alter_stmts.append("CREATE INDEX IF NOT EXISTS idx_matters_category ON matters(category, project_group);")
             alter_stmts.append(
                 "CREATE INDEX IF NOT EXISTS idx_traces_matter_order ON traces(matter_id, COALESCE(occurred_at, created_at), id);"
             )
+            alter_stmts.append("CREATE INDEX IF NOT EXISTS idx_matter_links_to ON matter_links(to_matter_id, relation);")
             alter_stmts.append(_TRIGGERS_AND_VIEW_SQL)
             # Losslessly backfill resume_point & category from imported legacy context traces
             alter_stmts.append(
@@ -1134,6 +1303,7 @@ class SqliteLedgerStore:
         sources_json: Optional[str] = None,
         next_action: Optional[str] = None,
         repos_json: Optional[str] = None,
+        playbook_id: Optional[str] = None,
         curated: bool = False,
         code: Optional[str] = None,
         matter_id: Optional[str] = None,
@@ -1169,6 +1339,7 @@ class SqliteLedgerStore:
         clean_grp = validate_human_copy(project_group, slot="label")
         clean_sources = sources_json.strip() if isinstance(sources_json, str) and sources_json.strip() else None
         clean_repos = repos_json.strip() if isinstance(repos_json, str) and repos_json.strip() else None
+        clean_playbook = _clean_playbook_id(playbook_id)
         base_sess = max(0, int(baseline_sessions))
 
         with self._connect(write_tx=True) as con:
@@ -1187,8 +1358,8 @@ class SqliteLedgerStore:
                     "id, code, seed_text, current_brief, done_when, resume_point, brief_locked, folded_trace_id, "
                     "status_gate, outcome, is_pinned, is_grounded, visibility, wake_condition, scope_hint, "
                     "baseline_sessions, created_at, updated_at, category, project_group, sources_json, "
-                    "next_action, repos_json"
-                    ") VALUES (?, ?, ?, NULL, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "next_action, repos_json, playbook_id"
+                    ") VALUES (?, ?, ?, NULL, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         eff_code,
@@ -1210,6 +1381,7 @@ class SqliteLedgerStore:
                         clean_sources,
                         clean_next_action,
                         clean_repos,
+                        clean_playbook,
                     ),
                 )
             except sqlite3.Error as exc:
@@ -1238,6 +1410,7 @@ class SqliteLedgerStore:
                 sources_json=clean_sources,
                 next_action=clean_next_action,
                 repos_json=clean_repos,
+                playbook_id=clean_playbook,
             )
 
     def append_trace(
@@ -1579,6 +1752,7 @@ class SqliteLedgerStore:
         project_group: Any = ...,
         sources_json: Any = ...,
         repos_json: Any = ...,
+        playbook_id: Any = ...,
         lock_brief: Optional[bool] = None,
         is_auto: bool = False,
         force: bool = False,
@@ -1598,6 +1772,7 @@ class SqliteLedgerStore:
             or project_group is not ...
             or sources_json is not ...
             or repos_json is not ...
+            or playbook_id is not ...
             or lock_brief is not None
         )
         with self._connect(write_tx=wants_write) as con:
@@ -1674,6 +1849,11 @@ class SqliteLedgerStore:
                 if repos_json is ...
                 else (repos_json.strip() if isinstance(repos_json, str) and repos_json.strip() else None)
             )
+            next_playbook = (
+                matter.playbook_id
+                if playbook_id is ...
+                else _clean_playbook_id(playbook_id if isinstance(playbook_id, str) else None)
+            )
             next_locked = matter.brief_locked if lock_brief is None else (1 if lock_brief else 0)
 
             advance_cursor = (new_brief is not None or clear_brief) or through_trace_id is not None
@@ -1698,7 +1878,7 @@ class SqliteLedgerStore:
             con.execute(
                 "UPDATE matters SET current_brief = ?, next_action = ?, done_when = ?, resume_point = ?, "
                 "brief_locked = ?, folded_trace_id = ?, category = ?, project_group = ?, sources_json = ?, "
-                "repos_json = ?, visibility = ?, updated_at = MAX(updated_at, ?) WHERE id = ?",
+                "repos_json = ?, playbook_id = ?, visibility = ?, updated_at = MAX(updated_at, ?) WHERE id = ?",
                 (
                     next_brief,
                     eff_next_action,
@@ -1710,6 +1890,7 @@ class SqliteLedgerStore:
                     next_group,
                     next_sources,
                     next_repos,
+                    next_playbook,
                     new_vis,
                     ts,
                     matter.id,
@@ -1718,6 +1899,208 @@ class SqliteLedgerStore:
             updated_row = con.execute(f"SELECT {_MATTER_COLS} FROM matters WHERE id = ?", (matter.id,)).fetchone()
             assert updated_row is not None
             return FoldResult(matter=_row_to_matter(updated_row), delta_traces=deltas, updated=True)
+
+    def add_link(
+        self,
+        from_identifier: str,
+        to_identifier: str,
+        relation: str,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> MatterLinkRecord:
+        clean_rel = str(relation or "").strip().lower()
+        if clean_rel not in VALID_LINK_RELATIONS:
+            raise LedgerError("ERR_INVALID_LINK_RELATION", f"Relation must be one of {VALID_LINK_RELATIONS}")
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        with self._connect(write_tx=True) as con:
+            src = self._lookup_matter_in_conn(con, from_identifier)
+            if src is None:
+                raise MatterNotFoundError(from_identifier)
+            dst = self._lookup_matter_in_conn(con, to_identifier)
+            if dst is None:
+                raise MatterNotFoundError(to_identifier)
+            if src.id == dst.id:
+                raise LedgerError("ERR_LINK_SELF", "A matter cannot link to itself")
+
+            if clean_rel == "related":
+                a_id, b_id = (src.id, dst.id) if src.id < dst.id else (dst.id, src.id)
+            else:
+                a_id, b_id = src.id, dst.id
+                # Prevent directed cycles for prereq / supports chains
+                visited = {b_id}
+                stack = [b_id]
+                while stack:
+                    cur_id = stack.pop()
+                    if cur_id == a_id:
+                        raise LedgerError("ERR_LINK_CYCLE", f"Adding this {clean_rel} link would create a cycle")
+                    next_rows = con.execute(
+                        "SELECT to_matter_id FROM matter_links WHERE from_matter_id = ? AND relation = ?",
+                        (cur_id, clean_rel),
+                    ).fetchall()
+                    for (nxt,) in next_rows:
+                        nxt_id = str(nxt)
+                        if nxt_id == a_id:
+                            raise LedgerError("ERR_LINK_CYCLE", f"Adding this {clean_rel} link would create a cycle")
+                        if nxt_id not in visited:
+                            visited.add(nxt_id)
+                            stack.append(nxt_id)
+
+            try:
+                con.execute(
+                    "INSERT OR IGNORE INTO matter_links (from_matter_id, to_matter_id, relation, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (a_id, b_id, clean_rel, ts),
+                )
+            except sqlite3.Error as exc:
+                raise _translate_sqlite_error(exc) from exc
+            row = con.execute(
+                "SELECT from_matter_id, to_matter_id, relation, created_at FROM matter_links "
+                "WHERE from_matter_id = ? AND to_matter_id = ? AND relation = ?",
+                (a_id, b_id, clean_rel),
+            ).fetchone()
+            assert row is not None
+            return MatterLinkRecord(str(row[0]), str(row[1]), str(row[2]), int(row[3]))
+
+    def remove_link(self, from_identifier: str, to_identifier: str, relation: str) -> bool:
+        clean_rel = str(relation or "").strip().lower()
+        if clean_rel not in VALID_LINK_RELATIONS:
+            raise LedgerError("ERR_INVALID_LINK_RELATION", f"Relation must be one of {VALID_LINK_RELATIONS}")
+        with self._connect(write_tx=True) as con:
+            src = self._lookup_matter_in_conn(con, from_identifier)
+            if src is None:
+                raise MatterNotFoundError(from_identifier)
+            dst = self._lookup_matter_in_conn(con, to_identifier)
+            if dst is None:
+                raise MatterNotFoundError(to_identifier)
+            if clean_rel == "related":
+                a_id, b_id = (src.id, dst.id) if src.id < dst.id else (dst.id, src.id)
+            else:
+                a_id, b_id = src.id, dst.id
+            cur = con.execute(
+                "DELETE FROM matter_links WHERE from_matter_id = ? AND to_matter_id = ? AND relation = ?",
+                (a_id, b_id, clean_rel),
+            )
+            return cur.rowcount > 0
+
+    def list_all_links(self) -> List[MatterLinkRecord]:
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT from_matter_id, to_matter_id, relation, created_at "
+                "FROM matter_links ORDER BY created_at ASC, from_matter_id ASC, to_matter_id ASC"
+            ).fetchall()
+            return [MatterLinkRecord(str(r[0]), str(r[1]), str(r[2]), int(r[3])) for r in rows]
+
+    def list_links_for_matter(self, matter_id: str) -> List[MatterLinkRecord]:
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT from_matter_id, to_matter_id, relation, created_at FROM matter_links "
+                "WHERE from_matter_id = ? OR to_matter_id = ? "
+                "ORDER BY created_at ASC, from_matter_id ASC, to_matter_id ASC",
+                (matter_id, matter_id),
+            ).fetchall()
+            return [MatterLinkRecord(str(r[0]), str(r[1]), str(r[2]), int(r[3])) for r in rows]
+
+    def get_matter_stubs_by_ids(self, matter_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(mid for mid in matter_ids if mid))
+        if not unique_ids:
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        with self._connect() as con:
+            for idx in range(0, len(unique_ids), _BATCH_IN_CHUNK_SIZE):
+                chunk = unique_ids[idx : idx + _BATCH_IN_CHUNK_SIZE]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = con.execute(
+                    f"SELECT id, code, seed_text, current_brief, status_gate, outcome, category, review_due_date "
+                    f"FROM matters WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out[str(row[0])] = {
+                        "id": str(row[0]),
+                        "code": str(row[1]),
+                        "displayTitle": str(row[2]),
+                        "currentBrief": str(row[3]) if row[3] is not None else None,
+                        "statusGate": str(row[4]),
+                        "outcome": str(row[5]) if row[5] is not None else None,
+                        "category": str(row[6]) if row[6] is not None else None,
+                        "reviewDueDate": str(row[7]) if row[7] is not None else None,
+                    }
+        return out
+
+    def update_review(
+        self,
+        identifier: str,
+        *,
+        action: str,
+        next_days: Optional[int] = None,
+        now_ts: Optional[int] = None,
+    ) -> MatterRecord:
+        clean_action = str(action or "").strip().lower()
+        if clean_action not in ("schedule", "pass", "miss", "clear"):
+            raise LedgerError("ERR_INVALID_REVIEW_ACTION", f"Invalid review action: {action!r}")
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        today_ymd = _local_day_ymd(ts)
+        today_num = _days_from_ymd(today_ymd)
+        assert today_num is not None
+
+        with self._connect(write_tx=True) as con:
+            matter = self._lookup_matter_in_conn(con, identifier)
+            if matter is None:
+                raise MatterNotFoundError(identifier)
+
+            new_due: Optional[str] = matter.review_due_date
+            new_interval: Optional[int] = matter.review_interval_days
+            new_last: Optional[int] = matter.last_reviewed_at
+            new_count: int = matter.review_count
+
+            if clean_action == "clear":
+                new_due = None
+                new_interval = None
+            elif clean_action == "schedule":
+                days = MIN_REVIEW_INTERVAL_DAYS if next_days is None else int(next_days)
+                days = max(MIN_REVIEW_INTERVAL_DAYS, min(MAX_REVIEW_INTERVAL_DAYS, days))
+                new_interval = days
+                new_due = _ymd_from_days(today_num + days)
+            elif clean_action == "pass":
+                cur_interval = matter.review_interval_days or MIN_REVIEW_INTERVAL_DAYS
+                due_num = _days_from_ymd(matter.review_due_date)
+                same_day = (
+                    matter.last_reviewed_at is not None
+                    and _local_day_ymd(matter.last_reviewed_at) == today_ymd
+                )
+                if same_day and due_num is not None and due_num > today_num:
+                    next_interval = cur_interval
+                elif due_num is None:
+                    next_interval = min(MAX_REVIEW_INTERVAL_DAYS, max(2, cur_interval * 2))
+                elif today_num >= due_num:
+                    if today_num >= due_num + cur_interval:
+                        next_interval = min(MAX_REVIEW_INTERVAL_DAYS, cur_interval * 3)
+                    else:
+                        next_interval = min(MAX_REVIEW_INTERVAL_DAYS, cur_interval * 2)
+                else:
+                    next_interval = cur_interval
+                new_interval = max(MIN_REVIEW_INTERVAL_DAYS, min(MAX_REVIEW_INTERVAL_DAYS, next_interval))
+                new_due = _ymd_from_days(today_num + new_interval)
+                new_last = ts
+                new_count = matter.review_count + 1
+            elif clean_action == "miss":
+                cur_interval = matter.review_interval_days or MIN_REVIEW_INTERVAL_DAYS
+                new_interval = max(MIN_REVIEW_INTERVAL_DAYS, cur_interval // 2)
+                new_due = _ymd_from_days(today_num + new_interval)
+                new_last = ts
+                new_count = matter.review_count + 1
+
+            try:
+                con.execute(
+                    "UPDATE matters SET review_due_date = ?, review_interval_days = ?, "
+                    "last_reviewed_at = ?, review_count = ? WHERE id = ?",
+                    (new_due, new_interval, new_last, new_count, matter.id),
+                )
+            except sqlite3.Error as exc:
+                raise _translate_sqlite_error(exc) from exc
+            row = con.execute(f"SELECT {_MATTER_COLS} FROM matters WHERE id = ?", (matter.id,)).fetchone()
+            assert row is not None
+            return _row_to_matter(row)
 
     def set_copy(self, identifier: str, slot: str, original: str, *, en: str, zh: str) -> None:
         """Store reviewed translations without editing historical source text."""

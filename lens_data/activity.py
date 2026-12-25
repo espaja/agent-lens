@@ -305,7 +305,7 @@ def recent_sessions(store, limit=60):
         ev.wait(timeout=5.0)
         with _RECENT_SESSIONS_LOCK:
             hit = _RECENT_SESSIONS_CACHE.get(cache_key)
-            if hit is not None:
+            if hit is not None and (time.monotonic() - hit[0]) < _RECENT_SESSIONS_TTL:
                 return {"scannedAt": hit[1]["scannedAt"], "sessions": list(hit[1]["sessions"])}
 
     try:

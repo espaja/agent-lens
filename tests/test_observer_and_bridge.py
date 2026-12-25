@@ -1548,6 +1548,120 @@ class TestObserverBridgeAndHardening(unittest.TestCase):
             )
             self.assertEqual(p_nonl.returncode, 0, f"Patch failed on no-newline AGENTS.md: {p_nonl.stderr}\n{draft_nonl['guardrailDiff']}")
 
+    def test_p0_4_consequential_bounty_origin_policy_strict_booleans_and_cache_integrity(self) -> None:
+        """P0-4 + cache regressions: strict origin/no-CORS on all consequential bounty POSTs, strict booleans, fresh caches."""
+        from lens_data.bounty.models import BountyError, parse_bounty_markdown
+        from lens_data.session_archive import Source, _READ_MESSAGES_CACHE, read_messages
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "repo"
+            home = root / "home"
+            _init_repo(repo)
+            store = SessionStore(home_dir=root / "u_home", code_root=root)
+
+            # 1. Cross-port localhost origin & originless POSTs blocked with ZERO CORS across all consequential bounty routes
+            for path in (
+                "/api/bounties",
+                "/api/bounties/dag",
+                "/api/bounties/bundle/import",
+                "/api/bounties/dlv-1/verify",
+                "/api/bounties/dlv-1/replay",
+                "/api/bounties/dag/dag-1/replay",
+                "/api/bounties/dlv-1/annotations",
+                "/api/bounties/dlv-1/visual-diff",
+                "/api/bounties/dlv-1/open",
+            ):
+                st_cp, h_cp, _ = dispatch_request(
+                    "POST", path, store, host="127.0.0.1:4318", origin="http://127.0.0.1:9999",
+                    body=b"{}", repo_path=repo, agent_lens_home=home,
+                )
+                self.assertEqual(st_cp, 403, f"Cross-port origin must be blocked on {path}")
+                self.assertNotIn("Access-Control-Allow-Origin", h_cp)
+
+                st_no_orig, h_no_orig, _ = dispatch_request(
+                    "POST", path, store, host="127.0.0.1:4318", origin="",
+                    expected_local_token="tok-secret-123", body=b"{}", repo_path=repo, agent_lens_home=home,
+                )
+                self.assertEqual(st_no_orig, 403, f"Originless POST without local token must be blocked on {path}")
+                self.assertNotIn("Access-Control-Allow-Origin", h_no_orig)
+
+                st_sfs, h_sfs, _ = dispatch_request(
+                    "POST", path, store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                    sec_fetch_site="cross-site", body=b"{}", repo_path=repo, agent_lens_home=home,
+                )
+                self.assertEqual(st_sfs, 403, f"Cross-site Sec-Fetch-Site must be blocked on {path}")
+                self.assertNotIn("Access-Control-Allow-Origin", h_sfs)
+
+            # 2. String-typed boolean `"false"` rejected as 400 invalid_boolean_field across create, DAG, bundle import, and markdown
+            st_c, h_c, b_c = dispatch_request(
+                "POST", "/api/bounties", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                body=json.dumps({"mode": "deliver", "objective": "No auto merge", "autoMerge": "false"}).encode("utf-8"),
+                repo_path=repo, agent_lens_home=home,
+            )
+            self.assertEqual(st_c, 400)
+            self.assertEqual(json.loads(b_c.decode("utf-8"))["error"], "invalid_boolean_field")
+            self.assertNotIn("Access-Control-Allow-Origin", h_c)
+
+            st_d, h_d, b_d = dispatch_request(
+                "POST", "/api/bounties/dag", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                body=json.dumps({
+                    "dagId": "dag-bool-check",
+                    "nodes": [{"id": "n-1", "mode": "deliver", "objective": "Check", "autoMerge": "false"}],
+                }).encode("utf-8"),
+                repo_path=repo, agent_lens_home=home,
+            )
+            self.assertEqual(st_d, 400)
+            self.assertEqual(json.loads(b_d.decode("utf-8"))["error"], "invalid_boolean_field")
+            self.assertNotIn("Access-Control-Allow-Origin", h_d)
+
+            st_bi, h_bi, b_bi = dispatch_request(
+                "POST", "/api/bounties/bundle/import", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                body=json.dumps({
+                    "content": json.dumps({"tasks": [{"id": "b-1", "mode": "deliver", "objective": "Check", "autoMerge": "false"}]}),
+                    "dryRun": True,
+                }).encode("utf-8"),
+                repo_path=repo, agent_lens_home=home,
+            )
+            self.assertEqual(st_bi, 400)
+            self.assertEqual(json.loads(b_bi.decode("utf-8"))["error"], "invalid_boolean_field")
+            self.assertNotIn("Access-Control-Allow-Origin", h_bi)
+
+            st_bi_flag, _, b_bi_flag = dispatch_request(
+                "POST", "/api/bounties/bundle/import", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                body=json.dumps({"content": "{}", "dryRun": "false"}).encode("utf-8"),
+                repo_path=repo, agent_lens_home=home,
+            )
+            self.assertEqual(st_bi_flag, 400)
+            self.assertEqual(json.loads(b_bi_flag.decode("utf-8"))["error"], "invalid_boolean_field")
+
+            with self.assertRaises(BountyError) as cm_md:
+                parse_bounty_markdown('---\nid: md-bool-1\nmode: deliver\nauto_merge: "false"\n---\n\n## Objective\nTest\n')
+            self.assertEqual(cm_md.exception.code, "invalid_boolean_field")
+
+            # 3. session_archive.read_messages must never cache malformed > 0 parse results
+            malformed_file = root / "bad_session.jsonl"
+            malformed_file.write_text('{"type":"USER_INPUT","content":"hello"}\n{not-valid-json\n', encoding="utf-8")
+            src_bad = Source(id="bad-1", app="Antigravity", path=malformed_file)
+            before_keys = set(_READ_MESSAGES_CACHE.keys())
+            _rows, _auto, bad_cnt = read_messages(src_bad)
+            self.assertGreater(bad_cnt, 0)
+            self.assertEqual(set(_READ_MESSAGES_CACHE.keys()), before_keys, "Malformed parse result must not be cached")
+
+            # 4. /api/recent-work uses in-flight coalescing only (no 5s post-completion TTL cache)
+            calls = []
+            def _fake_overview(_home_dir: pathlib.Path) -> dict:
+                calls.append(1)
+                return {"version": len(calls), "evidence": {}}
+
+            with mock.patch("lens_data.reading_context.overview", side_effect=_fake_overview):
+                st1, _, raw1 = dispatch_request("GET", "/api/recent-work", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318")
+                st2, _, raw2 = dispatch_request("GET", "/api/recent-work", store, host="127.0.0.1:4318", origin="http://127.0.0.1:4318")
+            self.assertEqual(st1, 200)
+            self.assertEqual(st2, 200)
+            self.assertEqual(json.loads(raw1.decode("utf-8"))["version"], 1)
+            self.assertEqual(json.loads(raw2.decode("utf-8"))["version"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

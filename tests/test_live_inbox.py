@@ -1034,6 +1034,189 @@ class TestLiveInbox(unittest.TestCase):
             self.assertEqual(c_r7["ingested"], len(r12_r7_cases))
             self.assertNotIn("DEMO_TAIL", json.dumps(read_live_observations(agent_lens_home=home, now_ts=now_ts)))
 
+    def test_p0_1_p0_2_p0_3_cookie_curl_unterminated_pem_linear_tokens_and_ast_parity(self) -> None:
+        """P0-1/P0-2/P0-3 regressions: Cookie headers, curl auth flags, fail-closed PEM, O(N) known tokens, AST parity."""
+        import ast
+        from lens_data.live_emit import _scrub
+        from lens_data.observation import normalize_observation
+        from lens_data.schema import scrub_sensitive_text
+
+        # 1. P0-1: Multi-value Cookie / Set-Cookie headers & curl/wget auth flags end-to-end
+        secret_cases = [
+            ('curl -H "Cookie: sid=SYN_C1; csrf=SYN_C2; theme=SYN_C3" https://api.example.com', ("SYN_C1", "SYN_C2", "SYN_C3")),
+            ("Cookie: a=SYN_C1; b=SYN_C2\nUser-Agent: test/1.0", ("SYN_C1", "SYN_C2")),
+            ("Set-Cookie: session=SYN_C1; Path=/; HttpOnly", ("SYN_C1",)),
+            ("Cookie: <REDACTED_SECRET>; extra=SYN_C2", ("SYN_C2",)),
+            ('Cookie: "a=SYN_C1"; b=SYN_C2', ("SYN_C1", "SYN_C2")),
+            ('sh -c "curl -H \\"Cookie: a=SYN_C1; b=SYN_C2\\" https://api.example.com"', ("SYN_C1", "SYN_C2")),
+            ('curl --cookie "sid=SYN_C1; csrf=SYN_C2" https://api.example.com', ("SYN_C1", "SYN_C2")),
+            ('curl --cookie=sid=SYN_C1 https://api.example.com', ("SYN_C1",)),
+            ('curl -b "sid=SYN_C1; csrf=SYN_C2" https://api.example.com', ("SYN_C1", "SYN_C2")),
+            ("curl -bsid=SYN_C1 https://api.example.com", ("SYN_C1",)),
+            ("curl --user alice:SYN_PASS https://api.example.com", ("alice", "SYN_PASS")),
+            ("curl --user=alice:SYN_PASS https://api.example.com", ("alice", "SYN_PASS")),
+            ("curl -u alice:SYN_PASS https://api.example.com", ("alice", "SYN_PASS")),
+            ("curl -ualice:SYN_PASS https://api.example.com", ("alice", "SYN_PASS")),
+            ("sudo env FOO=1 /usr/bin/curl -U pxuser:SYN_PASS https://api.example.com", ("pxuser", "SYN_PASS")),
+            ("curl --proxy-user pxuser:SYN_PASS https://api.example.com", ("pxuser", "SYN_PASS")),
+            ("curl --oauth2-bearer SYN_BEARER_VAL https://api.example.com", ("SYN_BEARER_VAL",)),
+            ("wget --user=bob --http-password=SYN_PASS https://api.example.com", ("bob", "SYN_PASS")),
+            ("mycli --user admin:SYN_PASS run", ("SYN_PASS",)),
+            ("mycli --user=admin:SYN_PASS run", ("SYN_PASS",)),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td) / "p0_inbox"
+            pend = inbox_root(home) / "pending"
+            pend.mkdir(parents=True, mode=0o700)
+            for idx, (cmd_raw, markers) in enumerate(secret_cases):
+                s_out = scrub_sensitive_text(cmd_raw)
+                e_out = _scrub(cmd_raw)
+                self.assertEqual(s_out, e_out, f"Parity mismatch on P0-1 case {idx}: {cmd_raw!r}")
+                self.assertEqual(scrub_sensitive_text(s_out), s_out, f"Not idempotent on P0-1 case {idx}: {s_out!r}")
+                ev = build_event_from_hook_payload(
+                    source="claude_hook",
+                    event_type="tool_start",
+                    raw_input={"session_id": f"p0-1-{idx}", "command": cmd_raw, "summary": cmd_raw},
+                )
+                norm, err = normalize_observation(ev)
+                self.assertEqual(err, "")
+                assert norm is not None
+                for marker in markers:
+                    self.assertNotIn(marker, s_out, f"schema leaked {marker!r} in {cmd_raw!r}")
+                    self.assertNotIn(marker, json.dumps(ev), f"live_emit leaked {marker!r} in {cmd_raw!r}")
+                    self.assertNotIn(marker, json.dumps(norm), f"normalize_observation leaked {marker!r} in {cmd_raw!r}")
+                (pend / f"p0_1_{idx:02d}.json").write_text(json.dumps(ev), encoding="utf-8")
+
+            c_res = consume_live_inbox(agent_lens_home=home)
+            self.assertEqual(c_res["ingested"], len(secret_cases))
+            obs_dump = json.dumps(read_live_observations(agent_lens_home=home, now_ts=time.time()))
+            for marker in ("SYN_C1", "SYN_C2", "SYN_C3", "SYN_PASS", "SYN_BEARER_VAL"):
+                self.assertNotIn(marker, obs_dump)
+
+        # Negative controls: benign non-auth flags remain intact
+        for benign in (
+            "git checkout -b feat/demo-branch",
+            "pip install --user requests",
+            "systemctl --user status backread",
+            "python3 -u script.py",
+            "curl --url https://api.example.com --basic",
+            "Cookie: sid=SYN_C1\nUser-Agent: test/1.0",
+        ):
+            out_b = scrub_sensitive_text(benign)
+            self.assertEqual(out_b, _scrub(benign))
+            if "SYN_C1" not in benign:
+                self.assertEqual(out_b, benign, f"Benign command corrupted: {benign!r} -> {out_b!r}")
+            else:
+                self.assertIn("User-Agent: test/1.0", out_b)
+
+        # 2. P0-2: Unterminated PEM blocks fail closed + strictly O(N) on 64 KiB repeated headers
+        unterm_cases = [
+            ("cat <<'EOF'\n-----BEGIN PRIVATE KEY-----\nSYN_PEM_BODY_1\nSYN_PEM_BODY_2\n", ("SYN_PEM_BODY_1", "SYN_PEM_BODY_2")),
+            ('KEY="-----BEGIN RSA PRIVATE KEY-----\nSYN_PEM_BODY_1\nSYN_PEM_BODY_2" && echo ok', ("SYN_PEM_BODY_1", "SYN_PEM_BODY_2")),
+            ('{"pem": "-----BEGIN EC PRIVATE KEY-----\\nSYN_PEM_BODY_1', ("SYN_PEM_BODY_1",)),
+        ]
+        for raw_pem, markers in unterm_cases:
+            s_p = scrub_sensitive_text(raw_pem)
+            e_p = _scrub(raw_pem)
+            self.assertEqual(s_p, e_p)
+            self.assertIn("<REDACTED_PRIVATE_KEY>", s_p)
+            for mk in markers:
+                self.assertNotIn(mk, s_p)
+        self.assertIn("echo ok", scrub_sensitive_text('KEY="-----BEGIN RSA PRIVATE KEY-----\nSYN_PEM_BODY_1" && echo ok'))
+
+        for adv_pem in ("-----BEGIN PRIVATE KEY-----\n" * 2400, '"-----BEGIN PRIVATE KEY-----" ' * 2000):
+            t0 = time.perf_counter()
+            sp_adv = scrub_sensitive_text(adv_pem)
+            ep_adv = _scrub(adv_pem)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(sp_adv, ep_adv)
+            self.assertNotIn("BEGIN PRIVATE KEY", sp_adv)
+            self.assertLess(dt_ms, 150.0, f"PEM scrubber must be O(N), took {dt_ms:.1f}ms")
+
+        # 3. P0-3: Known tokens functional coverage + strictly linear O(N) on 32 KiB adversarial token-like strings
+        jwt_sample = "eyJ0123456789abc.0123456789def.0123456789ghi"
+        token_samples = [
+            "ghp_0123456789abcdef",
+            "github_pat_0123456789abcdef",
+            "glpat-0123456789abcdef",
+            "sk-proj-0123456789abcdef",
+            "pk-live-0123456789abcdef",
+            "AIza0123456789abcdefghij",
+            "xoxb-0123456789abcdef",
+            "AKIA0123456789ABCDEF",
+            jwt_sample,
+        ]
+        for tok in token_samples:
+            wrapped = f"use {tok} done"
+            self.assertEqual(scrub_sensitive_text(wrapped), "use <REDACTED_SECRET> done", f"Failed token {tok!r}")
+            self.assertEqual(_scrub(wrapped), "use <REDACTED_SECRET> done")
+        # Non-matching near-misses remain untouched
+        self.assertEqual(scrub_sensitive_text("AKIA0123456789ABCDEFG"), "AKIA0123456789ABCDEFG")
+        self.assertEqual(scrub_sensitive_text("foo_sk-0123456789abcdef"), "foo_sk-0123456789abcdef")
+
+        for adv_tok in (
+            "eyJ" + ("a" * 10 + ".") * 2900,
+            "sk-" + ("-" * 32000),
+            ("sk-" * 10000) + "-",
+            "glpat-" + ("-" * 32000),
+            "xoxb-" + ("-" * 32000),
+            "AIza" + ("-" * 32000),
+            ("eyJ" + "a" * 10 + ".") * 2000 + "short",
+        ):
+            t0 = time.perf_counter()
+            s_t = scrub_sensitive_text(adv_tok)
+            e_t = _scrub(adv_tok)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(s_t, e_t)
+            self.assertLess(dt_ms, 120.0, f"Known-token scrubber must be O(N), took {dt_ms:.1f}ms on len={len(adv_tok)}")
+
+        # 4. Structural AST parity between schema.py and standalone live_emit.py + zero internal imports in live_emit.py
+        schema_tree = ast.parse((REPO_ROOT / "lens_data" / "schema.py").read_text(encoding="utf-8"))
+        emit_tree = ast.parse((REPO_ROOT / "lens_data" / "live_emit.py").read_text(encoding="utf-8"))
+        for node in ast.walk(emit_tree):
+            if isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "live_emit.py must not use relative package imports")
+                self.assertFalse((node.module or "").startswith("lens_data"), "live_emit.py must not import lens_data")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(alias.name.startswith("lens_data"), "live_emit.py must not import lens_data")
+
+        def _norm_fn(fn_node: ast.AST) -> str:
+            clone = ast.parse(ast.unparse(fn_node))
+            for n in ast.walk(clone):
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if (
+                        n.body
+                        and isinstance(n.body[0], ast.Expr)
+                        and isinstance(n.body[0].value, ast.Constant)
+                        and isinstance(n.body[0].value.value, str)
+                    ):
+                        n.body.pop(0)
+                if isinstance(n, ast.arg):
+                    n.annotation = None
+                if isinstance(n, ast.FunctionDef):
+                    n.returns = None
+                if isinstance(n, ast.AnnAssign):
+                    n.annotation = ast.Name(id="_", ctx=ast.Load())
+            return ast.dump(clone)
+
+        schema_defs = {n.name: n for n in schema_tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        emit_defs = {n.name: n for n in emit_tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        shared_redaction_names = [
+            "_is_full_redacted", "_redact_shell_word_value", "_unescape_shell_dq", "_escape_shell_dq",
+            "_scrub_pem_keys", "_scrub_cookie_headers", "_is_word_ch", "_scrub_known_token_segment",
+            "_scrub_known_tokens", "_decode_ansic_escape", "_scan_balanced_subst", "_scan_backtick",
+            "_apply_replacements", "_scrub_dq_nested_inner", "_scrub_ansic_nested_inner",
+            "_scrub_shell_secret_tokens_spans", "_scrub_shell_secret_tokens", "_scrub_embedded_json_spans",
+            "_RawJsonNumber", "_dumps_json_with_raw_nums", "_is_shell_closing_sq_at",
+            "_scan_malformed_json_value_end", "_scrub_json_text_fallback", "_scrub_text_non_json",
+            "_scrub_json_document",
+        ]
+        for name in shared_redaction_names:
+            self.assertIn(name, schema_defs, f"Missing {name} in schema.py")
+            self.assertIn(name, emit_defs, f"Missing {name} in live_emit.py")
+            self.assertEqual(_norm_fn(schema_defs[name]), _norm_fn(emit_defs[name]), f"AST parity drift in {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

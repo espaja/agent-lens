@@ -164,7 +164,7 @@ def _clean_step_preview(raw: Any, max_len: int = 180) -> str:
     txt = _XML_WRAPPER_TAG_RE.sub(" ", head).strip()
     if not txt:
         return ""
-    if "-----BEGIN " in txt[:4096]:
+    if "-----BEGIN " in txt:
         scrubbed_txt = scrub_sensitive_text(txt)
         for ln in scrubbed_txt.splitlines():
             s = _WS_COLLAPSE_RE.sub(" ", ln).strip()

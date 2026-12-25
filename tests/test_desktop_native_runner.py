@@ -771,7 +771,7 @@ class TestDesktopNativeRunner(unittest.TestCase):
                     "POST",
                     "/api/bounties",
                     store=store,
-                    origin="http://127.0.0.1:5173",
+                    origin="http://127.0.0.1:4318",
                     host="127.0.0.1:4318",
                     body=json.dumps(
                         {

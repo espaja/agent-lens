@@ -1961,6 +1961,8 @@ def create_and_run_bounty(
         raise BountyParseError("objective must be a non-empty string.")
     if isinstance(max_strikes, bool) or not isinstance(max_strikes, int) or max_strikes < 1 or max_strikes > MAX_BOUNTY_STRIKES:
         raise BountyParseError(f"maxStrikes must be an integer between 1 and {MAX_BOUNTY_STRIKES}.")
+    if not isinstance(auto_merge, bool):
+        raise BountyError("invalid_boolean_field", "Field 'autoMerge' must be a JSON boolean (true or false).", status_code=400)
     clean_launch = str(launch_mode or "background").strip() or "background"
     if clean_launch not in ("background", "open_app"):
         raise BountyParseError(f"launchMode must be 'background' or 'open_app', got {launch_mode!r}.")
@@ -3420,12 +3422,21 @@ def create_dag_bounties(repo_root: pathlib.Path, *, dag_id: Optional[str] = None
         if (dr := str(pick(n, "deferredReason", "deferred_reason", "") or "").strip()):
             def_reasons[nid] = dr
         rpp, ro, rpar = pick(n, "protectedPaths", "protected_paths"), pick(n, "oracleCmd", "oracle_cmd"), str(pick(n, "parentId", "parent_id", "") or "").strip()
+        raw_am = pick(n, "autoMerge", "auto_merge", False)
+        if raw_am is None:
+            raw_am = False
+        if not isinstance(raw_am, bool):
+            raise BountyError(
+                "invalid_boolean_field",
+                f"Field 'autoMerge' must be a JSON boolean (true or false) for DAG node '{nid}'.",
+                status_code=400,
+            )
         spec = BountySpec(
             id=nid, mode=cm, max_strikes=rms, objective=co, hard_invariants=slist("hardInvariants", "hard_invariants"),
             oracle_cmd=ro.strip() if isinstance(ro, str) and ro.strip() else None,
             protected_paths=tuple(str(p).strip() for p in rpp if str(p).strip()) if isinstance(rpp, (list, tuple)) and rpp else None,
             execution_backend=be, execution_policy=pol, title=ct, parent_id=sanitize_bounty_id(rpar) if rpar else (cdeps[0] if cdeps else ""),
-            dag_id=eff_dag_id, depends_on=tuple(cdeps), dependency_policy=dp, auto_merge=bool(pick(n, "autoMerge", "auto_merge", False)),
+            dag_id=eff_dag_id, depends_on=tuple(cdeps), dependency_policy=dp, auto_merge=raw_am,
             allowed_sensitive_paths=slist("allowedSensitivePaths", "allowed_sensitive_paths"), isolation_mode=iso,
             repo=str(n.get("repo") or "").strip(), touch_scope=slist("touchScope", "touch_scope"), sensitive_paths=slist("sensitivePaths", "sensitive_paths"),
         )

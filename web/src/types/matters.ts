@@ -17,6 +17,46 @@ export type MatterSourceKind = "doc" | "branch" | "worktree" | "evidence" | "rep
 
 export type MatterSourceLiveStatus = "unmerged" | "merged" | "present" | "cleaned" | "missing" | "unknown";
 
+export type MatterLinkRelation = "prereq" | "supports" | "related";
+
+export type MatterLinkDirection = "outgoing" | "incoming" | "symmetric";
+
+export interface MatterLinkItem {
+  relation: MatterLinkRelation;
+  direction: MatterLinkDirection;
+  targetId: string;
+  targetCode: string;
+  targetTitle: string;
+  targetBrief?: string | null;
+  targetStatusGate: MatterStatusGate;
+  targetOutcome: MatterOutcome | null;
+  targetCategory: string | null;
+  createdAt?: number;
+}
+
+export type MatterPlaybookSource = "builtin" | "custom" | "skill";
+
+export interface MatterPlaybookItem {
+  id: string;
+  slug: string;
+  source: MatterPlaybookSource;
+  scope?: string;
+  editable: boolean;
+  path?: string;
+  title: BilingualPair;
+  summary: BilingualPair;
+  prompt: BilingualPair;
+}
+
+export interface MatterPlaybooksResponse {
+  ok: boolean;
+  mockState?: string | null;
+  playbooksDir: string;
+  playbooks: MatterPlaybookItem[];
+  playbook?: MatterPlaybookItem;
+  deleted?: boolean;
+}
+
 export interface MatterDecisionOption {
   id: string;
   action: "promote" | "keep_active" | "drop";
@@ -165,6 +205,13 @@ export interface MatterProfileItem {
   repoLabels?: string[];
   category: string | null;
   projectGroup: string | null;
+  playbookId?: string | null;
+  reviewDueDate?: string | null;
+  reviewIntervalDays?: number | null;
+  lastReviewedAt?: number | null;
+  reviewCount?: number;
+  isReviewDue?: boolean;
+  links?: MatterLinkItem[];
   sources: MatterSourceItem[];
   linkedSessionCount: number;
   linkedSessionIds?: string[];
@@ -189,6 +236,7 @@ export interface MatterProfileItem {
 
 export interface MattersSummary {
   needsMeCount?: number;
+  reviewDueCount?: number;
   pinnedCount: number;
   maxPinned: number;
   activeCount: number;

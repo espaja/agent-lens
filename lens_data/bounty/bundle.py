@@ -260,6 +260,15 @@ def _parse_json_task(raw_task: Mapping[str, Any], *, default_repo: str = "", idx
 
     raw_pp = _pick(raw_task, "protectedPaths", "protected_paths")
     raw_oracle = _pick(raw_task, "oracleCmd", "oracle_cmd")
+    raw_am = _pick(raw_task, "autoMerge", "auto_merge", False)
+    if raw_am is None:
+        raw_am = False
+    if not isinstance(raw_am, bool):
+        raise BountyError(
+            "invalid_boolean_field",
+            f"Bundle task '{bounty_id}': 'autoMerge' must be a JSON boolean (true or false).",
+            status_code=400,
+        )
     return BountySpec(
         id=bounty_id, mode=raw_mode, max_strikes=raw_ms, objective=objective, hard_invariants=hard_invariants,
         oracle_cmd=raw_oracle.strip() if isinstance(raw_oracle, str) and raw_oracle.strip() else None,
@@ -268,7 +277,7 @@ def _parse_json_task(raw_task: Mapping[str, Any], *, default_repo: str = "", idx
         execution_policy=_enum("executionPolicy", "execution_policy", VALID_EXECUTION_POLICIES, DEFAULT_EXECUTION_POLICY),
         title=(str(raw_task.get("title") or "").strip()[:80] or _derive_title(objective, bounty_id)),
         depends_on=depends_on, dependency_policy=_enum("dependencyPolicy", "dependency_policy", VALID_DEPENDENCY_POLICIES, "merged"),
-        auto_merge=bool(_pick(raw_task, "autoMerge", "auto_merge", False)),
+        auto_merge=raw_am,
         allowed_sensitive_paths=_clean_rel_list(_pick(raw_task, "allowedSensitivePaths", "allowed_sensitive_paths"), field_name="allowed_sensitive_paths"),
         isolation_mode=_enum("isolationMode", "isolation_mode", VALID_ISOLATION_MODES, "best_effort"),
         repo=raw_repo,

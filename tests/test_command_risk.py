@@ -436,6 +436,71 @@ class TestCommandRisk(unittest.TestCase):
                 self.assertIsNotNone(ri, f"Nested-quote background command missing commandRisk at step {step_i}")
                 self.assertEqual(ri["highestRisk"], "danger")
 
+    def test_p0_2_multiline_and_truncated_pem_redacted_across_segments_without_hiding_danger(self) -> None:
+        """P0-2 regression: multiline & truncated PEM keys never leak into commandRisk or previews, and cannot hide danger."""
+        from lens_data.session_store import _build_oscilloscope, _clean_step_preview, _scrub_display_prefix, parse_transcript_file
+
+        body_lines = [f"SYNTHETIC_PEM_BODY_LINE_{i:02d}_XYZ" for i in range(1, 13)]
+        pem_heredoc = (
+            "cat <<'EOF' > key.pem\n"
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + "\n".join(body_lines)
+            + "\n-----END RSA PRIVATE KEY-----\nEOF"
+        )
+        pem_truncated = (
+            "cat <<'EOF' > key.pem\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            + "\n".join(body_lines)
+            + "\n"
+        )
+        pem_smuggled_danger = (
+            "echo -----BEGIN PRIVATE KEY-----\n"
+            "SYNTHETIC_PEM_BODY_LINE_01_XYZ\n"
+            "rm -rf /\n"
+        )
+
+        # 1. Direct analyze_command_risk checks
+        r_full = analyze_command_risk(pem_heredoc)
+        r_trunc = analyze_command_risk(pem_truncated, truncated=True)
+        r_smug = analyze_command_risk(pem_smuggled_danger)
+        for res_pem in (r_full, r_trunc, r_smug):
+            dumped = json.dumps(res_pem)
+            for bl in body_lines:
+                self.assertNotIn(bl, dumped, f"Leaked PEM body line {bl!r} in {dumped}")
+            self.assertIn("<REDACTED_PRIVATE_KEY>", dumped)
+        self.assertEqual(r_smug["highestRisk"], "danger")
+        self.assertGreaterEqual(r_smug["dangerCount"], 1)
+        self.assertTrue(any(seg["classification"] == "danger" for seg in r_smug["segments"]))
+
+        # 2. Bounded preview/prefix helpers fail closed when truncation removes -----END
+        long_pem_cmd = (
+            "cat <<'EOF' > key.pem\n-----BEGIN PRIVATE KEY-----\n"
+            + ("SYNTHETIC_PEM_CHUNK_ABC " * 150)
+            + "\n-----END PRIVATE KEY-----\nEOF"
+        )
+        pref = _scrub_display_prefix(long_pem_cmd, max_len=160)
+        prev = _clean_step_preview(long_pem_cmd, max_len=180)
+        self.assertNotIn("SYNTHETIC_PEM_CHUNK_ABC", pref)
+        self.assertNotIn("SYNTHETIC_PEM_CHUNK_ABC", prev)
+
+        # 3. End-to-end transcript -> _build_oscilloscope() check
+        with tempfile.TemporaryDirectory() as td:
+            tp = pathlib.Path(td) / "pem_transcript.jsonl"
+            lines = [
+                json.dumps({"step_index": 1, "type": "USER_INPUT", "timestamp": "2026-12-24T10:00:00Z", "content": "pem test"}),
+                json.dumps({"step_index": 2, "type": "TOOL_CALL", "timestamp": "2026-12-24T10:00:01Z", "tool_calls": [{"name": "run_command", "args": {"CommandLine": pem_heredoc}}]}),
+                json.dumps({"step_index": 3, "type": "TOOL_CALL", "timestamp": "2026-12-24T10:00:02Z", "tool_calls": [{"name": "run_command", "args": {"CommandLine": pem_truncated}}]}),
+                json.dumps({"step_index": 4, "type": "TOOL_CALL", "timestamp": "2026-12-24T10:00:03Z", "tool_calls": [{"name": "run_command", "args": {"CommandLine": pem_smuggled_danger}}]}),
+            ]
+            tp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            parsed = parse_transcript_file(tp, actor_handle="@agent-main", is_child=False)
+            osc = _build_oscilloscope(parsed, {}, {"status": "idle"}, [], [], {}, [], None, pathlib.Path(td))
+            osc_dump = json.dumps(osc)
+            for bl in body_lines:
+                self.assertNotIn(bl, osc_dump, f"Oscilloscope leaked PEM body line {bl!r}")
+            by_idx = {s["stepIndex"]: s for s in osc["steps"]}
+            self.assertEqual(by_idx[4]["commandRisk"]["highestRisk"], "danger")
+
 
 if __name__ == "__main__":
     unittest.main()

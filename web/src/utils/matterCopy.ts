@@ -27,6 +27,7 @@ export function matterError(error: unknown, locale: Locale): string {
     }
     if (error.code === "ERR_INVALID_REF") return t("matters.drawer.noTurn", undefined, locale);
     if (error.code === "ERR_INVALID_URL") return t("matters.error.url", undefined, locale);
+    if (error.code === "ERR_LINK_CYCLE") return t("matters.error.linkCycle", undefined, locale);
   }
   return t("matters.error.save", undefined, locale);
 }

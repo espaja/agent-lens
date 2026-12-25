@@ -324,7 +324,7 @@ def read_messages(source: Source):
 
     if source.app == "Trae CN":
         res_rows, res_auto, res_bad = read_summaries(source)
-        if cache_key is not None:
+        if cache_key is not None and res_bad == 0:
             with _READ_MESSAGES_CACHE_LOCK:
                 if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
                     _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)
@@ -484,7 +484,7 @@ def read_messages(source: Source):
         )
     )
     is_auto = system or automated or not turn
-    if cache_key is not None:
+    if cache_key is not None and malformed == 0:
         with _READ_MESSAGES_CACHE_LOCK:
             if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
                 _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)

@@ -32,12 +32,16 @@ from .policy import (
 from .store import (
     LedgerError,
     MAX_ACTIVE_PINNED_MATTERS,
+    MatterLinkRecord,
     MatterProfile,
     SqliteLedgerStore,
     TraceRecord,
+    VALID_LINK_RELATIONS,
     VALID_OUTCOMES,
+    VALID_STATUS_GATES,
     VALID_TRACE_KINDS,
     generate_ulid,
+    is_review_due,
     is_wake_condition_due,
     validate_human_copy,
 )
@@ -248,6 +252,77 @@ def _compile_adaptive_block(
     }
 
 
+def _build_links_index(
+    all_links: Sequence[MatterLinkRecord],
+    stubs_by_id: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    by_matter: Dict[str, List[Dict[str, Any]]] = {}
+    for link in all_links:
+        src = stubs_by_id.get(link.from_matter_id)
+        dst = stubs_by_id.get(link.to_matter_id)
+        if not src or not dst:
+            continue
+        if link.relation == "related":
+            by_matter.setdefault(link.from_matter_id, []).append(
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": dst["id"],
+                    "targetCode": dst["code"],
+                    "targetTitle": dst["displayTitle"],
+                    "targetBrief": dst.get("currentBrief"),
+                    "targetStatusGate": dst["statusGate"],
+                    "targetOutcome": dst.get("outcome"),
+                    "targetCategory": dst.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+            by_matter.setdefault(link.to_matter_id, []).append(
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": src["id"],
+                    "targetCode": src["code"],
+                    "targetTitle": src["displayTitle"],
+                    "targetBrief": src.get("currentBrief"),
+                    "targetStatusGate": src["statusGate"],
+                    "targetOutcome": src.get("outcome"),
+                    "targetCategory": src.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+        else:
+            by_matter.setdefault(link.from_matter_id, []).append(
+                {
+                    "relation": link.relation,
+                    "direction": "outgoing",
+                    "targetId": dst["id"],
+                    "targetCode": dst["code"],
+                    "targetTitle": dst["displayTitle"],
+                    "targetBrief": dst.get("currentBrief"),
+                    "targetStatusGate": dst["statusGate"],
+                    "targetOutcome": dst.get("outcome"),
+                    "targetCategory": dst.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+            by_matter.setdefault(link.to_matter_id, []).append(
+                {
+                    "relation": link.relation,
+                    "direction": "incoming",
+                    "targetId": src["id"],
+                    "targetCode": src["code"],
+                    "targetTitle": src["displayTitle"],
+                    "targetBrief": src.get("currentBrief"),
+                    "targetStatusGate": src["statusGate"],
+                    "targetOutcome": src.get("outcome"),
+                    "targetCategory": src.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+    return by_matter
+
+
 def _profile_to_camel(
     prof: MatterProfile,
     *,
@@ -259,12 +334,14 @@ def _profile_to_camel(
     sources: Optional[List[Dict[str, Any]]] = None,
     linked_sessions: Optional[List[Dict[str, Any]]] = None,
     linked_session_count: int = 0,
+    links: Optional[List[Dict[str, Any]]] = None,
     copies: Optional[dict] = None,
 ) -> Dict[str, Any]:
     scope_name = os.path.basename(prof.scope_hint.rstrip(os.sep)) if prof.scope_hint else None
     repos = parse_repos_json(prof.repos_json, scope_hint=prof.scope_hint)
     repo_labels = [os.path.basename(r.rstrip(os.sep)) or r for r in repos]
     wake_due = is_wake_condition_due(prof.wake_condition, now_ts)
+    review_due = is_review_due(prof.review_due_date, now_ts)
     open_blocker = bool(prof.has_open_blocker)
     stale_handoff = bool(
         prof.status_gate == "active"
@@ -303,6 +380,13 @@ def _profile_to_camel(
         "repoLabels": repo_labels,
         "category": prof.category,
         "projectGroup": prof.project_group,
+        "playbookId": prof.playbook_id,
+        "reviewDueDate": prof.review_due_date,
+        "reviewIntervalDays": prof.review_interval_days,
+        "lastReviewedAt": prof.last_reviewed_at,
+        "reviewCount": prof.review_count,
+        "isReviewDue": review_due,
+        "links": links if links is not None else [],
         "sources": sources if sources is not None else [],
         "linkedSessionCount": linked_session_count,
         "linkedSessionIds": [s["sessionId"] for s in linked_sessions or [] if s.get("kind") != "external"],
@@ -354,6 +438,7 @@ def list_matters_api_payload(
                 "categories": [],
                 "summary": {
                     "needsMeCount": 0,
+                    "reviewDueCount": 0,
                     "pinnedCount": 0,
                     "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
                     "activeCount": 0,
@@ -376,11 +461,28 @@ def list_matters_api_payload(
             matter_ids = [prof.id for prof in profiles]
             traces_by_matter = store.list_traces_by_matters(matter_ids)
             copies_by_matter = store.read_copies_by_matters(matter_ids)
+            all_links = store.list_all_links()
             unassigned_raw = store.list_traces(unassigned_only=True, limit=None)
+
+        stubs_by_id: Dict[str, Dict[str, Any]] = {
+            prof.id: {
+                "id": prof.id,
+                "code": prof.code,
+                "displayTitle": prof.seed_text,
+                "currentBrief": prof.current_brief,
+                "statusGate": prof.status_gate,
+                "outcome": prof.outcome,
+                "category": prof.category,
+                "reviewDueDate": prof.review_due_date,
+            }
+            for prof in profiles
+        }
+        links_by_matter = _build_links_index(all_links, stubs_by_id)
 
         items: List[Dict[str, Any]] = []
         categories_seen: List[str] = []
         needs_me_cnt = 0
+        review_due_cnt = 0
         pinned_cnt = 0
         active_cnt = 0
         ungrounded_cnt = 0
@@ -432,6 +534,7 @@ def list_matters_api_payload(
                 camel_traces=camel_tr_list,
                 sources=parsed_sources,
                 linked_session_count=len(sess_refs),
+                links=links_by_matter.get(prof.id, []),
                 copies=copies,
             )
             camel_item["linkedSessionIds"] = [
@@ -440,6 +543,8 @@ def list_matters_api_payload(
             ]
             if camel_item["needsMeReason"] is not None:
                 needs_me_cnt += 1
+            if camel_item["isReviewDue"]:
+                review_due_cnt += 1
             items.append(camel_item)
 
         unassigned_items = [_trace_to_camel(t) for t in reversed(unassigned_raw)]
@@ -451,6 +556,7 @@ def list_matters_api_payload(
             "categories": categories_seen,
             "summary": {
                 "needsMeCount": needs_me_cnt,
+                "reviewDueCount": review_due_cnt,
                 "pinnedCount": pinned_cnt,
                 "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
                 "activeCount": active_cnt,
@@ -505,6 +611,15 @@ def get_matter_detail_api_payload(
         repos_json=prof.repos_json,
     )
     linked_sessions = hydrate_linked_sessions(traces, prof.resume_point, home_dir=home_dir)
+    raw_links = store.list_links_for_matter(prof.id)
+    detail_links: List[Dict[str, Any]] = []
+    if raw_links:
+        peer_ids = [prof.id]
+        for lnk in raw_links:
+            peer_ids.append(lnk.from_matter_id)
+            peer_ids.append(lnk.to_matter_id)
+        stubs = store.get_matter_stubs_by_ids(peer_ids)
+        detail_links = _build_links_index(raw_links, stubs).get(prof.id, [])
 
     return int(HTTPStatus.OK), {
         "ok": True,
@@ -518,11 +633,22 @@ def get_matter_detail_api_payload(
             sources=enriched_sources,
             linked_sessions=linked_sessions,
             linked_session_count=len(linked_sessions),
+            links=detail_links,
             copies=copies,
         ),
         "traces": camel_traces,
         "unfoldedCount": unfolded_count,
     }
+
+
+def list_matter_playbooks_api_payload(
+    *,
+    home_dir: Optional[os.PathLike[str] | str] = None,
+    repo_path: Optional[os.PathLike[str] | str] = None,
+) -> Dict[str, Any]:
+    from .playbooks import list_playbooks_payload
+
+    return list_playbooks_payload(home_dir=home_dir, repo_path=repo_path)
 
 
 def discover_matters_api_payload(
@@ -593,7 +719,7 @@ def handle_matters_post_api(
     try:
         store, policy, _db_path = _open_store_and_policy(home_dir)
 
-        for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint"):
+        for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint", "playbookId", "statusGate", "targetCode", "relation", "direction", "slug", "prompt"):
             if payload.get(field) is not None and not isinstance(payload[field], str):
                 raise LedgerError("ERR_INVALID_FIELD", f"{field} must be text")
         from pathlib import Path
@@ -616,6 +742,31 @@ def handle_matters_post_api(
             res = store.init_schema()
             return int(HTTPStatus.OK), {**res, "snapshot": list_matters_api_payload(home_dir=home_dir)}
 
+        if path == "/api/matters/playbooks":
+            from .playbooks import delete_custom_playbook, list_playbooks_payload, save_custom_playbook
+
+            pb_action = str(payload.get("action") or "save").strip().lower()
+            if pb_action == "delete":
+                slug = str(payload.get("slug") or payload.get("id") or "").strip()
+                deleted = delete_custom_playbook(slug, home_dir=home_dir)
+                return int(HTTPStatus.OK), {
+                    "ok": True,
+                    "deleted": deleted,
+                    **list_playbooks_payload(home_dir=home_dir, repo_path=default_repo),
+                }
+            if pb_action == "save":
+                slug = str(payload.get("slug") or payload.get("id") or "").strip()
+                title = str(payload.get("title") or "").strip()
+                summary = str(payload.get("summary") or "").strip()
+                prompt = str(payload.get("prompt") or "").strip()
+                saved = save_custom_playbook(slug, title=title, summary=summary, prompt=prompt, home_dir=home_dir)
+                return int(HTTPStatus.OK), {
+                    "ok": True,
+                    "playbook": saved,
+                    **list_playbooks_payload(home_dir=home_dir, repo_path=default_repo),
+                }
+            return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_ACTION", "message": f"Unknown playbook action: {pb_action!r}"}
+
         if path == "/api/matters/seed":
             store.init_schema()
             seed_text = str(payload.get("seedText") or "").strip()
@@ -634,6 +785,10 @@ def handle_matters_post_api(
             resume_pt = str(payload.get("resumePoint") or "").strip() or None
             category = str(payload.get("category") or "").strip() or None
             project_group = str(payload.get("projectGroup") or "").strip() or None
+            playbook_id = str(payload.get("playbookId") or "").strip() or None
+            raw_gate = str(payload.get("statusGate") or "").strip().lower() or None
+            if raw_gate is not None and raw_gate not in ("active", "proposed"):
+                raise LedgerError("ERR_INVALID_STATUS", "Initial statusGate must be 'active' or 'proposed'")
             raw_sources = payload.get("sources")
             sources_json = dump_sources_json(raw_sources) if isinstance(raw_sources, list) else None
             raw_repos = payload.get("repos")
@@ -659,6 +814,7 @@ def handle_matters_post_api(
             created = store.seed_matter(
                 seed_text,
                 actor_source="human",
+                status_gate=raw_gate,
                 is_pinned=bool(payload.get("isPinned")),
                 is_grounded=True,
                 visibility="local_only" if is_sens else "normal",
@@ -670,12 +826,26 @@ def handle_matters_post_api(
                 sources_json=sources_json,
                 next_action=next_action,
                 repos_json=repos_json,
+                playbook_id=playbook_id,
                 curated=curated,
             )
             if resume_pt and resume_pt.startswith("session://"):
                 store.append_trace("Linked conversation", kind="context", matter_id=created.id,
                                    raw_ref=resume_pt, visibility=created.visibility,
                                    idempotency_key=f"claim-session:{created.id}:{resume_pt}", curated=True)
+            raw_links = payload.get("links")
+            if isinstance(raw_links, list):
+                for entry in raw_links:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    t_code = str(entry.get("targetCode") or "").strip()
+                    rel = str(entry.get("relation") or "").strip().lower()
+                    if t_code and rel in VALID_LINK_RELATIONS:
+                        store.add_link(created.code, t_code, rel)
+            sched_raw = payload.get("scheduleReview")
+            if sched_raw:
+                days_val = int(sched_raw) if isinstance(sched_raw, int) and not isinstance(sched_raw, bool) else 1
+                store.update_review(created.code, action="schedule", next_days=days_val)
             _, detail = get_matter_detail_api_payload(created.code, home_dir=home_dir)
             return int(HTTPStatus.CREATED), {
                 "ok": True,
@@ -1046,6 +1216,61 @@ def handle_matters_post_api(
                         "snapshot": list_matters_api_payload(home_dir=home_dir),
                     }
 
+                if action == "link":
+                    existing = store.get_matter(code)
+                    if existing is None:
+                        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
+                    link_action = str(payload.get("action") or "add").strip().lower()
+                    target_code = str(payload.get("targetCode") or "").strip()
+                    relation = str(payload.get("relation") or "").strip().lower()
+                    direction = str(payload.get("direction") or "outgoing").strip().lower()
+                    if not target_code:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_MISSING_ARGS", "message": "targetCode is required."}
+                    if relation not in VALID_LINK_RELATIONS:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_LINK_RELATION", "message": f"Relation must be one of {VALID_LINK_RELATIONS}"}
+                    from_code = target_code if (direction == "incoming" and relation != "related") else existing.code
+                    to_code = existing.code if (direction == "incoming" and relation != "related") else target_code
+                    if link_action == "remove":
+                        store.remove_link(from_code, to_code, relation)
+                    elif link_action == "add":
+                        store.add_link(from_code, to_code, relation)
+                    else:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_ACTION", "message": f"Unknown link action: {link_action!r}"}
+                    _, detail = get_matter_detail_api_payload(existing.code, home_dir=home_dir)
+                    return int(HTTPStatus.OK), {
+                        "ok": True,
+                        "detail": detail,
+                        "snapshot": list_matters_api_payload(home_dir=home_dir),
+                    }
+
+                if action == "review":
+                    existing = store.get_matter(code)
+                    if existing is None:
+                        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
+                    rev_action = str(payload.get("action") or "pass").strip().lower()
+                    raw_days = payload.get("nextDays")
+                    next_days_val = int(raw_days) if isinstance(raw_days, int) and not isinstance(raw_days, bool) else None
+                    store.update_review(existing.code, action=rev_action, next_days=next_days_val)
+                    note_txt = str(payload.get("note") or "").strip()
+                    if note_txt and rev_action in ("pass", "miss"):
+                        is_sens = policy.is_sensitive(note_txt, existing.scope_hint, paths=(existing.scope_hint,))
+                        store.append_trace(
+                            note_txt,
+                            kind="dead_end" if rev_action == "miss" else "progress",
+                            actor_source="human",
+                            matter_id=existing.id,
+                            scope_hint=existing.scope_hint,
+                            visibility="local_only" if is_sens else "normal",
+                            route_source="web_review",
+                            curated=True,
+                        )
+                    _, detail = get_matter_detail_api_payload(existing.code, home_dir=home_dir)
+                    return int(HTTPStatus.OK), {
+                        "ok": True,
+                        "detail": detail,
+                        "snapshot": list_matters_api_payload(home_dir=home_dir),
+                    }
+
                 if action == "fold":
                     existing = store.get_matter(code)
                     if existing is None:
@@ -1061,6 +1286,7 @@ def handle_matters_post_api(
                     has_grp_key = "projectGroup" in payload
                     has_src_key = "sources" in payload
                     has_repos_key = "repos" in payload
+                    has_playbook_key = "playbookId" in payload
                     has_meta_update = (
                         has_next_act_key
                         or has_done_key
@@ -1069,6 +1295,7 @@ def handle_matters_post_api(
                         or has_grp_key
                         or has_src_key
                         or has_repos_key
+                        or has_playbook_key
                     )
 
                     raw_brief = str(payload.get("brief") or "").strip() if has_brief_key else ""
@@ -1099,6 +1326,11 @@ def handle_matters_post_api(
                             or ""
                         )
                         if (has_repos_key and isinstance(payload.get("repos"), list))
+                        else ...
+                    )
+                    playbook_arg: Any = (
+                        (str(payload.get("playbookId") or "").strip() or None)
+                        if has_playbook_key
                         else ...
                     )
 
@@ -1136,6 +1368,7 @@ def handle_matters_post_api(
                         project_group=grp_arg,
                         sources_json=src_arg,
                         repos_json=repos_arg,
+                        playbook_id=playbook_arg,
                         lock_brief=lock_val,
                         is_auto=is_auto,
                         force=force,
