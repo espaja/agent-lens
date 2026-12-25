@@ -32,12 +32,16 @@ from .policy import (
 from .store import (
     LedgerError,
     MAX_ACTIVE_PINNED_MATTERS,
+    MatterLinkRecord,
     MatterProfile,
     SqliteLedgerStore,
     TraceRecord,
+    VALID_LINK_RELATIONS,
     VALID_OUTCOMES,
+    VALID_STATUS_GATES,
     VALID_TRACE_KINDS,
     generate_ulid,
+    is_review_due,
     is_wake_condition_due,
     validate_human_copy,
 )
@@ -124,7 +128,7 @@ def _compile_adaptive_block(
     item: Dict[str, Any],
     camel_traces: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Select the most fitting Intelligent UI primitive for a matter's current decision shape."""
+    """Choose controls from the recorded state and available evidence."""
     gate = item.get("statusGate")
     sources = item.get("sources") or []
     title_pair = _bilingual_field(item, "displayTitle")
@@ -168,18 +172,15 @@ def _compile_adaptive_block(
                         "zh-CN": "暂不跟进并归档",
                     },
                     "detail": {
-                        "en": "Close cleanly without keeping an open background obligation.",
-                        "zh-CN": "直接归档销账，不再占用日常注意力。",
+                        "en": "Move this matter to the archive.",
+                        "zh-CN": "将这件事移到归档。",
                     },
                 },
             ],
         }
 
-    multi_check_cue = any(
-        tok in (zh_title + " " + action_pair["zh-CN"] + " " + done_pair["zh-CN"])
-        for tok in ("3 项", "三项", "4 项", "四项", "5 项", "五项", "分别核对", "崩溃和错位", "菜单操作和识别", "逐日核对", "两个工具")
-    )
-    if gate == "active" and not item.get("wakeCondition") and (len(sources) >= 2 or multi_check_cue):
+    # Only concrete sources can be checked. A progress note is not a completed task.
+    if gate == "active" and not item.get("wakeCondition") and len(sources) >= 2:
         checks: List[Dict[str, Any]] = []
         if action_pair["zh-CN"]:
             checks.append({
@@ -201,17 +202,6 @@ def _compile_adaptive_block(
                 "rawRef": None,
                 "path": src.get("path") if src.get("previewable") else None,
             })
-        if len(checks) < 2:
-            for tr in reversed(meaningful_traces[-3:]):
-                t_pair = _bilingual_field(tr, "summary")
-                checks.append({
-                    "id": f"{item['code']}:tr:{tr['id'][-6:]}",
-                    "label": t_pair,
-                    "sub": {"en": "Verified checkpoint", "zh-CN": "已记录节点"},
-                    "status": "done" if tr.get("kind") in ("progress", "grounding") else "warn",
-                    "rawRef": tr.get("rawRef"),
-                    "path": None,
-                })
         return {"kind": "checklist", "items": checks[:5]}
 
     if gate == "active" and (
@@ -262,6 +252,77 @@ def _compile_adaptive_block(
     }
 
 
+def _build_links_index(
+    all_links: Sequence[MatterLinkRecord],
+    stubs_by_id: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    by_matter: Dict[str, List[Dict[str, Any]]] = {}
+    for link in all_links:
+        src = stubs_by_id.get(link.from_matter_id)
+        dst = stubs_by_id.get(link.to_matter_id)
+        if not src or not dst:
+            continue
+        if link.relation == "related":
+            by_matter.setdefault(link.from_matter_id, []).append(
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": dst["id"],
+                    "targetCode": dst["code"],
+                    "targetTitle": dst["displayTitle"],
+                    "targetBrief": dst.get("currentBrief"),
+                    "targetStatusGate": dst["statusGate"],
+                    "targetOutcome": dst.get("outcome"),
+                    "targetCategory": dst.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+            by_matter.setdefault(link.to_matter_id, []).append(
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": src["id"],
+                    "targetCode": src["code"],
+                    "targetTitle": src["displayTitle"],
+                    "targetBrief": src.get("currentBrief"),
+                    "targetStatusGate": src["statusGate"],
+                    "targetOutcome": src.get("outcome"),
+                    "targetCategory": src.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+        else:
+            by_matter.setdefault(link.from_matter_id, []).append(
+                {
+                    "relation": link.relation,
+                    "direction": "outgoing",
+                    "targetId": dst["id"],
+                    "targetCode": dst["code"],
+                    "targetTitle": dst["displayTitle"],
+                    "targetBrief": dst.get("currentBrief"),
+                    "targetStatusGate": dst["statusGate"],
+                    "targetOutcome": dst.get("outcome"),
+                    "targetCategory": dst.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+            by_matter.setdefault(link.to_matter_id, []).append(
+                {
+                    "relation": link.relation,
+                    "direction": "incoming",
+                    "targetId": src["id"],
+                    "targetCode": src["code"],
+                    "targetTitle": src["displayTitle"],
+                    "targetBrief": src.get("currentBrief"),
+                    "targetStatusGate": src["statusGate"],
+                    "targetOutcome": src.get("outcome"),
+                    "targetCategory": src.get("category"),
+                    "createdAt": link.created_at,
+                }
+            )
+    return by_matter
+
+
 def _profile_to_camel(
     prof: MatterProfile,
     *,
@@ -273,12 +334,14 @@ def _profile_to_camel(
     sources: Optional[List[Dict[str, Any]]] = None,
     linked_sessions: Optional[List[Dict[str, Any]]] = None,
     linked_session_count: int = 0,
+    links: Optional[List[Dict[str, Any]]] = None,
     copies: Optional[dict] = None,
 ) -> Dict[str, Any]:
     scope_name = os.path.basename(prof.scope_hint.rstrip(os.sep)) if prof.scope_hint else None
     repos = parse_repos_json(prof.repos_json, scope_hint=prof.scope_hint)
     repo_labels = [os.path.basename(r.rstrip(os.sep)) or r for r in repos]
     wake_due = is_wake_condition_due(prof.wake_condition, now_ts)
+    review_due = is_review_due(prof.review_due_date, now_ts)
     open_blocker = bool(prof.has_open_blocker)
     stale_handoff = bool(
         prof.status_gate == "active"
@@ -317,8 +380,16 @@ def _profile_to_camel(
         "repoLabels": repo_labels,
         "category": prof.category,
         "projectGroup": prof.project_group,
+        "playbookId": prof.playbook_id,
+        "reviewDueDate": prof.review_due_date,
+        "reviewIntervalDays": prof.review_interval_days,
+        "lastReviewedAt": prof.last_reviewed_at,
+        "reviewCount": prof.review_count,
+        "isReviewDue": review_due,
+        "links": links if links is not None else [],
         "sources": sources if sources is not None else [],
         "linkedSessionCount": linked_session_count,
+        "linkedSessionIds": [s["sessionId"] for s in linked_sessions or [] if s.get("kind") != "external"],
         "linkedSessions": linked_sessions if linked_sessions is not None else [],
         "baselineSessions": prof.baseline_sessions,
         "createdAt": prof.created_at,
@@ -367,6 +438,7 @@ def list_matters_api_payload(
                 "categories": [],
                 "summary": {
                     "needsMeCount": 0,
+                    "reviewDueCount": 0,
                     "pinnedCount": 0,
                     "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
                     "activeCount": 0,
@@ -380,18 +452,37 @@ def list_matters_api_payload(
                 "unassignedTraces": [],
             }
 
-        profiles = store.query_profile(
-            include_resolved=include_resolved,
-            include_sunk_proposed=True,
-            now_ts=now_ts,
-        )
-        matter_ids = [prof.id for prof in profiles]
-        traces_by_matter = store.list_traces_by_matters(matter_ids)
-        copies_by_matter = store.read_copies_by_matters(matter_ids)
+        with store.read_snapshot():
+            profiles = store.query_profile(
+                include_resolved=include_resolved,
+                include_sunk_proposed=True,
+                now_ts=now_ts,
+            )
+            matter_ids = [prof.id for prof in profiles]
+            traces_by_matter = store.list_traces_by_matters(matter_ids)
+            copies_by_matter = store.read_copies_by_matters(matter_ids)
+            all_links = store.list_all_links()
+            unassigned_raw = store.list_traces(unassigned_only=True, limit=None)
+
+        stubs_by_id: Dict[str, Dict[str, Any]] = {
+            prof.id: {
+                "id": prof.id,
+                "code": prof.code,
+                "displayTitle": prof.seed_text,
+                "currentBrief": prof.current_brief,
+                "statusGate": prof.status_gate,
+                "outcome": prof.outcome,
+                "category": prof.category,
+                "reviewDueDate": prof.review_due_date,
+            }
+            for prof in profiles
+        }
+        links_by_matter = _build_links_index(all_links, stubs_by_id)
 
         items: List[Dict[str, Any]] = []
         categories_seen: List[str] = []
         needs_me_cnt = 0
+        review_due_cnt = 0
         pinned_cnt = 0
         active_cnt = 0
         ungrounded_cnt = 0
@@ -443,13 +534,19 @@ def list_matters_api_payload(
                 camel_traces=camel_tr_list,
                 sources=parsed_sources,
                 linked_session_count=len(sess_refs),
+                links=links_by_matter.get(prof.id, []),
                 copies=copies,
             )
+            camel_item["linkedSessionIds"] = [
+                sid for sid, _, _, ref in sess_refs
+                if ref.lower().startswith(("session://", "conversation://"))
+            ]
             if camel_item["needsMeReason"] is not None:
                 needs_me_cnt += 1
+            if camel_item["isReviewDue"]:
+                review_due_cnt += 1
             items.append(camel_item)
 
-        unassigned_raw = store.list_traces(unassigned_only=True, limit=None)
         unassigned_items = [_trace_to_camel(t) for t in reversed(unassigned_raw)]
 
         return {
@@ -459,6 +556,7 @@ def list_matters_api_payload(
             "categories": categories_seen,
             "summary": {
                 "needsMeCount": needs_me_cnt,
+                "reviewDueCount": review_due_cnt,
                 "pinnedCount": pinned_cnt,
                 "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
                 "activeCount": active_cnt,
@@ -513,6 +611,15 @@ def get_matter_detail_api_payload(
         repos_json=prof.repos_json,
     )
     linked_sessions = hydrate_linked_sessions(traces, prof.resume_point, home_dir=home_dir)
+    raw_links = store.list_links_for_matter(prof.id)
+    detail_links: List[Dict[str, Any]] = []
+    if raw_links:
+        peer_ids = [prof.id]
+        for lnk in raw_links:
+            peer_ids.append(lnk.from_matter_id)
+            peer_ids.append(lnk.to_matter_id)
+        stubs = store.get_matter_stubs_by_ids(peer_ids)
+        detail_links = _build_links_index(raw_links, stubs).get(prof.id, [])
 
     return int(HTTPStatus.OK), {
         "ok": True,
@@ -526,11 +633,22 @@ def get_matter_detail_api_payload(
             sources=enriched_sources,
             linked_sessions=linked_sessions,
             linked_session_count=len(linked_sessions),
+            links=detail_links,
             copies=copies,
         ),
         "traces": camel_traces,
         "unfoldedCount": unfolded_count,
     }
+
+
+def list_matter_playbooks_api_payload(
+    *,
+    home_dir: Optional[os.PathLike[str] | str] = None,
+    repo_path: Optional[os.PathLike[str] | str] = None,
+) -> Dict[str, Any]:
+    from .playbooks import list_playbooks_payload
+
+    return list_playbooks_payload(home_dir=home_dir, repo_path=repo_path)
 
 
 def discover_matters_api_payload(
@@ -601,9 +719,19 @@ def handle_matters_post_api(
     try:
         store, policy, _db_path = _open_store_and_policy(home_dir)
 
-        for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint"):
+        for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint", "playbookId", "statusGate", "targetCode", "relation", "direction", "slug", "prompt"):
             if payload.get(field) is not None and not isinstance(payload[field], str):
                 raise LedgerError("ERR_INVALID_FIELD", f"{field} must be text")
+        for bfield in ("isPinned", "localOnly", "dryRun", "setResumePoint", "auto", "force", "clearBrief", "lockBrief"):
+            if bfield in payload and not isinstance(payload[bfield], bool):
+                raise LedgerError("invalid_boolean_field", f"Field '{bfield}' must be a JSON boolean (true or false).")
+        if "scheduleReview" in payload and payload["scheduleReview"] is not None:
+            sr_val = payload["scheduleReview"]
+            if not isinstance(sr_val, bool) and (not isinstance(sr_val, int) or sr_val < 0):
+                raise LedgerError(
+                    "invalid_boolean_field",
+                    "Field 'scheduleReview' must be a JSON boolean or non-negative integer.",
+                )
         from pathlib import Path
         from ..session_archive import snapshot_backup
         if "rawRef" in payload or "resumePoint" in payload or path.endswith("/claim"):
@@ -618,11 +746,36 @@ def handle_matters_post_api(
                 if not isinstance(ref, str) or not ref.strip().lower().startswith(("session://", "conversation://")):
                     continue
                 verify_session_ref(ref.strip(), environ=env)
-        if os.path.isfile(_db_path) and not (path.endswith("/import") and payload.get("dryRun")):
+        if os.path.isfile(_db_path) and not (path.endswith("/import") and payload.get("dryRun") is True):
             snapshot_backup(Path(_db_path))
         if path == "/api/matters/init":
             res = store.init_schema()
             return int(HTTPStatus.OK), {**res, "snapshot": list_matters_api_payload(home_dir=home_dir)}
+
+        if path == "/api/matters/playbooks":
+            from .playbooks import delete_custom_playbook, list_playbooks_payload, save_custom_playbook
+
+            pb_action = str(payload.get("action") or "save").strip().lower()
+            if pb_action == "delete":
+                slug = str(payload.get("slug") or payload.get("id") or "").strip()
+                deleted = delete_custom_playbook(slug, home_dir=home_dir)
+                return int(HTTPStatus.OK), {
+                    "ok": True,
+                    "deleted": deleted,
+                    **list_playbooks_payload(home_dir=home_dir, repo_path=default_repo),
+                }
+            if pb_action == "save":
+                slug = str(payload.get("slug") or payload.get("id") or "").strip()
+                title = str(payload.get("title") or "").strip()
+                summary = str(payload.get("summary") or "").strip()
+                prompt = str(payload.get("prompt") or "").strip()
+                saved = save_custom_playbook(slug, title=title, summary=summary, prompt=prompt, home_dir=home_dir)
+                return int(HTTPStatus.OK), {
+                    "ok": True,
+                    "playbook": saved,
+                    **list_playbooks_payload(home_dir=home_dir, repo_path=default_repo),
+                }
+            return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_ACTION", "message": f"Unknown playbook action: {pb_action!r}"}
 
         if path == "/api/matters/seed":
             store.init_schema()
@@ -642,6 +795,10 @@ def handle_matters_post_api(
             resume_pt = str(payload.get("resumePoint") or "").strip() or None
             category = str(payload.get("category") or "").strip() or None
             project_group = str(payload.get("projectGroup") or "").strip() or None
+            playbook_id = str(payload.get("playbookId") or "").strip() or None
+            raw_gate = str(payload.get("statusGate") or "").strip().lower() or None
+            if raw_gate is not None and raw_gate not in ("active", "proposed"):
+                raise LedgerError("ERR_INVALID_STATUS", "Initial statusGate must be 'active' or 'proposed'")
             raw_sources = payload.get("sources")
             sources_json = dump_sources_json(raw_sources) if isinstance(raw_sources, list) else None
             raw_repos = payload.get("repos")
@@ -651,7 +808,7 @@ def handle_matters_post_api(
                 else None
             )
             curated = True
-            is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+            is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                 seed_text,
                 next_action,
                 done_when,
@@ -667,7 +824,8 @@ def handle_matters_post_api(
             created = store.seed_matter(
                 seed_text,
                 actor_source="human",
-                is_pinned=bool(payload.get("isPinned")),
+                status_gate=raw_gate,
+                is_pinned=(payload.get("isPinned") is True),
                 is_grounded=True,
                 visibility="local_only" if is_sens else "normal",
                 scope_hint=eff_scope,
@@ -678,12 +836,26 @@ def handle_matters_post_api(
                 sources_json=sources_json,
                 next_action=next_action,
                 repos_json=repos_json,
+                playbook_id=playbook_id,
                 curated=curated,
             )
             if resume_pt and resume_pt.startswith("session://"):
                 store.append_trace("Linked conversation", kind="context", matter_id=created.id,
                                    raw_ref=resume_pt, visibility=created.visibility,
                                    idempotency_key=f"claim-session:{created.id}:{resume_pt}", curated=True)
+            raw_links = payload.get("links")
+            if isinstance(raw_links, list):
+                for entry in raw_links:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    t_code = str(entry.get("targetCode") or "").strip()
+                    rel = str(entry.get("relation") or "").strip().lower()
+                    if t_code and rel in VALID_LINK_RELATIONS:
+                        store.add_link(created.code, t_code, rel)
+            sched_raw = payload.get("scheduleReview")
+            if sched_raw is True or (isinstance(sched_raw, int) and not isinstance(sched_raw, bool) and sched_raw > 0):
+                days_val = 1 if sched_raw is True else int(sched_raw)
+                store.update_review(created.code, action="schedule", next_days=days_val)
             _, detail = get_matter_detail_api_payload(created.code, home_dir=home_dir)
             return int(HTTPStatus.CREATED), {
                 "ok": True,
@@ -703,7 +875,7 @@ def handle_matters_post_api(
             verified_ref = verify_raw_ref(raw_ref_in, cwd=eff_cwd, environ=env)
             raw_scope = str(payload.get("scopeHint") or "").strip() or None
             occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
-            is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+            is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                 summary,
                 verified_ref,
                 raw_scope,
@@ -731,7 +903,7 @@ def handle_matters_post_api(
 
             raw_content = str(payload.get("content") or payload.get("rawText") or "")
             src_name = str(payload.get("sourceName") or payload.get("sourceLabel") or "clipboard").strip() or "clipboard"
-            dry_run = bool(payload.get("dryRun", False))
+            dry_run = payload.get("dryRun") is True
             db_exists = os.path.isfile(_db_path)
             if not dry_run:
                 store.init_schema()
@@ -798,7 +970,7 @@ def handle_matters_post_api(
                         store.update_gate(
                             existing.code,
                             status_gate="active",
-                            is_pinned=bool(payload.get("isPinned", False)),
+                            is_pinned=(payload.get("isPinned") is True),
                             wake_condition=None,
                         )
                     elif mode == "reopen":
@@ -919,7 +1091,7 @@ def handle_matters_post_api(
                     short_tok = generate_ulid()[-8:].lower()
                     ref_val = raw_url if raw_url else f"extchat://{urllib.parse.quote(source_lbl)}/{short_tok}"
                     occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                         title,
                         ref_val,
                         source_lbl,
@@ -964,7 +1136,7 @@ def handle_matters_post_api(
                     if kind == "blocker" and not step:
                         raise LedgerError("ERR_HUMAN_COPY_DRIFT", "start with an action and name its object")
                     curated = True
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
                         summary,
                         step,
                         verified_ref,
@@ -984,7 +1156,7 @@ def handle_matters_post_api(
                         next_action=step,
                         curated=curated,
                     )
-                    if bool(payload.get("setResumePoint")) and verified_ref:
+                    if (payload.get("setResumePoint") is True) and verified_ref:
                         store.fold_matter(
                             existing.code,
                             resume_point=verified_ref,
@@ -1054,13 +1226,68 @@ def handle_matters_post_api(
                         "snapshot": list_matters_api_payload(home_dir=home_dir),
                     }
 
+                if action == "link":
+                    existing = store.get_matter(code)
+                    if existing is None:
+                        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
+                    link_action = str(payload.get("action") or "add").strip().lower()
+                    target_code = str(payload.get("targetCode") or "").strip()
+                    relation = str(payload.get("relation") or "").strip().lower()
+                    direction = str(payload.get("direction") or "outgoing").strip().lower()
+                    if not target_code:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_MISSING_ARGS", "message": "targetCode is required."}
+                    if relation not in VALID_LINK_RELATIONS:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_LINK_RELATION", "message": f"Relation must be one of {VALID_LINK_RELATIONS}"}
+                    from_code = target_code if (direction == "incoming" and relation != "related") else existing.code
+                    to_code = existing.code if (direction == "incoming" and relation != "related") else target_code
+                    if link_action == "remove":
+                        store.remove_link(from_code, to_code, relation)
+                    elif link_action == "add":
+                        store.add_link(from_code, to_code, relation)
+                    else:
+                        return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_INVALID_ACTION", "message": f"Unknown link action: {link_action!r}"}
+                    _, detail = get_matter_detail_api_payload(existing.code, home_dir=home_dir)
+                    return int(HTTPStatus.OK), {
+                        "ok": True,
+                        "detail": detail,
+                        "snapshot": list_matters_api_payload(home_dir=home_dir),
+                    }
+
+                if action == "review":
+                    existing = store.get_matter(code)
+                    if existing is None:
+                        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
+                    rev_action = str(payload.get("action") or "pass").strip().lower()
+                    raw_days = payload.get("nextDays")
+                    next_days_val = int(raw_days) if isinstance(raw_days, int) and not isinstance(raw_days, bool) else None
+                    store.update_review(existing.code, action=rev_action, next_days=next_days_val)
+                    note_txt = str(payload.get("note") or "").strip()
+                    if note_txt and rev_action in ("pass", "miss"):
+                        is_sens = policy.is_sensitive(note_txt, existing.scope_hint, paths=(existing.scope_hint,))
+                        store.append_trace(
+                            note_txt,
+                            kind="dead_end" if rev_action == "miss" else "progress",
+                            actor_source="human",
+                            matter_id=existing.id,
+                            scope_hint=existing.scope_hint,
+                            visibility="local_only" if is_sens else "normal",
+                            route_source="web_review",
+                            curated=True,
+                        )
+                    _, detail = get_matter_detail_api_payload(existing.code, home_dir=home_dir)
+                    return int(HTTPStatus.OK), {
+                        "ok": True,
+                        "detail": detail,
+                        "snapshot": list_matters_api_payload(home_dir=home_dir),
+                    }
+
                 if action == "fold":
                     existing = store.get_matter(code)
                     if existing is None:
                         return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code}"}
                     preview = store.fold_matter(existing.code)
-                    is_auto = bool(payload.get("auto"))
-                    force = bool(payload.get("force"))
+                    is_auto = payload.get("auto") is True
+                    force = payload.get("force") is True
                     has_brief_key = "brief" in payload
                     has_next_act_key = "nextAction" in payload
                     has_done_key = "doneWhen" in payload
@@ -1069,6 +1296,7 @@ def handle_matters_post_api(
                     has_grp_key = "projectGroup" in payload
                     has_src_key = "sources" in payload
                     has_repos_key = "repos" in payload
+                    has_playbook_key = "playbookId" in payload
                     has_meta_update = (
                         has_next_act_key
                         or has_done_key
@@ -1077,6 +1305,7 @@ def handle_matters_post_api(
                         or has_grp_key
                         or has_src_key
                         or has_repos_key
+                        or has_playbook_key
                     )
 
                     raw_brief = str(payload.get("brief") or "").strip() if has_brief_key else ""
@@ -1084,7 +1313,7 @@ def handle_matters_post_api(
                         facts = [t for t in preview.delta_traces if t.actor_source not in ("git", "hook", "import") and t.kind in ("progress", "grounding", "blocker")]
                         raw_brief = max(facts, key=lambda t: (t.occurred_at or t.created_at, t.id)).summary if facts else (preview.matter.current_brief or preview.matter.seed_text)
 
-                    allow_clear_brief = bool(payload.get("clearBrief"))
+                    allow_clear_brief = payload.get("clearBrief") is True
                     if not has_meta_update and not allow_clear_brief and not raw_brief:
                         return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_BRIEF", "message": "Brief summary text is required."}
 
@@ -1109,6 +1338,11 @@ def handle_matters_post_api(
                         if (has_repos_key and isinstance(payload.get("repos"), list))
                         else ...
                     )
+                    playbook_arg: Any = (
+                        (str(payload.get("playbookId") or "").strip() or None)
+                        if has_playbook_key
+                        else ...
+                    )
 
                     sens_texts = [raw_brief]
                     sens_paths: List[Optional[str]] = [existing.scope_hint]
@@ -1129,7 +1363,7 @@ def handle_matters_post_api(
 
                     lock_val: Optional[bool] = None
                     if "lockBrief" in payload:
-                        lock_val = bool(payload.get("lockBrief"))
+                        lock_val = payload["lockBrief"] is True
                     elif not is_auto and (has_brief_key or has_next_act_key or has_done_key or has_resume_key):
                         lock_val = True
 
@@ -1144,6 +1378,7 @@ def handle_matters_post_api(
                         project_group=grp_arg,
                         sources_json=src_arg,
                         repos_json=repos_arg,
+                        playbook_id=playbook_arg,
                         lock_brief=lock_val,
                         is_auto=is_auto,
                         force=force,
@@ -1168,7 +1403,7 @@ def handle_matters_post_api(
                     if not raw_text:
                         return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_SUMMARY", "message": "Write a short update."}
                     low_t = raw_text.lower()
-                    is_sens = bool(payload.get("localOnly")) or policy.is_sensitive(raw_text, existing.scope_hint, paths=(existing.scope_hint,))
+                    is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(raw_text, existing.scope_hint, paths=(existing.scope_hint,))
                     vis = "local_only" if is_sens else "normal"
 
                     done_exact = {"已完成", "已办完", "办完了", "发完了", "搞定了", "解决了", "处理完了", "done", "completed", "resolved", "fixed", "shipped"}

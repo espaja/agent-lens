@@ -1,6 +1,7 @@
-export const COMMON_EN: Record<string, string> = {
-  "common.brand": "Agent Lens",
-  "common.nav.bounties": "Focus",
+export const COMMON_EN = {
+  "common.brand": "Backread",
+  "common.nav.bounties": "Overview",
+  "common.nav.tasks": "Tasks",
   "common.nav.matters": "Matters",
   "common.nav.sessions": "Sessions",
   "common.nav.manage": "Config",
@@ -22,4 +23,4 @@ export const COMMON_EN: Record<string, string> = {
   "common.action.dismissNotice": "Dismiss notice",
   "common.status.loading": "Loading...",
   "common.status.unknown": "Unknown",
-};
+} as const;

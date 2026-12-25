@@ -10,7 +10,18 @@ export interface ConfirmCalloutProps {
 
 export function ConfirmCallout({ tone, title, description, confirmLabel, busyLabel, cancelLabel, busy, checkbox, onConfirm, onCancel }: ConfirmCalloutProps) {
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { cancelBtnRef.current?.focus(); }, []);
+  const openerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelBtnRef.current?.focus({ preventScroll: true });
+    return () => {
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener?.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+        opener.focus({ preventScroll: true });
+      }
+    };
+  }, []);
   const isDanger = tone === "danger", ConfirmIcon = isDanger ? Trash2 : Check;
   return (
     <div className={`inline-banner is-${tone} manage-confirm-callout`} role="region" aria-label={title}>
@@ -26,10 +37,10 @@ export function ConfirmCallout({ tone, title, description, confirmLabel, busyLab
         </label>
       )}
       <div className="drawer-footer-actions">
-        <button type="button" className={isDanger ? "manage-danger-confirm-btn" : "manage-fix-confirm-btn"} disabled={busy} onClick={onConfirm}>
+        <button type="button" data-action="confirm-action" className={isDanger ? "manage-danger-confirm-btn" : "manage-fix-confirm-btn"} disabled={busy} onClick={onConfirm}>
           <ConfirmIcon size={14} /><span>{busy ? busyLabel : confirmLabel}</span>
         </button>
-        <button ref={cancelBtnRef} type="button" className="icon-btn" disabled={busy} onClick={onCancel}>{cancelLabel ?? t("manage.common.cancel")}</button>
+        <button ref={cancelBtnRef} type="button" data-action="cancel-confirm" className="icon-btn" disabled={busy} onClick={onCancel}>{cancelLabel ?? t("manage.common.cancel")}</button>
       </div>
     </div>
   );

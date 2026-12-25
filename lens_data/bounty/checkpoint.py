@@ -9,11 +9,15 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import utc_now_iso
+from .models import BountyParseError, InvalidStateError, utc_now_iso
+
+MAX_STEERING_NOTE_CHARS = 4000
 
 _GIT_LOCAL_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+    "BOUNTY_STEERING_FILE", "AGENT_LENS_NO_RESUME",
+    "BOUNTY_HANDOFF_ACK_FILE", "BOUNTY_HANDOFF_ACK_TOKEN",
 )
 
 
@@ -26,6 +30,38 @@ def _clean_git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
 
 def _git_out(wt: pathlib.Path, args: List[str], env: Dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(wt), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15.0)
+
+
+def validate_steering_note(steering_note: str, *, allow_empty: bool = True) -> str:
+    clean = str(steering_note or "").strip()
+    if not allow_empty and not clean:
+        raise BountyParseError("steeringNote must be non-empty.")
+    if len(clean) > MAX_STEERING_NOTE_CHARS:
+        raise BountyParseError(
+            f"steeringNote exceeds maximum length of {MAX_STEERING_NOTE_CHARS} characters (got {len(clean)})."
+        )
+    return clean
+
+
+def to_public_checkpoint_dto(checkpoint: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return a minimal UI-safe checkpoint DTO without raw runner stdout/stderr tails."""
+    if checkpoint is None:
+        return None
+    return {
+        "checkpointId": int(checkpoint["checkpointId"]),
+        "bountyId": str(checkpoint["bountyId"]),
+        "strike": int(checkpoint["strike"]),
+        "phase": str(checkpoint["phase"]),
+        "sessionId": str(checkpoint.get("sessionId") or ""),
+        "baseCommit": str(checkpoint.get("baseCommit") or ""),
+        "worktreeTreeSha": str(checkpoint.get("worktreeTreeSha") or ""),
+        "diffStat": dict(checkpoint.get("diffStat") or {}),
+        "changedFiles": list(checkpoint.get("changedFiles") or []),
+        "steeringNote": str(checkpoint.get("steeringNote") or ""),
+        "reason": str(checkpoint.get("reason") or ""),
+        "createdAt": str(checkpoint.get("createdAt") or ""),
+        "resumedAt": checkpoint.get("resumedAt") or None,
+    }
 
 
 def capture_worktree_tree_sha(worktree_path: pathlib.Path) -> Tuple[str, List[str], Dict[str, int]]:
@@ -90,7 +126,7 @@ def capture_worktree_checkpoint(
                 repo_hash, bounty_id, int(strike), eff_phase, str(session_id or ""), str(base_commit or ""),
                 tree_sha, json.dumps(diff_stat, ensure_ascii=False), json.dumps(changed_files, ensure_ascii=False),
                 str(runner_stdout_tail or "")[-4000:], str(runner_stderr_tail or "")[-4000:],
-                str(steering_note or "")[:4000], str(reason or "")[:400], now,
+                str(steering_note or "")[:MAX_STEERING_NOTE_CHARS], str(reason or "")[:400], now,
             ),
         )
         cp_id = int(cur.lastrowid or 0)
@@ -130,19 +166,128 @@ def get_latest_checkpoint(ledger: Any, repo_hash: str, bounty_id: str) -> Option
     return _format_checkpoint(dict(row)) if row is not None else None
 
 
-def mark_checkpoint_resumed(ledger: Any, repo_hash: str, bounty_id: str, *, checkpoint_id: int, steering_note: str = "") -> None:
+def save_checkpoint_steering_draft(
+    ledger: Any,
+    repo_hash: str,
+    bounty_id: str,
+    *,
+    steering_note: str,
+    strike: int = 0,
+    session_id: str = "",
+    base_commit: str = "",
+    worktree_path: Optional[pathlib.Path] = None,
+    checkpoint_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Persist a steering draft transactionally without altering any already-resumed checkpoint."""
+    clean_note = validate_steering_note(steering_note, allow_empty=False)
+    tree_sha, changed_files, diff_stat = (
+        capture_worktree_tree_sha(worktree_path)
+        if (worktree_path and worktree_path.is_dir())
+        else ("", [], {"filesChanged": 0, "additions": 0, "deletions": 0})
+    )
+    now = utc_now_iso()
+
+    with ledger._tx_immediate() as conn:
+        latest_row = conn.execute(
+            "SELECT checkpoint_id, resumed_at FROM bounty_checkpoints WHERE repo_hash = ? AND bounty_id = ? ORDER BY checkpoint_id DESC LIMIT 1",
+            (repo_hash, bounty_id),
+        ).fetchone()
+        if checkpoint_id is not None:
+            if latest_row is None or int(latest_row["checkpoint_id"]) != int(checkpoint_id) or latest_row["resumed_at"] is not None:
+                raise InvalidStateError(
+                    "checkpoint_already_resumed",
+                    f"Checkpoint {checkpoint_id} is not the latest unresumed checkpoint; refresh and retry.",
+                    extra={"bountyId": bounty_id, "checkpointId": int(checkpoint_id)},
+                )
+            cur = conn.execute(
+                """UPDATE bounty_checkpoints
+                   SET steering_note = ?
+                   WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ? AND resumed_at IS NULL""",
+                (clean_note, repo_hash, bounty_id, int(checkpoint_id)),
+            )
+            if int(cur.rowcount or 0) == 0:
+                raise InvalidStateError(
+                    "checkpoint_already_resumed",
+                    f"Checkpoint {checkpoint_id} was already resumed or does not exist; refresh and retry.",
+                    extra={"bountyId": bounty_id, "checkpointId": int(checkpoint_id)},
+                )
+            conn.execute(
+                "UPDATE bounties SET updated_at = ? WHERE repo_hash = ? AND id = ?",
+                (now, repo_hash, bounty_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM bounty_checkpoints WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ?",
+                (repo_hash, bounty_id, int(checkpoint_id)),
+            ).fetchone()
+            return to_public_checkpoint_dto(_format_checkpoint(dict(row))) or {}
+
+        if latest_row is not None and latest_row["resumed_at"] is None:
+            target_id = int(latest_row["checkpoint_id"])
+            cur = conn.execute(
+                """UPDATE bounty_checkpoints
+                   SET steering_note = ?
+                   WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ? AND resumed_at IS NULL""",
+                (clean_note, repo_hash, bounty_id, target_id),
+            )
+            if int(cur.rowcount or 0) == 0:
+                raise InvalidStateError(
+                    "checkpoint_already_resumed",
+                    "Checkpoint was resumed concurrently; refresh and retry.",
+                    extra={"bountyId": bounty_id, "checkpointId": target_id},
+                )
+            conn.execute(
+                "UPDATE bounties SET updated_at = ? WHERE repo_hash = ? AND id = ?",
+                (now, repo_hash, bounty_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM bounty_checkpoints WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ?",
+                (repo_hash, bounty_id, target_id),
+            ).fetchone()
+            return to_public_checkpoint_dto(_format_checkpoint(dict(row))) or {}
+
+        cur = conn.execute(
+            """INSERT INTO bounty_checkpoints (
+                repo_hash, bounty_id, strike, phase, session_id, base_commit,
+                worktree_tree_sha, diff_stat_json, changed_files_json,
+                runner_stdout_tail, runner_stderr_tail, steering_note, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                repo_hash, bounty_id, int(strike), "steering_draft", str(session_id or ""), str(base_commit or ""),
+                tree_sha, json.dumps(diff_stat, ensure_ascii=False), json.dumps(changed_files, ensure_ascii=False),
+                "", "", clean_note, "Steering draft saved (not yet resumed)", now,
+            ),
+        )
+        conn.execute(
+            "UPDATE bounties SET updated_at = ? WHERE repo_hash = ? AND id = ?",
+            (now, repo_hash, bounty_id),
+        )
+        cp_id = int(cur.lastrowid or 0)
+        return {
+            "checkpointId": cp_id, "bountyId": bounty_id, "strike": int(strike), "phase": "steering_draft",
+            "sessionId": str(session_id or ""), "baseCommit": str(base_commit or ""), "worktreeTreeSha": tree_sha,
+            "diffStat": diff_stat, "changedFiles": changed_files, "steeringNote": clean_note,
+            "reason": "Steering draft saved (not yet resumed)", "createdAt": now, "resumedAt": None,
+        }
+
+
+def mark_checkpoint_resumed(ledger: Any, repo_hash: str, bounty_id: str, *, checkpoint_id: int, steering_note: str = "") -> bool:
     now = utc_now_iso()
     with ledger._tx_immediate() as conn:
         if steering_note:
-            conn.execute(
-                "UPDATE bounty_checkpoints SET resumed_at = ?, steering_note = ? WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ?",
-                (now, str(steering_note)[:4000], repo_hash, bounty_id, int(checkpoint_id)),
+            cur = conn.execute(
+                """UPDATE bounty_checkpoints
+                   SET resumed_at = ?, steering_note = ?
+                   WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ? AND resumed_at IS NULL""",
+                (now, str(steering_note)[:MAX_STEERING_NOTE_CHARS], repo_hash, bounty_id, int(checkpoint_id)),
             )
         else:
-            conn.execute(
-                "UPDATE bounty_checkpoints SET resumed_at = ? WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ?",
+            cur = conn.execute(
+                """UPDATE bounty_checkpoints
+                   SET resumed_at = ?
+                   WHERE repo_hash = ? AND bounty_id = ? AND checkpoint_id = ? AND resumed_at IS NULL""",
                 (now, repo_hash, bounty_id, int(checkpoint_id)),
             )
+        return int(cur.rowcount or 0) > 0
 
 
 def compute_manual_delta_since_pause(worktree_path: pathlib.Path, paused_tree_sha: str) -> Dict[str, Any]:
@@ -190,11 +335,4 @@ def build_seamless_resume_context(
         if body:
             sections.append(heading + body)
     combined = "\n\n".join(sections).strip()
-    if combined and worktree_path is not None and worktree_path.is_dir():
-        art_dir = worktree_path / ".gate_artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            (art_dir / "STEERING.md").write_text(combined + "\n", encoding="utf-8")
-        except OSError:
-            art_dir = art_dir
     return combined, manual_delta

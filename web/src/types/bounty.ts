@@ -364,6 +364,10 @@ export interface BountyLinkageResponse {
 export interface AttentionInboxItem {
   attentionId: string;
   bountyId: string;
+  repoId?: string;
+  repoPath?: string;
+  repoName?: string;
+  revision?: string;
   bountyTitle: string;
   bountyStatus: BountyStatus;
   mode: BountyMode;
@@ -465,6 +469,7 @@ export interface BountyInspectResponse {
   id: string;
   status: BountyStatus;
   mode: BountyMode;
+  revision?: string;
   executionBackend: ConcreteExecutionBackend;
   executionPolicy?: BountyExecutionPolicy;
   strikes: number;
@@ -486,6 +491,7 @@ export interface BountyInspectResponse {
   logAttempts: LogAttemptEntry[];
   transcriptEntries: StrikeTranscriptEntry[];
   handoff: BountyHandoffInfo;
+  latestCheckpoint?: BountyCheckpoint | null;
   visualArtifacts?: VisualArtifactItem[];
   visualProbeAvailable?: boolean;
   visualProbeReason?: string | null;

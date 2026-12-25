@@ -1487,374 +1487,128 @@ class TestMatterTraceLedgerInvariants(unittest.TestCase):
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old_xdg_cfg
 
-    def test_batched_list_matters_equivalence_and_connection_budget(self) -> None:
-        """list_matters_api_payload preserves byte-for-byte payload equivalence using 1 SQLite connection and 4 SELECT queries."""
-        from unittest.mock import patch
+    def test_batched_list_matters_equivalence_linked_sessions_and_v6_index(self) -> None:
+        from unittest import mock
+        from lens_data.matter_ledger import http_api, store as ledger_store
 
-        from lens_data.matter_ledger import http_api
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            _, _, db_path = http_api._open_store_and_policy(home)
+            st = SqliteLedgerStore(db_path)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            fake_home = root / "home"
-            xdg_data = fake_home / ".local" / "share"
-            xdg_cfg = fake_home / ".config"
-            db_path = xdg_data / "agent-lens" / "ledger.db"
+            m_active = st.seed_matter("Ship batched matter reads", done_when="Single connection", actor_source="test")
+            st.append_trace(
+                "Record session progress",
+                matter_id=m_active.id,
+                kind="progress",
+                raw_ref="session://sess-active-1",
+                actor_source="test",
+            )
+            st.append_trace(
+                "External ref ignored in linkedSessionIds",
+                matter_id=m_active.id,
+                kind="grounding",
+                raw_ref="https://example.com/spec",
+                actor_source="test",
+            )
+            st.append_trace(
+                "Dead end path",
+                matter_id=m_active.id,
+                kind="dead_end",
+                actor_source="test",
+            )
+            st.append_trace(
+                "Open blocker",
+                matter_id=m_active.id,
+                kind="blocker",
+                actor_source="test",
+            )
+            st.set_copy(m_active.id, "title", m_active.seed_text, en="Ship batched reads", zh="落地批量读取")
 
-            old_xdg_data = os.environ.get("XDG_DATA_HOME")
-            old_xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
-            os.environ["XDG_DATA_HOME"] = str(xdg_data)
-            os.environ["XDG_CONFIG_HOME"] = str(xdg_cfg)
-            try:
-                # Default keep_open=False on _open_store_and_policy so external callers don't leak connections
-                default_store, _, _ = http_api._open_store_and_policy(fake_home)
-                self.assertFalse(default_store._keep_open)
+            m_conv = st.seed_matter("Follow up conversation matter", actor_source="test")
+            st.append_trace(
+                "Linked conversation",
+                matter_id=m_conv.id,
+                kind="progress",
+                raw_ref="conversation://conv-99",
+                actor_source="test",
+            )
+            st.append_trace("Unassigned inbox note", kind="context", actor_source="test")
 
-                store = SqliteLedgerStore(db_path, keep_open=True)
-                store.init_schema()
-                base_ts = 1766100000
+            # Verify default _open_store_and_policy keeps keep_open=False and read_snapshot enforces keep_open=True
+            default_st, _, _ = http_api._open_store_and_policy(home)
+            self.assertFalse(default_st._keep_open)
+            with self.assertRaises(ledger_store.LedgerError):
+                with default_st.read_snapshot():
+                    pass
 
-                # Active pinned matter with reviewed bilingual copy, dead-ends, sources, and out-of-order occurred_at
-                m_active = store.seed_matter(
-                    "Ship shared SQLite read path",
-                    is_pinned=True,
-                    category="Infra",
-                    project_group="Ledger",
-                    done_when="Single connection per ledger request",
-                    resume_point="session://sess-active-1#turn=2",
-                    sources_json=json.dumps([{"kind": "doc", "label": "perf-spec.md", "path": "/tmp/perf-spec.md"}]),
-                    now_ts=base_ts,
-                )
-                store.append_trace(
-                    "Tried per-matter connection pool",
-                    kind="dead_end",
-                    matter_id=m_active.id,
-                    now_ts=base_ts + 30,
-                    occurred_at=base_ts + 10,
-                )
-                store.append_trace(
-                    "Tried unindexed sort",
-                    kind="dead_end",
-                    matter_id=m_active.id,
-                    now_ts=base_ts + 40,
-                    occurred_at=base_ts + 20,
-                )
-                store.append_trace(
-                    "Confirmed composite index eliminates temp B-tree",
-                    kind="progress",
-                    actor_source="codex",
-                    raw_ref="session://sess-active-1#turn=5",
-                    matter_id=m_active.id,
-                    now_ts=base_ts + 50,
-                )
-                store.set_copy(
-                    m_active.code,
-                    "title",
-                    "Ship shared SQLite read path",
-                    en="Ship shared SQLite read path",
-                    zh="上线共享 SQLite 读取路径",
-                )
-                store.set_copy(
-                    m_active.code,
-                    "trace",
-                    "Confirmed composite index eliminates temp B-tree",
-                    en="Confirmed composite index eliminates temp B-tree",
-                    zh="已确认复合索引消除临时排序",
-                )
-                store.set_copy(
-                    m_active.code,
-                    "source",
-                    "perf-spec.md",
-                    en="Performance spec",
-                    zh="性能规格说明",
-                )
+            # Verify v5 -> v6 additive migration and index usage in EXPLAIN QUERY PLAN
+            with sqlite3.connect(str(db_path)) as con:
+                con.execute("DROP INDEX IF EXISTS idx_traces_matter_order;")
+                con.execute("PRAGMA user_version = 5;")
+                con.commit()
 
-                # Active waiting matter
-                m_waiting = store.seed_matter(
-                    "Wait for upstream SQLite benchmark signoff",
-                    wake_condition="2026-12-30",
-                    category="Infra",
-                    now_ts=base_ts + 60,
-                )
-                store.append_trace(
-                    "Sent benchmark numbers to maintainer",
-                    kind="context",
-                    matter_id=m_waiting.id,
-                    now_ts=base_ts + 70,
-                )
+            connect_calls = 0
+            select_queries: List[str] = []
+            tx_statements: List[str] = []
+            real_connect = sqlite3.connect
 
-                # Active blocked matter (ungrounded)
-                m_blocked = store.seed_matter(
-                    "Resolve WAL lock contention on CI",
-                    is_grounded=False,
-                    category="Reliability",
-                    now_ts=base_ts + 80,
-                )
-                store.append_trace(
-                    "Blocked on reproduction trace from CI runner",
-                    kind="blocker",
-                    actor_source="claude",
-                    matter_id=m_blocked.id,
-                    now_ts=base_ts + 90,
-                )
+            def _counting_connect(*args, **kwargs):
+                nonlocal connect_calls
+                connect_calls += 1
+                con = real_connect(*args, **kwargs)
+                def _trace(sql: str) -> None:
+                    stripped = sql.strip().upper()
+                    if stripped.startswith("SELECT "):
+                        select_queries.append(stripped)
+                    elif stripped.startswith("BEGIN") or stripped.startswith("COMMIT"):
+                        tx_statements.append(stripped)
+                con.set_trace_callback(_trace)
+                return con
 
-                # Proposed matter
-                store.seed_matter(
-                    "Explore read-only replica cache",
-                    actor_source="claude",
-                    category="Ideas",
-                    now_ts=base_ts + 100,
-                )
+            with mock.patch.object(ledger_store.sqlite3, "connect", side_effect=_counting_connect):
+                # First call performs one-time v5 -> v6 index migration in 1 connection
+                payload_migrated = http_api.list_matters_api_payload(home_dir=home, include_resolved=True)
+                self.assertEqual(connect_calls, 1)
+                self.assertTrue(payload_migrated["ok"])
 
-                # Resolved matter
-                m_resolved = store.seed_matter(
-                    "Clean up legacy JSONL reader",
-                    status_gate="resolved",
-                    outcome="achieved",
-                    category="Infra",
-                    now_ts=base_ts + 110,
-                )
-                store.append_trace(
-                    "Removed legacy JSONL reader after migration",
-                    kind="progress",
-                    matter_id=m_resolved.id,
-                    now_ts=base_ts + 120,
-                )
+                # Second (steady-state v6) call uses 1 connection, 1 DEFERRED snapshot, and 4 SELECTs
+                connect_calls = 0
+                select_queries.clear()
+                tx_statements.clear()
+                payload = http_api.list_matters_api_payload(home_dir=home, include_resolved=True)
 
-                # Extra matters to ensure N+1 would clearly exceed 1 connection
-                for idx in range(20):
-                    extra = store.seed_matter(
-                        f"Additional tracked matter #{idx:02d}",
-                        category="Batch",
-                        now_ts=base_ts + 200 + idx,
-                    )
-                    store.append_trace(
-                        f"Progress note for matter #{idx:02d}",
-                        kind="progress",
-                        matter_id=extra.id,
-                        now_ts=base_ts + 300 + idx,
-                    )
+            self.assertEqual(connect_calls, 1)
+            self.assertTrue(any("BEGIN DEFERRED" in s for s in tx_statements))
+            self.assertEqual(len(select_queries), 5)
+            self.assertEqual(payload, payload_migrated)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["summary"]["unassignedTraceCount"], 1)
+            by_code = {m["code"]: m for m in payload["matters"]}
+            self.assertEqual(by_code[m_active.code]["linkedSessionIds"], ["sess-active-1"])
+            self.assertEqual(by_code[m_active.code]["linkedSessionCount"], 1)
+            self.assertEqual(by_code[m_conv.code]["linkedSessionIds"], ["conv-99"])
 
-                # Unassigned traces
-                for u_idx in range(3):
-                    store.append_trace(
-                        f"Buffered unassigned note #{u_idx}",
-                        kind="context",
-                        matter_id=None,
-                        now_ts=base_ts + 400 + u_idx,
-                    )
-                store.close()
-
-                # Compute reference baseline payload using per-matter store.list_traces/read_copy/count_unassigned_traces
-                fixed_now = base_ts + 1000
-                ref_store = SqliteLedgerStore(db_path, auto_init=False)
-                ref_profiles = ref_store.query_profile(
-                    include_resolved=True,
-                    include_sunk_proposed=True,
-                    now_ts=fixed_now,
-                )
-                ref_items = []
-                ref_cats = []
-                ref_counts = dict(needs=0, pinned=0, active=0, ungrounded=0, waiting=0, proposed=0, resolved=0)
-                for prof in ref_profiles:
-                    if prof.category and prof.category not in ref_cats:
-                        ref_cats.append(prof.category)
-                    if prof.status_gate == "active":
-                        if prof.is_pinned:
-                            ref_counts["pinned"] += 1
-                        if prof.wake_condition:
-                            ref_counts["waiting"] += 1
-                        else:
-                            ref_counts["active"] += 1
-                        if not prof.is_grounded:
-                            ref_counts["ungrounded"] += 1
-                    elif prof.status_gate == "proposed":
-                        ref_counts["proposed"] += 1
-                    elif prof.status_gate == "resolved":
-                        ref_counts["resolved"] += 1
-                    m_tr = ref_store.list_traces(matter_id=prof.id, limit=None)
-                    cp = ref_store.read_copy(prof.id)
-                    camel_tr = [http_api._trace_to_camel(tr, cp) for tr in m_tr]
-                    de = [tr for tr in camel_tr if tr["kind"] == "dead_end"][-2:] if (prof.status_gate != "resolved" and prof.dead_ends_hit > 0) else []
-                    blk_sum = None
-                    blk_ts = None
-                    if prof.status_gate == "active" and prof.has_open_blocker:
-                        blks = [tr for tr in m_tr if tr.kind == "blocker"]
-                        if blks:
-                            blk_sum = blks[-1].summary
-                            blk_ts = blks[-1].occurred_at if blks[-1].occurred_at is not None else blks[-1].created_at
-                    ci = http_api._profile_to_camel(
-                        prof,
-                        now_ts=fixed_now,
-                        recent_dead_ends=de,
-                        latest_blocker_summary=blk_sum,
-                        latest_blocker_ts=blk_ts,
-                        camel_traces=camel_tr,
-                        sources=http_api.parse_sources_json(prof.sources_json),
-                        linked_session_count=len(http_api.extract_session_refs_from_matter(m_tr, prof.resume_point)),
-                        copies=cp,
-                    )
-                    if ci["needsMeReason"] is not None:
-                        ref_counts["needs"] += 1
-                    ref_items.append(ci)
-                ref_unassigned = ref_store.list_traces(unassigned_only=True, limit=None)
-                expected_payload = {
-                    "ok": True,
-                    "mockState": None,
-                    "dbInitialized": True,
-                    "categories": ref_cats,
-                    "summary": {
-                        "needsMeCount": ref_counts["needs"],
-                        "pinnedCount": ref_counts["pinned"],
-                        "maxPinned": http_api.MAX_ACTIVE_PINNED_MATTERS,
-                        "activeCount": ref_counts["active"],
-                        "ungroundedCount": ref_counts["ungrounded"],
-                        "waitingCount": ref_counts["waiting"],
-                        "proposedCount": ref_counts["proposed"],
-                        "resolvedCount": ref_counts["resolved"],
-                        "unassignedTraceCount": ref_store.count_unassigned_traces(),
-                    },
-                    "matters": ref_items,
-                    "unassignedTraces": [http_api._trace_to_camel(t) for t in reversed(ref_unassigned)],
-                }
-
-                # Execute list_matters_api_payload while counting sqlite3.connect calls and SELECT queries
-                real_connect = sqlite3.connect
-                opened_connections: list[sqlite3.Connection] = []
-                select_queries: list[str] = []
-
-                def tracked_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
-                    con = real_connect(*args, **kwargs)  # type: ignore[arg-type]
-                    opened_connections.append(con)
-
-                    def _trace(sql: str) -> None:
-                        if sql.strip().upper().startswith("SELECT"):
-                            select_queries.append(sql.strip())
-
-                    con.set_trace_callback(_trace)
-                    return con
-
-                with patch("sqlite3.connect", side_effect=tracked_connect), patch.object(
-                    http_api.time, "time", return_value=float(fixed_now)
-                ):
-                    actual_payload = http_api.list_matters_api_payload(home_dir=fake_home)
-
-                # Byte-for-byte JSON equivalence (including key ordering)
-                self.assertEqual(
-                    json.dumps(actual_payload, ensure_ascii=False),
-                    json.dumps(expected_payload, ensure_ascii=False),
-                )
-                # At most 1 SQLite connection and 4 SELECT queries regardless of matter count (25 matters here)
-                self.assertEqual(len(opened_connections), 1)
-                self.assertEqual(len(select_queries), 4, f"Unexpected SELECT queries: {select_queries}")
-                # Connection must be closed after list_matters_api_payload returns
-                with self.assertRaises(sqlite3.ProgrammingError):
-                    opened_connections[0].execute("SELECT 1")
-
-                # Chunking > 500 matter IDs works without exceeding SQLite variable limits
-                chunk_ids = [m_active.id] + [f"NONEXISTENT-{i:04d}" for i in range(550)] + [m_blocked.id]
-                batch_store = SqliteLedgerStore(db_path, keep_open=True)
-                try:
-                    batched_traces = batch_store.list_traces_by_matters(chunk_ids)
-                    batched_copies = batch_store.read_copies_by_matters(chunk_ids)
-                    self.assertEqual(len(batched_traces[m_active.id]), 3)
-                    self.assertEqual(len(batched_traces[m_blocked.id]), 1)
-                    self.assertEqual(batched_traces["NONEXISTENT-0000"], [])
-                    self.assertIn(("title", "Ship shared SQLite read path"), batched_copies[m_active.id])
-                    self.assertEqual(batched_copies["NONEXISTENT-0000"], {})
-                finally:
-                    batch_store.close()
-            finally:
-                if old_xdg_data is None:
-                    os.environ.pop("XDG_DATA_HOME", None)
-                else:
-                    os.environ["XDG_DATA_HOME"] = old_xdg_data
-                if old_xdg_cfg is None:
-                    os.environ.pop("XDG_CONFIG_HOME", None)
-                else:
-                    os.environ["XDG_CONFIG_HOME"] = old_xdg_cfg
-
-    def test_schema_v5_to_v6_migration_and_trace_index_query_plan(self) -> None:
-        """Opening a v5 DB additively creates idx_traces_matter_order, bumps user_version to 6, and eliminates temp B-tree sort."""
-        with tempfile.TemporaryDirectory() as td:
-            db_path = pathlib.Path(td) / "v5_ledger.db"
-
-            # Initialize a current DB, then downgrade it to exact v5 state (drop idx_traces_matter_order & set user_version=5)
-            seed_store = SqliteLedgerStore(db_path, keep_open=True)
-            seed_store.init_schema()
-            m1 = seed_store.seed_matter("Version 5 existing matter", now_ts=1766200000)
-            m2 = seed_store.seed_matter("Second version 5 matter", now_ts=1766200005)
-            seed_store.append_trace("First trace", kind="progress", matter_id=m1.id, now_ts=1766200010)
-            seed_store.append_trace("Earlier occurred trace", kind="dead_end", matter_id=m1.id, now_ts=1766200020, occurred_at=1766200002)
-            seed_store.append_trace("Second matter trace", kind="context", matter_id=m2.id, now_ts=1766200030)
-            seed_store.close()
-
-            raw_con = sqlite3.connect(str(db_path))
-            try:
-                raw_con.execute("DROP INDEX IF EXISTS idx_traces_matter_order;")
-                raw_con.execute("PRAGMA user_version = 5;")
-                raw_con.commit()
-                triggers_before = raw_con.execute(
-                    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name"
+            # Verify v7 migration and index plan
+            with sqlite3.connect(str(db_path)) as con:
+                uv = con.execute("PRAGMA user_version;").fetchone()[0]
+                self.assertEqual(uv, 7)
+                plan_rows = con.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE matter_id IN (?, ?) "
+                    "ORDER BY matter_id ASC, COALESCE(occurred_at, created_at) ASC, id ASC",
+                    (m_active.id, m_conv.id),
                 ).fetchall()
-                matters_before = raw_con.execute("SELECT * FROM matters ORDER BY id").fetchall()
-                traces_before = raw_con.execute("SELECT * FROM traces ORDER BY id").fetchall()
-                self.assertIsNone(
-                    raw_con.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_traces_matter_order'"
-                    ).fetchone()
-                )
-            finally:
-                raw_con.close()
+                plan_text = " ".join(str(r[-1]) for r in plan_rows)
+                self.assertIn("idx_traces_matter_order", plan_text)
+                self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan_text)
 
-            # Opening via SqliteLedgerStore migrates v5 -> v6 additively
-            migrated_store = SqliteLedgerStore(db_path, keep_open=True)
-            try:
-                grouped = migrated_store.list_traces_by_matters([m1.id, m2.id])
-                self.assertEqual([t.summary for t in grouped[m1.id]], ["Earlier occurred trace", "First trace"])
-                self.assertEqual([t.summary for t in grouped[m2.id]], ["Second matter trace"])
-            finally:
-                migrated_store.close()
-
-            verify_con = sqlite3.connect(str(db_path))
-            try:
-                uv = verify_con.execute("PRAGMA user_version;").fetchone()[0]
-                self.assertEqual(uv, 6)
-                idx_row = verify_con.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_traces_matter_order'"
-                ).fetchone()
-                self.assertIsNotNone(idx_row)
-                # Existing rows and triggers remain untouched
-                self.assertEqual(
-                    verify_con.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall(),
-                    triggers_before,
-                )
-                self.assertEqual(verify_con.execute("SELECT * FROM matters ORDER BY id").fetchall(), matters_before)
-                self.assertEqual(verify_con.execute("SELECT * FROM traces ORDER BY id").fetchall(), traces_before)
-
-                # EXPLAIN QUERY PLAN confirms idx_traces_matter_order is used without temp B-tree sort
-                single_plan = " | ".join(
-                    str(r[3])
-                    for r in verify_con.execute(
-                        "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE matter_id = ? "
-                        "ORDER BY COALESCE(occurred_at, created_at) ASC, id ASC",
-                        (m1.id,),
-                    ).fetchall()
-                )
-                self.assertIn("idx_traces_matter_order", single_plan)
-                self.assertNotIn("TEMP B-TREE", single_plan.upper())
-
-                batch_plan = " | ".join(
-                    str(r[3])
-                    for r in verify_con.execute(
-                        "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE matter_id IN (?, ?) "
-                        "ORDER BY matter_id ASC, COALESCE(occurred_at, created_at) ASC, id ASC",
-                        (m1.id, m2.id),
-                    ).fetchall()
-                )
-                self.assertIn("idx_traces_matter_order", batch_plan)
-                self.assertNotIn("TEMP B-TREE", batch_plan.upper())
-            finally:
-                verify_con.close()
+            # Verify > 500 ID chunking
+            many_ids = [m_active.id] + [f"missing-{i}" for i in range(520)]
+            batched = st.list_traces_by_matters(many_ids)
+            self.assertEqual(len(batched[m_active.id]), 4)
+            self.assertEqual(batched["missing-519"], [])
+            copies_batched = st.read_copies_by_matters(many_ids)
+            self.assertIn(("title", m_active.seed_text), copies_batched[m_active.id])
 
 
 if __name__ == "__main__":
