@@ -1,4 +1,5 @@
 import { HookEditor } from "./HookEditor";
+import { ObserverSettings } from "./ObserverSettings";
 import {
   useCallback,
   useEffect,
@@ -3149,6 +3150,7 @@ export function ManagePatchbay({
                     })}
                   </div>
                 )}
+                {showHooks && <ObserverSettings onMutated={onMutated} />}
               </section>
             )}
           </div>

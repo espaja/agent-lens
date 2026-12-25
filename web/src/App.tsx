@@ -9,7 +9,8 @@ import {
   type FocusEvent,
   type PointerEvent,
 } from "react";
-import { fetchBounties, getCachedBounties, prefetchBounties, prefetchGatePolicy } from "./api/bountyClient";
+import { fetchAttention } from "./api/attentionClient";
+import { getCachedBounties, prefetchBounties, prefetchGatePolicy } from "./api/bountyClient";
 import { prefetchManageInventory, prefetchSnapshot } from "./api/client";
 import { prefetchMatters } from "./api/mattersClient";
 import { Overview } from "./components/Overview";
@@ -45,6 +46,7 @@ export interface BountyDraftIntent {
 
 export interface BountyInspectIntent {
   bountyId: string;
+  repoPath?: string | null;
   tab?: "overview" | "diff" | "logs";
 }
 
@@ -116,9 +118,11 @@ function buildRouteUrl(
     sessionId?: string | null;
     diagnose?: boolean;
     event?: string;
+    reading?: { ref: string; revision: string };
     turn?: number | null;
     matterCode?: string | null;
     tab?: "overview" | "diff" | "logs" | null;
+    repo?: string | null;
   },
 ): string {
   const params = new URLSearchParams();
@@ -131,6 +135,8 @@ function buildRouteUrl(
     add("session", opts.sessionId);
     if (opts.diagnose) params.set("diagnose", "1");
     add("event", opts.event);
+    add("ref", opts.reading?.ref);
+    add("revision", opts.reading?.revision);
     if (typeof opts.turn === "number" && Number.isFinite(opts.turn) && opts.turn > 0) {
       params.set("turn", String(Math.floor(opts.turn)));
     }
@@ -138,6 +144,7 @@ function buildRouteUrl(
     add("matter", opts.matterCode);
   } else if (route === "bounties" || route === "tasks") {
     add("bounty", opts.bountyId);
+    add("repo", opts.repo);
     add("tab", opts.tab);
   }
   add("mockState", opts.mockState);
@@ -177,7 +184,13 @@ const parseTurnParam = (search: string): number | null => {
 const readInitialInspectIntent = (loc: LocationState): BountyInspectIntent | null => {
   if (!["tasks", "bounties"].includes(resolveRoute(loc.pathname))) return null;
   const bountyId = readTrimParam(loc.search, "bounty");
-  return bountyId ? { bountyId, tab: parseBountyDrawerTab(readTrimParam(loc.search, "tab")) } : null;
+  return bountyId
+    ? {
+        bountyId,
+        repoPath: readTrimParam(loc.search, "repo"),
+        tab: parseBountyDrawerTab(readTrimParam(loc.search, "tab")),
+      }
+    : null;
 };
 
 export function App() {
@@ -196,6 +209,9 @@ export function App() {
   const [sessionsRefreshTick, setSessionsRefreshTick] = useState(0);
 
   const activeRoute = useMemo(() => resolveRoute(loc.pathname), [loc.pathname]);
+  useEffect(() => {
+    document.title = "Backread · " + t(`common.nav.${activeRoute}`, undefined, locale);
+  }, [activeRoute, locale]);
   const { mockState, langParam, worktreeFilter, bountyFilter, sessionFilter, turnFilter, matterFilter } =
     useMemo(
       () => ({
@@ -242,42 +258,54 @@ export function App() {
   }, []);
 
   const metricsReqSeqRef = useRef(0);
+  const metricsLoadedKeyRef = useRef<string | null>(null);
+  const prevRouteRef = useRef<TopNavRoute>(activeRoute);
   const handleMetricsChange = useCallback((nextMetrics: BountyMetrics) => {
     metricsReqSeqRef.current += 1;
+    metricsLoadedKeyRef.current = mockState ?? "__live__";
     setMetrics(nextMetrics);
-  }, []);
+  }, [mockState]);
 
   useEffect(() => {
-    if (activeRoute === "bounties" || activeRoute === "tasks") {
+    const prevRoute = prevRouteRef.current;
+    prevRouteRef.current = activeRoute;
+    const scopeKey = mockState ?? "__live__";
+    if (activeRoute === "tasks" || (activeRoute === "bounties" && (mockState || bountyFilter))) {
       metricsReqSeqRef.current += 1;
       return;
     }
-    const repoScope = mockState ? undefined : "all";
-    const cached = getCachedBounties(mockState, repoScope);
-    if (cached?.metrics) setMetrics(cached.metrics);
+    if (metricsLoadedKeyRef.current === scopeKey && prevRoute !== "tasks") {
+      return;
+    }
     const seq = ++metricsReqSeqRef.current;
     let cancelled = false;
-    fetchBounties(mockState, undefined, repoScope)
+    const controller = new AbortController();
+    fetchAttention(mockState, controller.signal)
       .then((res) => {
-        if (!cancelled && seq === metricsReqSeqRef.current) {
-          setMetrics(res.metrics || DEFAULT_METRICS);
+        if (!cancelled && !controller.signal.aborted && seq === metricsReqSeqRef.current) {
+          metricsLoadedKeyRef.current = scopeKey;
+          const bountyOk = Boolean(res.sourceStatus?.bounty?.available && !res.sourceStatus?.bounty?.error);
+          if (bountyOk && res.metrics) {
+            setMetrics(res.metrics);
+          }
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled && seq === metricsReqSeqRef.current) {
+        if (!cancelled && !controller.signal.aborted && seq === metricsReqSeqRef.current) {
           document.documentElement.dataset.metricsLoadFallback =
             err instanceof Error ? err.message : "metrics_unavailable";
         }
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [activeRoute, mockState]);
+  }, [activeRoute, mockState, bountyFilter]);
 
   const prefetchRouteData = useCallback(
     (route: TopNavRoute) => {
       const repoScope = mockState ? undefined : "all";
-      if (route === "bounties" || route === "tasks") {
+      if (route === "tasks") {
         void prefetchBounties(mockState, repoScope);
       } else if (route === "matters") {
         void prefetchMatters(mockState, true);
@@ -291,11 +319,7 @@ export function App() {
   );
 
   useEffect(() => {
-    const repoScope = mockState ? undefined : "all";
     return scheduleIdleTask(() => {
-      if (activeRoute !== "bounties") {
-        void prefetchBounties(mockState, repoScope);
-      }
       if (activeRoute !== "matters" && activeRoute !== "bounties") void prefetchMatters(mockState, true);
       if (mockState && activeRoute !== "sessions") void prefetchSnapshot({ includeSystem: true, mockState });
 
@@ -322,6 +346,10 @@ export function App() {
     [prefetchRouteData],
   );
 
+  const sourceRef = readTrimParam(loc.search, "ref");
+  const revision = readTrimParam(loc.search, "revision");
+  const reading = sourceRef || revision ? { ref: sourceRef ?? "", revision: revision ?? "" } : undefined;
+
   const navigate = useCallback(
     (
       route: TopNavRoute,
@@ -331,14 +359,20 @@ export function App() {
         sessionId?: string | null;
         diagnose?: boolean;
         event?: string;
+        reading?: { ref: string; revision: string };
         turn?: number | null;
         matterCode?: string | null;
         tab?: "overview" | "diff" | "logs" | null;
+        repo?: string | null;
       },
     ) => {
       const nextUrl = buildRouteUrl(route, { mockState, lang: langParam, ...opts });
       if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
-        window.history.pushState({ route }, "", nextUrl);
+        if (opts?.reading && window.history.state?.fromReading && window.location.pathname === "/sessions") {
+          window.history.replaceState(window.history.state, "", nextUrl);
+        } else {
+          window.history.pushState({ route, fromReading: Boolean(opts?.reading && window.location.pathname === "/") }, "", nextUrl);
+        }
       }
       setLoc(readLocationState());
     },
@@ -358,6 +392,43 @@ export function App() {
     [navigate],
   );
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.key !== "?") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [data-slot="bounty-drawer"], .bh-modal-backdrop, .tp-sheet-backdrop')) {
+        return;
+      }
+      e.preventDefault();
+      navigate("guide");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [navigate]);
+
+  const overview = activeRoute === "bounties" && !bountyFilter && (
+    <Overview
+      mockState={mockState}
+      onMatter={(matterCode) => navigate("matters", { matterCode })}
+      onSession={(sessionId, diagnose, event, turn, citation) =>
+        navigate("sessions", { sessionId, diagnose, event, turn, reading: citation })
+      }
+      onTasks={() => navigate("tasks")}
+      onOpenTask={(bountyId, repo) => {
+        setBountyInspectIntent({ bountyId, repoPath: repo ?? null, tab: "overview" });
+        navigate("tasks", { bountyId, repo: repo ?? null, tab: "overview" });
+      }}
+    />
+  );
   return (
     <div
       className="al-shell"
@@ -382,7 +453,11 @@ export function App() {
             </div>
           }
         >
-          {(activeRoute === "bounties" || activeRoute === "tasks") && (
+          {overview && !mockState ? (
+            <section className="bh-shell">
+              <div className="bh-stage">{overview}</div>
+            </section>
+          ) : (activeRoute === "bounties" || activeRoute === "tasks") && (
             <BountyHall
               key={activeRoute}
               theme={theme}
@@ -401,16 +476,7 @@ export function App() {
                 })
               }
             >
-              {activeRoute === "bounties" && !bountyFilter && (
-                <Overview
-                  mockState={mockState}
-                  onMatter={(matterCode) => navigate("matters", { matterCode })}
-                  onSession={(sessionId, diagnose, event, turn) =>
-                    navigate("sessions", { sessionId, diagnose, event, turn })
-                  }
-                  onTasks={() => navigate("tasks")}
-                />
-              )}
+              {overview}
             </BountyHall>
           )}
           {activeRoute === "matters" &&
@@ -438,7 +504,12 @@ export function App() {
               turnFilter={turnFilter}
               refreshTick={sessionsRefreshTick}
               onClearFilter={() => navigate("sessions")}
-              onChooseTurn={(sessionId, turn) => navigate("sessions", { sessionId, turn })}
+              reading={reading}
+              onBackToReading={() => {
+                if (window.history.state?.fromReading) window.history.back();
+                else navigate("bounties");
+              }}
+              onChooseTurn={(sessionId, turn) => navigate("sessions", { sessionId, turn, reading })}
               onJumpToManage={(intent) => {
                 setManageIntent(intent);
                 navigate("manage");

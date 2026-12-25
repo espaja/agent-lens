@@ -1861,7 +1861,8 @@ export function MattersView({
 
           {!mockState && (
             <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
-              <History size={16} />{locale === "zh-CN" ? "自动回放" : "Session replay"}
+              <History size={15} aria-hidden="true" />
+              <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
             </a>
           )}
           {showNewStepInput && (

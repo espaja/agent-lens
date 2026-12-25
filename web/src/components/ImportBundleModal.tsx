@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowLeft, Check, CheckCircle2, Copy, FileUp, Layers, Pl
 import { importBountyBundle, preflightBountyBundle } from "../api/bountyClient";
 import { t, useLocale, type Locale } from "../i18n/locale";
 import type { BountyRepoOption, BundleImportResponse, BundlePreflightResponse, BundlePreflightTask } from "../types/bounty";
+import { useDialogSurface } from "./ui/useDialogSurface";
 
 export interface ImportBundleModalProps {
   open: boolean; entryLocked: boolean; mockState?: string | null; repos?: BountyRepoOption[]; defaultRepoPath?: string;
@@ -56,6 +57,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
   const [content, setContent] = useState("");
   const [selectedRepoPath, setSelectedRepoPath] = useState(() => defaultRepoPath || repos[0]?.repoPath || "");
   const [report, setReport] = useState<BundlePreflightResponse | null>(null);
+  const [reportSnapshot, setReportSnapshot] = useState<{ content: string; defaultRepo: string } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [deferredIds, setDeferredIds] = useState<Set<string>>(() => new Set());
   const [preAuthById, setPreAuthById] = useState<Record<string, boolean>>({});
@@ -68,6 +70,17 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wasOpenRef = useRef(false);
+  const preflightSeqRef = useRef(0);
+
+  const clearPreflightReport = () => {
+    preflightSeqRef.current += 1;
+    setReport(null);
+    setReportSnapshot(null);
+    setSelectedIds(new Set());
+    setDeferredIds(new Set());
+    setPreAuthById({});
+    setApplyChain(false);
+  };
 
   const repoOptions = useMemo<BountyRepoOption[]>(() => repos.length > 0 ? repos
     : defaultRepoPath ? [{ repoPath: defaultRepoPath, repoName: basenameOfPath(defaultRepoPath), bountyCount: 0, activeCount: 0, blockedCount: 0, readyCount: 0, entryLocked: false }] : [], [repos, defaultRepoPath]);
@@ -79,38 +92,53 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     if (!open) return;
     if (justOpened) {
       setErrorMsg(null);
+      clearPreflightReport();
       setSelectedRepoPath(defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || ""));
       return;
     }
-    setSelectedRepoPath((prev) => (prev && repoOptions.some((r) => r.repoPath === prev)) ? prev : (defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || "")));
+    setSelectedRepoPath((prev) => {
+      const next = (prev && repoOptions.some((r) => r.repoPath === prev)) ? prev : (defaultRepoPath && repoOptions.some((r) => r.repoPath === defaultRepoPath) ? defaultRepoPath : (repoOptions[0]?.repoPath || ""));
+      if (next !== prev) clearPreflightReport();
+      return next;
+    });
   }, [open, defaultRepoPath, repoOptions]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const { surfaceRef, backdropProps } = useDialogSurface<HTMLDivElement>({
+    open,
+    onClose,
+    canClose: !checking && !importing,
+    initialFocusRef: textareaRef,
+  });
   useEffect(() => { if (open && !report) textareaRef.current?.focus(); }, [open, report]);
 
-  const runPreflight = async (rawText?: string) => {
+  const runPreflight = async (rawText?: string, repoOverride?: string) => {
     const text = (rawText ?? content).trim();
+    const targetRepo = (repoOverride ?? selectedRepoPath).trim();
     if (!text) { setErrorMsg(tx("bounty.bundle.emptyError")); return; }
+    const seq = ++preflightSeqRef.current;
     setChecking(true); setErrorMsg(null);
     try {
-      const res = await preflightBountyBundle({ content: text, format: "auto", defaultRepo: selectedRepoPath || undefined });
+      const res = await preflightBountyBundle({ content: text, format: "auto", defaultRepo: targetRepo || undefined });
+      if (seq !== preflightSeqRef.current) return;
       setReport(res);
+      setReportSnapshot({ content: text, defaultRepo: targetRepo });
       setSelectedIds(new Set(res.tasks.filter((i) => i.defaultSelected).map((i) => i.id)));
       setDeferredIds(new Set(res.tasks.filter((i) => i.defaultDeferred).map((i) => i.id)));
       setPreAuthById(Object.fromEntries(res.tasks.filter((i) => i.sensitiveHits.length > 0).map((i) => [i.id, false])));
       setApplyChain(res.suggestedChainEdges.length > 0);
-    } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); }
-    finally { setChecking(false); }
+    } catch (err) { if (seq === preflightSeqRef.current) setErrorMsg(err instanceof Error ? err.message : String(err)); }
+    finally { if (seq === preflightSeqRef.current) setChecking(false); }
   };
 
   const handleFileLoad = async (file: File) => {
-    try { const text = await file.text(); setContent(text); setErrorMsg(null); await runPreflight(text); }
-    catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); }
+    if (checking || importing) return;
+    try {
+      const text = await file.text();
+      clearPreflightReport();
+      setContent(text);
+      setErrorMsg(null);
+      await runPreflight(text, selectedRepoPath);
+    } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); }
   };
 
   const toggleSet = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) =>
@@ -126,13 +154,25 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
   const effectiveWaves = !report ? 0 : (applyChain && report.chainedWaves.length > 0 ? report.chainedWaves.length : report.waves.length);
 
   const handleConfirmImport = async () => {
-    if (!report || launchCounts.selected === 0) return;
+    if (!report || !reportSnapshot || launchCounts.selected === 0) return;
+    if (reportSnapshot.content !== content.trim() || reportSnapshot.defaultRepo !== selectedRepoPath.trim()) {
+      clearPreflightReport();
+      return;
+    }
     setImporting(true); setErrorMsg(null);
     try {
       const preAuthorizedPaths: Record<string, string[]> = {};
       for (const tk of report.tasks) if (selectedIds.has(tk.id) && preAuthById[tk.id] && tk.sensitiveHits.length > 0) preAuthorizedPaths[tk.id] = tk.sensitiveHits;
-      const res = await importBountyBundle({ content, format: "auto", defaultRepo: selectedRepoPath || undefined, selectedIds: Array.from(selectedIds), deferredIds: Array.from(deferredIds).filter((id) => selectedIds.has(id)), preAuthorizedPaths, applySuggestedChain: applyChain });
-      setReport(null); setContent("");
+      const res = await importBountyBundle({
+        content: reportSnapshot.content,
+        format: "auto",
+        defaultRepo: reportSnapshot.defaultRepo || undefined,
+        selectedIds: Array.from(selectedIds),
+        deferredIds: Array.from(deferredIds).filter((id) => selectedIds.has(id)),
+        preAuthorizedPaths,
+        applySuggestedChain: applyChain,
+      });
+      clearPreflightReport(); setContent("");
       onImported(tx("bounty.bundle.importedToast", { total: res.importedCount, launched: res.launchedCount, waiting: res.waitingCount, deferred: res.deferredCount }), res);
     } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); }
     finally { setImporting(false); }
@@ -144,8 +184,8 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
     : launchCounts.launch > 0 ? tx("bounty.bundle.launchBtn", { launch: launchCounts.launch }) : tx("bounty.bundle.stageDeferredBtn", { defer: launchCounts.defer });
 
   return (
-    <div className="tp-modal-backdrop bh-modal-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="bh-import-bundle-title" data-modal="import-bundle" className="tp-module bh-modal bh-bundle-modal">
+    <div className="tp-modal-backdrop bh-modal-backdrop" role="presentation" {...backdropProps}>
+      <div ref={surfaceRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="bh-import-bundle-title" data-modal="import-bundle" className="tp-module bh-modal bh-bundle-modal">
         <div className="bh-modal-head">
           <div className="bh-modal-title-group">
             <h2 id="bh-import-bundle-title" className="bh-modal-title">{tx("bounty.bundle.title")}</h2>
@@ -160,7 +200,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
               {repoOptions.length > 0 && (
                 <div className="bh-field">
                   <label htmlFor="bh-bundle-repo" className="bh-field-label">{tx("bounty.bundle.defaultRepo")}</label>
-                  <select id="bh-bundle-repo" className="bh-select" value={selectedRepoPath} onChange={(e) => setSelectedRepoPath(e.target.value)}>
+                  <select id="bh-bundle-repo" className="bh-select" disabled={checking || importing} value={selectedRepoPath} onChange={(e) => { clearPreflightReport(); setSelectedRepoPath(e.target.value); }}>
                     {repoOptions.map((r) => <option key={r.repoPath} value={r.repoPath}>{r.repoName || basenameOfPath(r.repoPath)}</option>)}
                   </select>
                 </div>
@@ -168,7 +208,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
               <div className={`bh-bundle-dropzone${dragging ? " is-dragging" : ""}`} onDragOver={(e: DragEvent<HTMLDivElement>) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(e: DragEvent<HTMLDivElement>) => { e.preventDefault(); setDragging(false); const f = e.dataTransfer.files?.[0]; if (f) void handleFileLoad(f); }}>
                 <div className="bh-bundle-drop-copy"><FileUp size={15} className="icon-shrink" aria-hidden="true" /><span>{tx("bounty.bundle.dropLabel")}</span></div>
                 <div className="bh-bundle-drop-actions">
-                  <input ref={fileInputRef} type="file" accept=".md,.markdown,.json,.txt" className="bh-sr-only" onChange={(e: ChangeEvent<HTMLInputElement>) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void handleFileLoad(f); }} />
+                  <input ref={fileInputRef} type="file" accept=".md,.markdown,.json,.txt" tabIndex={-1} aria-hidden="true" className="bh-sr-only" onChange={(e: ChangeEvent<HTMLInputElement>) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void handleFileLoad(f); }} />
                   <button type="button" className="tp-keycap bh-starter-pill" onClick={() => fileInputRef.current?.click()}><span>{tx("bounty.bundle.chooseFile")}</span></button>
                   <button type="button" data-action="bundle-load-sample" className="tp-keycap bh-starter-pill" onClick={() => { setContent(buildSampleBundle(defaultRepoName, locale)); setErrorMsg(null); }}><Sparkles size={12} aria-hidden="true" /><span>{tx("bounty.bundle.loadSample")}</span></button>
                   <button type="button" data-action="bundle-copy-prompt" className="tp-keycap bh-starter-pill" onClick={() => { const p = buildAuthorSkillPrompt(defaultRepoName, locale); void navigator.clipboard.writeText(p).then(() => { setCopiedPrompt(true); window.setTimeout(() => setCopiedPrompt(false), 1800); }).catch(() => setErrorMsg(p)); }}>
@@ -179,7 +219,7 @@ export function ImportBundleModal({ open, entryLocked, mockState, repos = [], de
               </div>
               <div className="bh-field">
                 <label htmlFor="bh-bundle-content" className="bh-field-label">{tx("bounty.bundle.pasteLabel")}</label>
-                <textarea ref={textareaRef} id="bh-bundle-content" data-field="bundle-content" className="bh-textarea bh-bundle-textarea tp-mono" rows={10} value={content} onChange={(e) => { setContent(e.target.value); if (errorMsg) setErrorMsg(null); }} placeholder={tx("bounty.bundle.pastePlaceholder")} />
+                <textarea ref={textareaRef} id="bh-bundle-content" data-field="bundle-content" className="bh-textarea bh-bundle-textarea tp-mono" rows={10} disabled={checking || importing} value={content} onChange={(e) => { clearPreflightReport(); setContent(e.target.value); if (errorMsg) setErrorMsg(null); }} placeholder={tx("bounty.bundle.pastePlaceholder")} />
               </div>
             </>
           ) : (

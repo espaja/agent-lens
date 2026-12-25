@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .models import BountySpec
-from .runner import CommandResult, read_log_file_tail
+from .runner import CommandResult, open_safe_log_fd, read_log_file_tail
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_DESKTOP_MODEL = "pro"
@@ -37,6 +37,7 @@ class DesktopTurnResult:
     conversation_id: Optional[str]
     conversation_title: str
     stop_reason: str = ""
+    turn_started: bool = False
 
 
 def validate_ls_address(raw_addr: str) -> str:
@@ -217,8 +218,8 @@ def _resolve_gemini_dir(gemini_dir: Optional[pathlib.Path] = None) -> pathlib.Pa
 def _append_log(path: pathlib.Path, text: str) -> None:
     if not text:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab", buffering=0) as fh:
+    fd = open_safe_log_fd(path, truncate=False, append=True)
+    with os.fdopen(fd, "ab", buffering=0) as fh:
         fh.write(text.encode("utf-8", errors="replace"))
 
 
@@ -333,15 +334,18 @@ def run_desktop_native_turn(
         time.sleep(clamped)
         return _is_cancelled()
 
+    turn_started = False
+
     def _finish(rc: int, *, conv_id: Optional[str], stop_reason: str = "", timed_out: bool = False, timeout_kind: str = "") -> DesktopTurnResult:
         out_txt, out_b = read_log_file_tail(stdout_path)
         err_txt, err_b = read_log_file_tail(stderr_path)
-        return DesktopTurnResult(CommandResult(argv_label, cwd_str, rc, out_txt, err_txt, timed_out, False, max(0, int((time.monotonic() - start_mono) * 1000)), timeout_kind, out_b, err_b), conv_id, conv_title, stop_reason)
+        return DesktopTurnResult(
+            CommandResult(argv_label, cwd_str, rc, out_txt, err_txt, timed_out, False, max(0, int((time.monotonic() - start_mono) * 1000)), timeout_kind, out_b, err_b),
+            conv_id, conv_title, stop_reason, turn_started=turn_started,
+        )
 
-    stdout_path.parent.mkdir(parents=True, exist_ok=True)
-    stderr_path.parent.mkdir(parents=True, exist_ok=True)
-    stdout_path.write_bytes(b"")
-    stderr_path.write_bytes(b"")
+    os.close(open_safe_log_fd(stdout_path, truncate=True))
+    os.close(open_safe_log_fd(stderr_path, truncate=True))
     if _is_cancelled():
         _append_log(stderr_path, "Cancelled before execution.\n")
         return _finish(-15, conv_id=None, stop_reason="runner_aborted")
@@ -388,21 +392,22 @@ def run_desktop_native_turn(
         on_heartbeat({"source": last_act_src, "elapsed_sec": max(0.0, now_val - start_mono), "idle_sec": max(0.0, now_val - last_act_mono), "stdout_bytes": _fsize(stdout_path), "stderr_bytes": _fsize(stderr_path)})
 
     def _check_signals(now_val: float, update_time: str) -> bool:
-        nonlocal last_act_mono, last_act_src, last_fs_sig, last_ut, saw_fast
+        nonlocal last_act_mono, last_act_src, last_fs_sig, last_ut, saw_fast, turn_started
         act = False
         nb, step = streamer.poll_and_stream(stdout_path, flush_partial=False)
         if nb > 0:
             last_act_mono, last_act_src, act = now_val, "transcript", True
         if step or streamer.has_meaningful_step:
             saw_fast = True
+            turn_started = True
         if worktree_fs_probe_fn is not None and (fs := worktree_fs_probe_fn()) != last_fs_sig:
-            last_fs_sig, last_act_mono, last_act_src, act, saw_fast = fs, now_val, "worktree_fs", True, True
+            last_fs_sig, last_act_mono, last_act_src, act, saw_fast, turn_started = fs, now_val, "worktree_fs", True, True, True
         if update_time and update_time != last_ut:
             last_ut, last_act_mono, last_act_src, act = update_time, now_val, "desktop_state", True
         return act
 
     def _confirm_settle(fallback_state: str) -> Optional[DesktopTurnResult]:
-        nonlocal phase_state, last_act_mono, last_act_src
+        nonlocal phase_state, last_act_mono, last_act_src, turn_started
         if _wait_or_cancel(eff_settle):
             _append_log(stderr_path, "[desktop_native] Cancelled during settle.\n")
             return _finish(-15, conv_id=conv_id, stop_reason="runner_aborted")
@@ -416,7 +421,7 @@ def run_desktop_native_turn(
         except ConversationServiceError:
             st = fallback_state
         if st == "RUN_STATE_RUNNING":
-            phase_state, last_act_mono, last_act_src = "RUNNING_TURN", time.monotonic(), "desktop_state"
+            phase_state, last_act_mono, last_act_src, turn_started = "RUNNING_TURN", time.monotonic(), "desktop_state", True
             _emit_hb(last_act_mono, force=True)
             return None
         if st == "RUN_STATE_CANCELLING":
@@ -457,7 +462,7 @@ def run_desktop_native_turn(
             return _finish(-15, conv_id=conv_id, stop_reason="runner_aborted")
         if phase_state == "AWAITING_TURN_START":
             if run_state == "RUN_STATE_RUNNING":
-                phase_state, last_act_mono, last_act_src = "RUNNING_TURN", now, "desktop_state"
+                phase_state, last_act_mono, last_act_src, turn_started = "RUNNING_TURN", now, "desktop_state", True
             elif run_state in ("RUN_STATE_IDLE", ""):
                 if saw_fast:
                     if (res := _confirm_settle(run_state)) is not None:

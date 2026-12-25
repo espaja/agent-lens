@@ -1266,15 +1266,95 @@
 .manage-confirm-callout,
 .inline-banner {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: var(--space-2);
-  flex-wrap: wrap;
   padding: var(--space-3);
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
   border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
   font-size: var(--text-caption);
+}
+
+.inline-banner.is-danger {
+  background: var(--status-danger-soft);
+  border-color: var(--status-danger-border);
+}
+
+.inline-banner.is-warn {
+  background: var(--status-blocked-soft);
+  border-color: var(--status-blocked-border);
+}
+
+.inline-banner.is-success {
+  background: var(--status-ready-soft);
+  border-color: var(--status-ready-border);
+}
+
+.inline-banner.is-info {
+  background: var(--status-info-soft);
+  border-color: var(--status-info-border);
+}
+
+.manage-confirm-head,
+.manage-feedback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.manage-confirm-head {
+  justify-content: flex-start;
+}
+
+.manage-feedback-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.manage-confirm-title {
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: var(--leading-tight);
+}
+
+.manage-confirm-desc {
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+  line-height: var(--leading-normal);
+}
+
+.drawer-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-1);
+}
+
+.manage-banner-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.manage-banner-dismiss:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
 }
 
 .manage-ws-picker,

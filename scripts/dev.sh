@@ -173,6 +173,9 @@ def is_free(bind_host: str, port: int) -> bool:
     try:
         sock.bind((bind_host, port))
         return True
+    except PermissionError:
+        sys.stderr.write("[backread] The current environment does not allow local HTTP listeners.\n")
+        sys.exit(4)
     except OSError:
         return False
     finally:
@@ -275,6 +278,7 @@ if RESOLVED_PORT="$(resolve_available_port "${HOST}" "${PORT}" "${PORT_EXPLICIT}
   fi
 else
   rc=$?
+  if [[ "${rc}" -eq 4 ]]; then exit 4; fi
   if [[ "${rc}" -eq 2 ]]; then
     echo "[backread] Error: API port ${HOST}:${ORIG_PORT} is already in use. Stop the existing process or pass --port <free_port>." >&2
   else

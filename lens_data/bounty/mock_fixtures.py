@@ -385,7 +385,9 @@ def get_mock_inspect_payload(bounty_id: str, mock_state: Optional[str] = None) -
         raise BountyNotFoundError(bounty_id)
     payload = copy.deepcopy(detail)
     payload.update({"ok": True, "id": bounty_id})
+    payload.setdefault("revision", f"mockrev-{bounty_id[:8]}")
     payload.setdefault("executionPolicy", "turbo")
+    payload.setdefault("latestCheckpoint", None)
     payload.setdefault("visualProbeAvailable", True)
     payload.setdefault("visualProbeReason", None)
     if "visualArtifacts" not in payload:
@@ -1192,4 +1194,504 @@ def get_mock_matters_discover_payload(query: str, mock_state: Optional[str] = No
         "sessions": [
             {"sessionId": "sess-repo-main-001", "agent": "Antigravity", "title": "Deterministic repo-hash via realpath", "workspace": "agent-lens", "updatedDate": "2026-12-02", "recommended": True},
         ],
+    }
+
+
+def _build_mock_conversations() -> List[Dict[str, Any]]:
+    base_ts = 1764669600
+    return [
+        {
+            "id": "sess-dlv-ready-001",
+            "app": "Antigravity",
+            "title": "[dlv-ready-001] Linear cherry-pick fallback when repo HEAD advances",
+            "updated": base_ts + 720,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-ready-001 inside {_WT_BASE}/dlv-ready-001",
+                    "stamp": "2026-12-02T10:10:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Implemented linear cherry-pick fallback in lens_data/bounty/sandbox.py and verified merge_gate passes with 0 violations.",
+                    "stamp": "2026-12-02T10:12:00Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-exp-triage-002",
+            "app": "Antigravity",
+            "title": "[exp-triage-002] Spike compact 420px layout density tokens",
+            "updated": base_ts + 780,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty exp-triage-002 inside {_WT_BASE}/exp-triage-002",
+                    "stamp": "2026-12-02T10:11:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Captured compact 420px layout density token notes in notes.md and confirmed zero horizontal overflow.",
+                    "stamp": "2026-12-02T10:13:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-dlv-blocked-001",
+            "app": "Antigravity CLI",
+            "title": "[dlv-blocked-001] Strict schema validation for webhook payload decoders",
+            "updated": base_ts + 312,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-blocked-001 inside {_WT_BASE}/dlv-blocked-001",
+                    "stamp": "2026-12-02T10:02:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Added strict payload field checks in decoder.py and ran unit_tests.",
+                    "stamp": "2026-12-02T10:03:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Inspect the failing signature KeyError in test_decoder_strict_mode.",
+                    "stamp": "2026-12-02T10:04:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "Blocked on strike 2: AssertionError 500 != 400 due to missing signature guard in decoder.py.",
+                    "stamp": "2026-12-02T10:05:12Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-repo-main-001",
+            "app": "Antigravity",
+            "title": "[dlv-merged-003] Deterministic repo-hash via realpath",
+            "updated": base_ts - 600,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Normalize repo root with realpath before hashing in lens_data/bounty/models.py.",
+                    "stamp": "2026-12-02T09:45:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Updated repo hash helper to resolve symlinks via os.path.realpath before SHA-256.",
+                    "stamp": "2026-12-02T09:47:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Run merge_gate and verify deterministic repo-hash unit tests.",
+                    "stamp": "2026-12-02T09:48:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "All checks passed and commit a1b2c3d4 merged cleanly into main.",
+                    "stamp": "2026-12-02T09:50:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-auto-audit-001",
+            "app": "Antigravity CLI",
+            "title": "Automated nightly config drift verification",
+            "updated": base_ts - 1800,
+            "turns": 1,
+            "system": 1,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Run automated read-only workspace config drift check.",
+                    "stamp": "2026-12-02T09:30:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Completed read-only scan with 1 informational copy check finding.",
+                    "stamp": "2026-12-02T09:30:18Z",
+                },
+            ],
+            "links": [],
+        },
+    ]
+
+
+def get_mock_conversations_payload(
+    *,
+    query: str = "",
+    app: str = "",
+    system: bool = False,
+    offset: int = 0,
+    sid: str = "",
+    turn: int = 1,
+) -> Dict[str, Any]:
+    rows = _build_mock_conversations()
+    if sid:
+        found = next((r for r in rows if r["id"] == sid), None)
+        if found is None:
+            return {"ready": True, "item": None}
+        total_turns = max(1, int(found["turns"]))
+        first = max(1, min(int(turn or 1), total_turns))
+        msgs = [
+            copy.deepcopy(m)
+            for m in found["messages"]
+            if first <= int(m["turn"]) < first + 20
+        ]
+        item = {
+            "id": found["id"],
+            "app": found["app"],
+            "title": found["title"],
+            "updated": found["updated"],
+            "turns": found["turns"],
+            "system": found["system"],
+            "partial": found["partial"],
+            "summaries": found["summaries"],
+        }
+        return {
+            "ready": True,
+            "item": item,
+            "first": first,
+            "messages": msgs,
+            "links": copy.deepcopy(found["links"]),
+        }
+
+    sys_flag = 1 if system else 0
+    scoped = [r for r in rows if r["system"] == sys_flag and r["turns"] > 0]
+    apps = sorted({r["app"] for r in scoped})
+    needle = (query or "").strip().lower()
+    matched: List[Dict[str, Any]] = []
+    for r in scoped:
+        if app and r["app"] != app:
+            continue
+        hit: Optional[int] = None
+        if needle:
+            title_hit = needle in r["title"].lower()
+            for m in r["messages"]:
+                if needle in m["body"].lower():
+                    hit = int(m["turn"])
+                    break
+            if not title_hit and hit is None:
+                continue
+        matched.append({
+            "id": r["id"],
+            "app": r["app"],
+            "title": r["title"],
+            "updated": r["updated"],
+            "turns": r["turns"],
+            "summaries": r["summaries"],
+            "hit": hit,
+        })
+    matched.sort(key=lambda item: (-int(item["updated"]), item["id"]))
+    start_idx = max(0, int(offset or 0))
+    page = matched[start_idx : start_idx + 60]
+    return {
+        "ready": True,
+        "items": page,
+        "total": len(matched),
+        "apps": apps,
+    }
+
+
+def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
+    from ..command_risk import analyze_command_risk
+
+    state_key = _validate_mock_state(state)
+    bounty_pay = get_mock_bounties_payload(state_key)
+    risk = analyze_command_risk("cd /mock/repo && rm -rf build_cache && cmake --preset debug | tee build.log")
+
+    items: List[Dict[str, Any]] = []
+    for b in bounty_pay["bounties"]:
+        st = str(b.get("status") or "")
+        if st in ("MERGED", "PURGED", "REVERTED"):
+            continue
+        bid = str(b["id"])
+        is_running = st == "RUNNING"
+        is_blocked = st == "GATE_BLOCKED"
+        is_paused = st == "PAUSED"
+        is_ready = st == "READY_TO_MERGE"
+        items.append(
+            {
+                "compositeKey": f"bounty:deadbeef0001:{bid}",
+                "kind": "bounty",
+                "id": bid,
+                "bountyId": bid,
+                "attentionId": f"mock-att-{bid}" if not is_running else f"live-{bid}",
+                "repoId": "deadbeef0001",
+                "repoPath": "/mock/repo",
+                "repoName": "agent-lens",
+                "revision": f"rev-mock-{bid}",
+                "agent": "task",
+                "workspaceId": "deadbeef0001",
+                "workspaceLabel": "agent-lens",
+                "title": str(b["title"]),
+                "detail": str(b["summaryLine"]),
+                "category": (
+                    "running" if is_running
+                    else "gate_blocked" if is_blocked
+                    else "paused" if is_paused
+                    else "ready_for_decision"
+                ),
+                "ruleId": "gate_blocked" if is_blocked else "",
+                "bountyStatus": st,
+                "mode": str(b["mode"]),
+                "attention": (
+                    "none" if is_running
+                    else "needs_input" if is_paused
+                    else "review_required"
+                ),
+                "execution": (
+                    "working" if is_running
+                    else "failed" if is_blocked
+                    else "completed" if is_ready
+                    else "paused"
+                ),
+                "freshness": "verified" if is_running else "recent",
+                "signalSource": "bounty_runner",
+                "severity": "high" if (is_blocked or is_paused) else "normal",
+                "openIncidentCount": 0 if is_running else 1,
+                "updatedAt": str(b["updatedAt"]),
+                "sessionId": f"sess-{bid}",
+                "commandRisk": None if is_running else risk,
+                "allowedActions": (
+                    ["inspect"] if is_running
+                    else ["inspect", "inspect_gate"] if is_blocked
+                    else ["inspect", "steer"] if is_paused
+                    else (["inspect", "review_merge"] if (is_ready and b["mode"] == "deliver") else ["inspect"])
+                ),
+            }
+        )
+
+    if state_key == "ready_race":
+        items.append(
+            {
+                "compositeKey": "session:sess-dlv-ready-001",
+                "kind": "session",
+                "id": "sess-dlv-ready-001",
+                "sessionId": "sess-dlv-ready-001",
+                "revision": "rev-mock-sess-1",
+                "agent": "codex",
+                "workspaceId": "deadbeef0001",
+                "workspaceLabel": "agent-lens",
+                "repoPath": "/mock/repo",
+                "title": "Cross-compile build cleanup check",
+                "detail": "run_command · error (exit 1) · ×3",
+                "attention": "loop_risk",
+                "execution": "failed",
+                "freshness": "recent",
+                "signalSource": "jsonl_poll",
+                "severity": "high",
+                "streak": 3,
+                "failures": 3,
+                "openIncidentCount": 3,
+                "updatedAt": "2026-12-24T20:41:24Z",
+                "archivedAt": 1766608800,
+                "activity": {
+                    "state": "failure",
+                    "streak": 3,
+                    "partial": False,
+                    "failures": 3,
+                    "total": 4,
+                    "latest": {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    "latestFailure": {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    "events": [
+                        {"key": "0.0", "tool": "read_file", "at": "2026-12-24T20:41:02Z", "result": "returned"},
+                        {"key": "0.1", "tool": "run_command", "at": "2026-12-24T20:41:10Z", "result": "error", "code": 1},
+                        {"key": "0.2", "tool": "run_command", "at": "2026-12-24T20:41:18Z", "result": "error", "code": 1},
+                        {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    ],
+                },
+                "commandRisk": risk,
+                "allowedActions": ["inspect_session"],
+            }
+        )
+
+    return {
+        "ok": True,
+        "scannedAt": "2026-12-24T20:42:00Z",
+        "counts": {
+            "needsInput": sum(1 for it in items if it["attention"] == "needs_input"),
+            "loopRisk": sum(1 for it in items if it["attention"] == "loop_risk"),
+            "reviewRequired": sum(1 for it in items if it["attention"] == "review_required"),
+            "working": sum(1 for it in items if it["attention"] == "none" and it["execution"] == "working"),
+            "totalAttention": sum(1 for it in items if it["attention"] != "none"),
+            "total": len(items),
+        },
+        "metrics": bounty_pay["metrics"],
+        "workspaces": [{"id": "deadbeef0001", "label": "agent-lens"}] if items else [],
+        "sourceStatus": {
+            "bounty": {"available": True, "error": ""},
+            "activity": {"available": True, "error": ""},
+            "liveInbox": {
+                "available": False,
+                "error": "",
+                "initialized": False,
+                "pendingCount": 0,
+                "processingCount": 0,
+                "quarantineCount": 0,
+                "storedEvents": 0,
+            },
+        },
+        "items": items,
+    }
+
+
+def get_mock_postmortem_draft_payload(kind: str, target_id: str) -> Dict[str, Any]:
+    from ..postmortem import build_bounty_postmortem_draft, build_session_postmortem_draft
+
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind == "bounty":
+        return build_bounty_postmortem_draft({
+            **get_mock_inspect_payload(target_id),
+            "repoId": "deadbeef0001",
+            "repoName": "agent-lens",
+        })
+    if clean_kind == "session":
+        detail = get_mock_session_detail_payload(target_id)
+        if detail is None:
+            raise BountyError("session_not_found", f"Mock session '{target_id}' not found.", status_code=404)
+        return build_session_postmortem_draft(detail)
+    raise BountyError("invalid_postmortem_kind", f"Unsupported postmortem kind {kind!r}; expected 'session' or 'bounty'.", status_code=400)
+
+
+def get_mock_observer_status_payload() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "agents": [
+            {
+                "agent": "pi",
+                "label": "Pi",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.pi/agent/extensions/backread-observer.ts",
+                "displayPath": "~/.pi/agent/extensions/backread-observer.ts",
+                "revision": "absent",
+                "events": ["ui_prompt_start", "ui_prompt_end", "turn_stop"],
+                "notes": "Recommended pilot: native ui_prompt_start / ui_prompt_end waiting intervals without blocking Pi.",
+            },
+            {
+                "agent": "claude",
+                "label": "Claude Code",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.claude/settings.json",
+                "displayPath": "~/.claude/settings.json",
+                "revision": "mock-rev-claude",
+                "events": ["SessionStart", "PermissionRequest", "Notification(permission_prompt)", "PostToolUseFailure", "Stop", "SessionEnd"],
+                "notes": "Async command hooks; omits high-volume PreToolUse by default and emits no tool decisions.",
+            },
+            {
+                "agent": "codex",
+                "label": "Codex",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.codex/hooks.json",
+                "displayPath": "~/.codex/hooks.json",
+                "revision": "mock-rev-codex",
+                "events": ["PermissionRequest", "PostToolUse", "Stop"],
+                "notes": "Codex requires its own hook trust approval before non-managed hooks become active.",
+            },
+        ],
+        "liveInbox": {
+            "initialized": False,
+            "pendingCount": 0,
+            "processingCount": 0,
+            "quarantineCount": 0,
+            "storedEvents": 0,
+            "path": "~/.agent-lens/live_inbox",
+        },
+    }
+
+
+def get_mock_bridge_capabilities_payload() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "zeroPtyOwnership": True,
+        "keystrokeInjection": False,
+        "adapters": {
+            "tmux": {"installed": True, "mirrorSupported": True, "focusSupported": True, "activePaneCount": 1},
+            "terminalApp": {"installed": True, "mirrorSupported": False, "focusSupported": True},
+            "ghostty": {"installed": False, "mirrorSupported": False, "focusSupported": False},
+            "iterm2": {"installed": False, "mirrorSupported": False, "focusSupported": False},
+        },
+        "panes": [
+            {
+                "paneId": "%1",
+                "sessionName": "dev",
+                "windowIndex": "0",
+                "paneIndex": "0",
+                "pid": 12345,
+                "command": "codex",
+                "cwd": "/mock/repo",
+                "title": "codex — /mock/repo",
+            }
+        ],
+    }
+
+
+def get_mock_bridge_snapshot_payload(pane_id: str = "%1") -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "readOnlyMirror": True,
+        "transient": True,
+        "capturedAt": "2026-12-24T20:42:05Z",
+        "pane": {
+            "paneId": pane_id,
+            "sessionName": "dev",
+            "windowIndex": "0",
+            "paneIndex": "0",
+            "pid": 12345,
+            "command": "codex",
+            "cwd": "/mock/repo",
+            "title": "codex — /mock/repo",
+        },
+        "truncated": False,
+        "content": "codex /mock/repo\n• Read-only screen snapshot mirror (zero PTY ownership, no keystroke injection).\n",
     }

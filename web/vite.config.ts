@@ -17,13 +17,16 @@ const webPort =
 
 export default defineConfig({
   plugins: [react()],
+  // A2UI 0.19 traverses Zod 3 child-list metadata. Use the compatibility
+  // entry point shipped with the pinned Zod 4 package across the catalog.
+  resolve: { alias: [{ find: /^zod$/, replacement: "zod/v3" }] },
   server: {
     host: "127.0.0.1",
     port: webPort,
     proxy: {
       "/api": {
         target: apiTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },

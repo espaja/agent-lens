@@ -1487,6 +1487,129 @@ class TestMatterTraceLedgerInvariants(unittest.TestCase):
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old_xdg_cfg
 
+    def test_batched_list_matters_equivalence_linked_sessions_and_v6_index(self) -> None:
+        from unittest import mock
+        from lens_data.matter_ledger import http_api, store as ledger_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            _, _, db_path = http_api._open_store_and_policy(home)
+            st = SqliteLedgerStore(db_path)
+
+            m_active = st.seed_matter("Ship batched matter reads", done_when="Single connection", actor_source="test")
+            st.append_trace(
+                "Record session progress",
+                matter_id=m_active.id,
+                kind="progress",
+                raw_ref="session://sess-active-1",
+                actor_source="test",
+            )
+            st.append_trace(
+                "External ref ignored in linkedSessionIds",
+                matter_id=m_active.id,
+                kind="grounding",
+                raw_ref="https://example.com/spec",
+                actor_source="test",
+            )
+            st.append_trace(
+                "Dead end path",
+                matter_id=m_active.id,
+                kind="dead_end",
+                actor_source="test",
+            )
+            st.append_trace(
+                "Open blocker",
+                matter_id=m_active.id,
+                kind="blocker",
+                actor_source="test",
+            )
+            st.set_copy(m_active.id, "title", m_active.seed_text, en="Ship batched reads", zh="落地批量读取")
+
+            m_conv = st.seed_matter("Follow up conversation matter", actor_source="test")
+            st.append_trace(
+                "Linked conversation",
+                matter_id=m_conv.id,
+                kind="progress",
+                raw_ref="conversation://conv-99",
+                actor_source="test",
+            )
+            st.append_trace("Unassigned inbox note", kind="context", actor_source="test")
+
+            # Verify default _open_store_and_policy keeps keep_open=False and read_snapshot enforces keep_open=True
+            default_st, _, _ = http_api._open_store_and_policy(home)
+            self.assertFalse(default_st._keep_open)
+            with self.assertRaises(ledger_store.LedgerError):
+                with default_st.read_snapshot():
+                    pass
+
+            # Verify v5 -> v6 additive migration and index usage in EXPLAIN QUERY PLAN
+            with sqlite3.connect(str(db_path)) as con:
+                con.execute("DROP INDEX IF EXISTS idx_traces_matter_order;")
+                con.execute("PRAGMA user_version = 5;")
+                con.commit()
+
+            connect_calls = 0
+            select_queries: List[str] = []
+            tx_statements: List[str] = []
+            real_connect = sqlite3.connect
+
+            def _counting_connect(*args, **kwargs):
+                nonlocal connect_calls
+                connect_calls += 1
+                con = real_connect(*args, **kwargs)
+                def _trace(sql: str) -> None:
+                    stripped = sql.strip().upper()
+                    if stripped.startswith("SELECT "):
+                        select_queries.append(stripped)
+                    elif stripped.startswith("BEGIN") or stripped.startswith("COMMIT"):
+                        tx_statements.append(stripped)
+                con.set_trace_callback(_trace)
+                return con
+
+            with mock.patch.object(ledger_store.sqlite3, "connect", side_effect=_counting_connect):
+                # First call performs one-time v5 -> v6 index migration in 1 connection
+                payload_migrated = http_api.list_matters_api_payload(home_dir=home, include_resolved=True)
+                self.assertEqual(connect_calls, 1)
+                self.assertTrue(payload_migrated["ok"])
+
+                # Second (steady-state v6) call uses 1 connection, 1 DEFERRED snapshot, and 4 SELECTs
+                connect_calls = 0
+                select_queries.clear()
+                tx_statements.clear()
+                payload = http_api.list_matters_api_payload(home_dir=home, include_resolved=True)
+
+            self.assertEqual(connect_calls, 1)
+            self.assertTrue(any("BEGIN DEFERRED" in s for s in tx_statements))
+            self.assertEqual(len(select_queries), 4)
+            self.assertEqual(payload, payload_migrated)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["summary"]["unassignedTraceCount"], 1)
+            by_code = {m["code"]: m for m in payload["matters"]}
+            self.assertEqual(by_code[m_active.code]["linkedSessionIds"], ["sess-active-1"])
+            self.assertEqual(by_code[m_active.code]["linkedSessionCount"], 1)
+            self.assertEqual(by_code[m_conv.code]["linkedSessionIds"], ["conv-99"])
+
+            # Verify v6 migration and index plan
+            with sqlite3.connect(str(db_path)) as con:
+                uv = con.execute("PRAGMA user_version;").fetchone()[0]
+                self.assertEqual(uv, 6)
+                plan_rows = con.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM traces WHERE matter_id IN (?, ?) "
+                    "ORDER BY matter_id ASC, COALESCE(occurred_at, created_at) ASC, id ASC",
+                    (m_active.id, m_conv.id),
+                ).fetchall()
+                plan_text = " ".join(str(r[-1]) for r in plan_rows)
+                self.assertIn("idx_traces_matter_order", plan_text)
+                self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan_text)
+
+            # Verify > 500 ID chunking
+            many_ids = [m_active.id] + [f"missing-{i}" for i in range(520)]
+            batched = st.list_traces_by_matters(many_ids)
+            self.assertEqual(len(batched[m_active.id]), 4)
+            self.assertEqual(batched["missing-519"], [])
+            copies_batched = st.read_copies_by_matters(many_ids)
+            self.assertIn(("title", m_active.seed_text), copies_batched[m_active.id])
+
 
 if __name__ == "__main__":
     unittest.main()

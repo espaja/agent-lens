@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hmac
+import ipaddress
 import json
 import mimetypes
 import os
 import pathlib
+import secrets
 import socket
 import sqlite3
 import sys
@@ -54,12 +57,23 @@ from .bounty.policy import load_gate_policy
 from .bounty.visual import capture_visual_diff, resolve_artifact_file
 from .config_scanner import invalidate_config_scanner_cache, scan_global_baseline, scan_workspaces
 from .schema import to_file_url
-from .session_store import SessionStore, cached_run_audit, invalidate_session_store_caches
+from .session_store import SessionStore, cached_run_audit, invalidate_session_store_caches, is_valid_session_id
 from .settings import DEFAULT_SETTINGS, load_settings
 from .skill_manager import SkillManager, invalidate_manage_inventory_cache
 
 _SERVER_CACHE_LOCK = threading.Lock()
 _STATIC_FILE_CACHE: Dict[str, Tuple[int, int, str, bytes]] = {}
+_RECENT_WORK_TTL = 5.0
+_RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], threading.Event] = {}
+_RECENT_WORK_CACHE: Dict[Tuple[Any, ...], Tuple[float, bytes]] = {}
+
+
+def _stat_sig(path: pathlib.Path) -> Tuple[int, int, int]:
+    try:
+        st = os.stat(str(path))
+        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0, 0)
 _POLICY_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], float, Dict[str, Any]]] = {}
 _POLICY_CACHE_TTL_SEC = 5.0
 _MAX_STATIC_CACHE_ENTRIES = 128
@@ -222,9 +236,16 @@ def _resolve_bounty_target_repo(
             if rh not in hash_to_repo:
                 hash_to_repo[rh] = rp
                 ordered_hashes.append(rh)
-        found = BountyLedger(resolve_agent_lens_home(agent_lens_home)).find_bounty_repo_hash(bounty_id, ordered_hashes)
-        if found and found in hash_to_repo:
-            return hash_to_repo[found]
+        found_all = BountyLedger(resolve_agent_lens_home(agent_lens_home)).find_bounty_repo_hashes(bounty_id, ordered_hashes)
+        if len(found_all) > 1:
+            raise BountyError(
+                "ambiguous_bounty_id",
+                f"Bounty '{bounty_id}' exists in multiple repositories; specify repoPath or repoId.",
+                status_code=409,
+                extra={"bountyId": bounty_id, "matchingRepos": [str(hash_to_repo[rh]) for rh in found_all if rh in hash_to_repo]},
+            )
+        if len(found_all) == 1 and found_all[0] in hash_to_repo:
+            return hash_to_repo[found_all[0]]
     return default_eff if default_eff is not None else cached_resolve_repo_root(default_repo)
 
 
@@ -331,6 +352,60 @@ def preview_file(
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "read_failed"}
 
 
+_STRICT_OPTION2_EXACT_PATHS = frozenset({
+    "/api/attention",
+    "/api/postmortem/draft",
+    "/api/observer/status",
+    "/api/observer/install",
+    "/api/observer/uninstall",
+    "/api/observer/consume",
+    "/api/bridge/capabilities",
+    "/api/bridge/snapshot",
+    "/api/bridge/focus",
+    "/api/bounties/inbox/batch",
+})
+
+_SENSITIVE_BOUNTY_SUFFIXES = (
+    "/inspect",
+    "/resume",
+    "/merge",
+    "/purge",
+    "/pause",
+    "/revert",
+    "/request-fix",
+    "/impossible",
+)
+
+
+def _is_strict_option2_path(path: str) -> bool:
+    return path in _STRICT_OPTION2_EXACT_PATHS or (path.startswith("/api/bounties/") and path.endswith("/steer"))
+
+
+def _is_sensitive_bounty_path(path: str) -> bool:
+    if path == "/api/bounties/inbox":
+        return True
+    return path.startswith("/api/bounties/") and any(path.endswith(sfx) for sfx in _SENSITIVE_BOUNTY_SUFFIXES)
+
+
+def _uses_no_cors_strict_policy(path: str) -> bool:
+    return _is_strict_option2_path(path) or _is_sensitive_bounty_path(path)
+
+
+def _is_loopback_peer(client_address: str) -> bool:
+    raw = str(client_address or "").strip()
+    if not raw:
+        return False
+    if raw.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(raw)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            return bool(ip.ipv4_mapped.is_loopback)
+        return bool(ip.is_loopback)
+    except ValueError:
+        return False
+
+
 def _is_localhost_origin(origin: str) -> bool:
     if not origin:
         return True
@@ -345,7 +420,14 @@ def _is_localhost_host(host: str) -> bool:
     if not host:
         return True
     h = host.strip().lower()
-    return not h.startswith("[") and h.split(":", 1)[0] in ("127.0.0.1", "localhost")
+    if not h or h.startswith("[") or "@" in h or any(c.isspace() for c in h):
+        return False
+    parts = h.split(":", 1)
+    if parts[0] not in ("127.0.0.1", "localhost"):
+        return False
+    if len(parts) == 2 and (not parts[1].isdigit() or not (1 <= int(parts[1]) <= 65535)):
+        return False
+    return True
 
 
 def _cors_headers(origin: str) -> Dict[str, str]:
@@ -355,10 +437,69 @@ def _cors_headers(origin: str) -> Dict[str, str]:
     return headers
 
 
-def _json_response(status: int, payload: Dict[str, Any], origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
+def _is_strict_same_local_origin(
+    host: str,
+    origin: str,
+    *,
+    require_origin_for_mutation: bool = False,
+    local_token: str = "",
+    expected_local_token: str = "",
+    sec_fetch_site: str = "",
+) -> bool:
+    if not host or not _is_localhost_host(host):
+        return False
+    sfs = str(sec_fetch_site or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return False
+    if origin:
+        try:
+            p = urlparse(origin)
+        except ValueError:
+            return False
+        if p.scheme != "http" or "@" in p.netloc or (p.path not in ("", "/")) or p.query or p.fragment:
+            return False
+        return p.netloc.lower() == host.strip().lower()
+    if require_origin_for_mutation:
+        return bool(
+            expected_local_token
+            and local_token
+            and hmac.compare_digest(str(local_token), str(expected_local_token))
+        )
+    return True
+
+
+def _json_response_no_cors(status: int, payload: Dict[str, Any]) -> Tuple[int, Dict[str, str], bytes]:
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Vary": "Origin",
+        "Content-Length": str(len(body)),
+    }
+    return int(status), headers, body
+
+
+def _strict_bool(payload: Dict[str, Any], key: str, default: bool) -> bool:
+    if key not in payload:
+        return default
+    val = payload[key]
+    if not isinstance(val, bool):
+        raise BountyError(
+            "invalid_boolean_field",
+            f"Field '{key}' must be a JSON boolean (true or false).",
+            status_code=400,
+        )
+    return val
+
+
+def _json_bytes_response(status: int, body: bytes, origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
     headers = {**_cors_headers(origin), "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Content-Length": str(len(body))}
     return int(status), headers, body
+
+
+def _json_response(status: int, payload: Dict[str, Any], origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _json_bytes_response(status, body, origin=origin)
 
 
 def _bounty_error_response(exc: BountyError, origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
@@ -534,26 +675,81 @@ def _handle_bounty_post(
             return _json_response(HTTPStatus.OK, res, origin=origin)
 
         if path == "/api/bounties/inbox/batch":
+            risk_ack_flag = _strict_bool(payload, "riskAcknowledge", False)
+            persist_ack_flag = _strict_bool(payload, "persistRiskAck", False)
+            sync_flag = _strict_bool(payload, "sync", False)
+            action_str = str(payload.get("action") or "").strip().lower()
+            raw_items = payload.get("items")
+            structured_items = [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
             ids_list = _str_list(payload.get("bountyIds")) or []
+            if action_str != "dismiss" and not structured_items:
+                raise BountyError(
+                    "reviewed_state_required",
+                    "Consequential batch actions require structured items with repoId/repoPath, bountyId, attentionId, expectedRevision, and expectedStatus.",
+                    status_code=400,
+                )
             kw = dict(
-                action=str(payload.get("action") or ""), steering_note=str(payload.get("steeringNote") or ""),
-                risk_acknowledge=bool(payload.get("riskAcknowledge", True)),
-                run_sync=bool(payload.get("sync", False)), agent_lens_home=agent_lens_home,
+                action=str(payload.get("action") or ""),
+                steering_note=str(payload.get("steeringNote") or ""),
+                risk_acknowledge=risk_ack_flag,
+                persist_risk_ack=persist_ack_flag,
+                require_reviewed_state=True,
+                run_sync=sync_flag,
+                agent_lens_home=agent_lens_home,
             )
+            allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
+            repo_by_hash = {compute_repo_hash(rp): rp for rp in allowed_repos}
+
+            if structured_items:
+                grouped_items: Dict[pathlib.Path, List[Dict[str, Any]]] = {}
+                for it in structured_items:
+                    bid = str(it.get("bountyId") or it.get("id") or "").strip()
+                    if not bid:
+                        raise BountyError("missing_bounty_id", "Each batch item must include bountyId.", status_code=400)
+                    it_repo_path = str(it.get("repoPath") or "").strip()
+                    it_repo_id = str(it.get("repoId") or "").strip()
+                    if it_repo_path:
+                        target_rp = _match_allowed_repo(it_repo_path, allowed_repos)
+                    elif it_repo_id:
+                        if it_repo_id not in repo_by_hash:
+                            raise BountyError("repo_not_allowed", f"Unknown repoId '{it_repo_id}'.", status_code=403)
+                        target_rp = repo_by_hash[it_repo_id]
+                    elif raw_post_repo and raw_post_repo.lower() != "all":
+                        target_rp = _collection_repo()
+                    else:
+                        target_rp = _item_repo(bid)
+                    grouped_items.setdefault(target_rp, []).append(it)
+                if len(grouped_items) == 1:
+                    only_rp, gitems = next(iter(grouped_items.items()))
+                    return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(only_rp, items=gitems, **kw))
+                combined = [
+                    res_it
+                    for rp, gitems in grouped_items.items()
+                    for res_it in (resolve_attention_inbox_batch(rp, items=gitems, **kw).get("results") or [])
+                ]
+                succeeded = sum(1 for item in combined if item.get("ok"))
+                return _json_response_no_cors(
+                    HTTPStatus.OK,
+                    {
+                        "ok": succeeded == len(combined), "action": kw["action"], "total": len(combined),
+                        "succeeded": succeeded, "failed": len(combined) - succeeded, "results": combined,
+                    },
+                )
+
             if raw_post_repo and raw_post_repo.lower() != "all":
-                return _json_response(HTTPStatus.OK, resolve_attention_inbox_batch(_collection_repo(), bounty_ids=ids_list, **kw), origin=origin)
+                return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(_collection_repo(), bounty_ids=ids_list, **kw))
             grouped: Dict[pathlib.Path, List[str]] = {}
             for bid in ids_list:
                 grouped.setdefault(_item_repo(bid), []).append(bid)
             if len(grouped) <= 1:
                 only_repo = next(iter(grouped), cached_resolve_repo_root(repo_path))
-                return _json_response(HTTPStatus.OK, resolve_attention_inbox_batch(only_repo, bounty_ids=ids_list, **kw), origin=origin)
+                return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(only_repo, bounty_ids=ids_list, **kw))
             combined = [it for rp, gids in grouped.items() for it in (resolve_attention_inbox_batch(rp, bounty_ids=gids, **kw).get("results") or [])]
             succeeded = sum(1 for item in combined if item.get("ok"))
-            return _json_response(HTTPStatus.OK, {
+            return _json_response_no_cors(HTTPStatus.OK, {
                 "ok": succeeded == len(combined), "action": kw["action"], "total": len(combined),
                 "succeeded": succeeded, "failed": len(combined) - succeeded, "results": combined,
-            }, origin=origin)
+            })
 
         if "/annotations/" in path and path.endswith("/dismiss"):
             raw_id_part, ann_part = path[len("/api/bounties/") : -len("/dismiss")].split("/annotations/", 1)
@@ -567,9 +763,18 @@ def _handle_bounty_post(
         for suffix, fn in simple_ops.items():
             if path.endswith(suffix):
                 bid = _sub_id(path, "/api/bounties/", suffix)
-                return _json_response(HTTPStatus.OK, fn(_item_repo(bid), bid, agent_lens_home=agent_lens_home), origin=origin)
+                res_simple = fn(_item_repo(bid), bid, agent_lens_home=agent_lens_home)
+                if _uses_no_cors_strict_policy(path):
+                    return _json_response_no_cors(HTTPStatus.OK, res_simple)
+                return _json_response(HTTPStatus.OK, res_simple, origin=origin)
 
         if path.endswith("/resume"):
+            if "riskAck" in payload and payload.get("riskAck") is not None:
+                raise BountyError(
+                    "raw_risk_ack_forbidden",
+                    "Raw riskAck overrides are not accepted on /resume; acknowledge a reviewed incident via POST /api/bounties/inbox/batch.",
+                    status_code=400,
+                )
             bid = _sub_id(path, "/api/bounties/", "/resume")
             run_sync = bool(payload.get("sync", False))
             res = resume_bounty(
@@ -578,29 +783,45 @@ def _handle_bounty_post(
                 max_timeout_sec=payload.get("maxTimeoutSec"), steering_note=str(payload.get("steeringNote") or ""),
                 include_open_annotations=bool(payload.get("includeOpenAnnotations", True)),
                 annotation_ids=_str_list(payload.get("annotationIds")),
-                risk_ack=payload.get("riskAck") if isinstance(payload.get("riskAck"), dict) else None,
+                risk_ack=None,
                 isolation_mode=_opt_str(payload.get("isolationMode")),
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
+                expected_revision=_opt_str(payload.get("expectedRevision") or payload.get("revision")),
             )
-            return _json_response(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
 
         if path.endswith("/pause"):
             bid = _sub_id(path, "/api/bounties/", "/pause")
-            return _json_response(HTTPStatus.OK, pause_bounty(_item_repo(bid), bid, reason=str(payload.get("reason") or "Paused by user"), agent_lens_home=agent_lens_home), origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, pause_bounty(_item_repo(bid), bid, reason=str(payload.get("reason") or "Paused by user"), agent_lens_home=agent_lens_home))
 
         if path.endswith("/steer"):
+            if "riskAck" in payload and payload.get("riskAck") is not None:
+                raise BountyError(
+                    "raw_risk_ack_forbidden",
+                    "Raw riskAck overrides are not accepted on /steer; acknowledge a reviewed incident via POST /api/bounties/inbox/batch.",
+                    status_code=400,
+                )
             bid = _sub_id(path, "/api/bounties/", "/steer")
-            run_sync = bool(payload.get("sync", False))
-            auto_resume = bool(payload.get("autoResume", True))
+            run_sync = _strict_bool(payload, "sync", False)
+            auto_resume = _strict_bool(payload, "autoResume", True)
+            interrupt_if_running = _strict_bool(payload, "interruptIfRunning", False)
+            raw_cp_id = payload.get("expectedCheckpointId")
+            exp_cp_id: Optional[int] = None
+            if raw_cp_id is not None:
+                if isinstance(raw_cp_id, bool) or not isinstance(raw_cp_id, int) or raw_cp_id < 1:
+                    raise BountyError("invalid_checkpoint_id", "expectedCheckpointId must be a positive integer.", status_code=400)
+                exp_cp_id = raw_cp_id
             res = steer_bounty(
                 _item_repo(bid), bid, steering_note=str(payload.get("steeringNote") or ""),
-                auto_resume=auto_resume, interrupt_if_running=bool(payload.get("interruptIfRunning", False)),
+                auto_resume=auto_resume, interrupt_if_running=interrupt_if_running,
                 execution_backend=str(payload.get("executionBackend") or "auto"),
                 annotation_ids=_str_list(payload.get("annotationIds")),
-                risk_ack=payload.get("riskAck") if isinstance(payload.get("riskAck"), dict) else None,
+                risk_ack=None,
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
+                expected_checkpoint_id=exp_cp_id,
+                expected_revision=_opt_str(payload.get("expectedRevision") or payload.get("revision")),
             )
-            return _json_response(HTTPStatus.OK if (run_sync or not auto_resume) else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if (run_sync or not auto_resume) else HTTPStatus.ACCEPTED, res)
 
         if path.endswith("/request-fix"):
             bid = _sub_id(path, "/api/bounties/", "/request-fix")
@@ -611,7 +832,7 @@ def _handle_bounty_post(
                 execution_backend=str(payload.get("executionBackend") or "auto"),
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
-            return _json_response(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
 
         if path.endswith("/replay"):
             bid = _sub_id(path, "/api/bounties/", "/replay")
@@ -643,10 +864,12 @@ def _handle_bounty_post(
         if path.endswith("/impossible"):
             bid = _sub_id(path, "/api/bounties/", "/impossible")
             res = archive_impossible_bounty(_item_repo(bid), bid, cleanup_worktree=bool(payload.get("cleanupWorktree", True)), agent_lens_home=agent_lens_home)
-            return _json_response(HTTPStatus.OK, res, origin=origin)
+            return _json_response_no_cors(HTTPStatus.OK, res)
 
         return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
     except BountyError as exc:
+        if _uses_no_cors_strict_policy(path):
+            return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         return _bounty_error_response(exc, origin=origin)
     finally:
         if is_mutating:
@@ -744,10 +967,10 @@ def _handle_bounty_get(
         if path == "/api/bounties/inbox":
             if mock_only:
                 from .bounty.mock_fixtures import get_mock_inbox_payload
-                return _json_response(HTTPStatus.OK, get_mock_inbox_payload(req_mock_state or "ready_race"), origin=origin)
+                return _json_response_no_cors(HTTPStatus.OK, get_mock_inbox_payload(req_mock_state or "ready_race"))
             if req_repo.lower() == "all":
-                return _json_response(HTTPStatus.OK, get_multi_repo_attention_inbox(_resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home), agent_lens_home=agent_lens_home), origin=origin)
-            return _json_response(HTTPStatus.OK, get_attention_inbox(_repo_or_default(), agent_lens_home=agent_lens_home), origin=origin)  # type: ignore[arg-type]
+                return _json_response_no_cors(HTTPStatus.OK, get_multi_repo_attention_inbox(_resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home), agent_lens_home=agent_lens_home))
+            return _json_response_no_cors(HTTPStatus.OK, get_attention_inbox(_repo_or_default(), agent_lens_home=agent_lens_home))  # type: ignore[arg-type]
 
         if path.startswith("/api/bounties/dag/"):
             dag_id = _sub_id(path, "/api/bounties/dag/")
@@ -795,9 +1018,11 @@ def _handle_bounty_get(
             bid = _sub_id(path, "/api/bounties/", "/inspect")
             if mock_only:
                 from .bounty.mock_fixtures import get_mock_inspect_payload
-                return _json_response(HTTPStatus.OK, get_mock_inspect_payload(bid, req_mock_state or None), origin=origin)
-            return _json_response(HTTPStatus.OK, inspect_bounty(_item_repo(bid), bid, agent_lens_home=agent_lens_home), origin=origin)
+                return _json_response_no_cors(HTTPStatus.OK, get_mock_inspect_payload(bid, req_mock_state or None))
+            return _json_response_no_cors(HTTPStatus.OK, inspect_bounty(_item_repo(bid), bid, agent_lens_home=agent_lens_home))
     except BountyError as exc:
+        if _uses_no_cors_strict_policy(path):
+            return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         return _bounty_error_response(exc, origin=origin)
     return None
 
@@ -808,26 +1033,57 @@ def dispatch_request(
     body: bytes = b"", skill_manager: Optional[SkillManager] = None,
     body_too_large: bool = False, repo_path: Optional[pathlib.Path] = None,
     mock_only: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
+    client_address: str = "127.0.0.1", local_token: str = "",
+    expected_local_token: str = "", sec_fetch_site: str = "",
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Pure in-process HTTP router used by LensRequestHandler and hermetic tests."""
-    verb = method.upper()
-    if verb == "OPTIONS":
-        return int(HTTPStatus.NO_CONTENT), {**_cors_headers(origin), "Content-Length": "0"}, b""
+    if not _is_loopback_peer(client_address):
+        return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "non_loopback_client_forbidden"})
 
+    verb = method.upper()
     parsed = urlparse(raw_path)
     path, query = parsed.path, parse_qs(parsed.query)
+    is_strict_opt2 = _is_strict_option2_path(path)
+    is_sensitive_bounty = _is_sensitive_bounty_path(path)
+    is_no_cors_route = is_strict_opt2 or is_sensitive_bounty
+
+    if verb == "OPTIONS":
+        if is_no_cors_route:
+            if not _is_strict_same_local_origin(host, origin, sec_fetch_site=sec_fetch_site):
+                return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "strict_local_origin_required"})
+            return int(HTTPStatus.NO_CONTENT), {"Vary": "Origin", "Content-Length": "0"}, b""
+        return int(HTTPStatus.NO_CONTENT), {**_cors_headers(origin), "Content-Length": "0"}, b""
+
+    if is_strict_opt2 or (
+        is_sensitive_bounty
+        and (bool(host) or bool(origin) or bool(sec_fetch_site) or bool(expected_local_token))
+    ):
+        if not _is_strict_same_local_origin(
+            host,
+            origin,
+            require_origin_for_mutation=(verb == "POST"),
+            local_token=local_token,
+            expected_local_token=expected_local_token,
+            sec_fetch_site=sec_fetch_site,
+        ):
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "strict_local_origin_required"})
 
     if verb == "POST":
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
+            if is_no_cors_route:
+                return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "csrf_origin_forbidden"})
             return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "csrf_origin_forbidden"}, origin=origin)
         max_bytes = MAX_INSPECT_POST_BODY_BYTES if path == "/api/skills/inspect" else MAX_POST_BODY_BYTES
         if body_too_large or len(body) > max_bytes:
-            return _json_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "request_body_too_large"}, origin=origin)
+            resp_fn = _json_response_no_cors if is_no_cors_route else (lambda s, p: _json_response(s, p, origin=origin))
+            return resp_fn(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "request_body_too_large"})
         try:
             payload = json.loads(body.decode("utf-8")) if body else {}
             if not isinstance(payload, dict):
                 raise ValueError("JSON object expected")
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            if is_no_cors_route:
+                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"})
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"}, origin=origin)
 
         if mock_only and path == "/api/bounties/bundle/preflight":
@@ -878,10 +1134,54 @@ def dispatch_request(
                 msg_err = getattr(exc, "message", str(exc))
                 return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": code_err, "message": msg_err}, origin=origin)
         if mock_only and path.startswith("/api/"):
+            if is_no_cors_route:
+                return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."})
             return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."}, origin=origin)
         if path == "/api/conversations/sync":
             from .session_archive import sync_archive
             return _json_response(HTTPStatus.OK, sync_archive(store.home_dir), origin=origin)
+        if path in ("/api/observer/install", "/api/observer/uninstall", "/api/observer/consume"):
+            if path == "/api/observer/consume":
+                from .live_inbox import consume_live_inbox
+                res_consume = consume_live_inbox(agent_lens_home=agent_lens_home)
+                return _json_response_no_cors(HTTPStatus.OK if res_consume.get("ok") else HTTPStatus.CONFLICT, res_consume)
+            from .observer_config import plan_or_apply_observer_install, uninstall_observer
+            cfg = load_settings(home_dir=store.home_dir)
+            try:
+                confirmed_flag = _strict_bool(payload, "confirmed", False)
+                dry_run_flag = _strict_bool(payload, "dryRun", True) if path == "/api/observer/install" else False
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message})
+            if path == "/api/observer/install":
+                st, res_obj = plan_or_apply_observer_install(
+                    str(payload.get("agent") or ""),
+                    home_dir=store.home_dir,
+                    backup_root=cfg.backup_root,
+                    agent_lens_home=agent_lens_home,
+                    dry_run=dry_run_flag,
+                    confirmed=confirmed_flag,
+                    expected_revision=_opt_str(payload.get("revision") or payload.get("expectedRevision")),
+                )
+            else:
+                st, res_obj = uninstall_observer(
+                    str(payload.get("agent") or ""),
+                    home_dir=store.home_dir,
+                    backup_root=cfg.backup_root,
+                    agent_lens_home=agent_lens_home,
+                    confirmed=confirmed_flag,
+                    expected_revision=_opt_str(payload.get("revision") or payload.get("expectedRevision")),
+                )
+            if st == 200 and not dry_run_flag:
+                _invalidate_manage_post_caches()
+            return _json_response_no_cors(st, res_obj)
+        if path == "/api/bridge/focus":
+            from .bridge import focus_host_terminal
+            st, res_obj = focus_host_terminal(
+                adapter=str(payload.get("adapter") or "auto"),
+                pane_id=str(payload.get("paneId") or ""),
+                cwd=str(payload.get("cwd") or ""),
+            )
+            return _json_response_no_cors(st, res_obj)
         if path == "/api/matters" or path.startswith("/api/matters/"):
             from .matter_ledger.http_api import handle_matters_post_api
             st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
@@ -895,19 +1195,81 @@ def dispatch_request(
 
     req_mock_state = _q1(query, "mockState").strip()
     if req_mock_state and not mock_only and path.startswith("/api/"):
+        if is_no_cors_route:
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."})
         return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."}, origin=origin)
 
     if path == "/api/health":
         return _json_response(HTTPStatus.OK, {"ok": True, "status": "ok", "mockOnly": True} if mock_only else store.get_health(), origin=origin)
 
-    if path == "/api/recent-work":
+    if path in ("/api/recent-work", "/api/recent-work/session"):
         if mock_only:
             return _json_response(HTTPStatus.NOT_FOUND, {"error": "offline_only"}, origin=origin)
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
             return _json_response(HTTPStatus.FORBIDDEN, {"error": "local_only"})
-        from .recent_work import load
+        from .reading_context import conversation, overview
         try:
-            return _json_response(HTTPStatus.OK, load(store.home_dir), origin=origin)
+            if path.endswith("/session"):
+                if not host or (origin and urlparse(origin).netloc.lower() != host.lower()):
+                    return _json_response(HTTPStatus.FORBIDDEN, {"error": "local_only"})
+                result = conversation(store.home_dir, revision=_q1(query, "revision"), token=_q1(query, "ref"),
+                                      sid=_q1(query, "id"), turn=int(_q1(query, "turn")))
+                return _json_response(HTTPStatus.OK, result, origin=origin)
+            else:
+                from . import recent_work as rw_mod
+                from .session_archive import archive_path as rw_archive_path
+
+                view_mode = _q1(query, "view")
+                plan_p = rw_mod.plan_path(store.home_dir)
+                cache_key = (
+                    id(store),
+                    str(store.home_dir),
+                    view_mode,
+                    _stat_sig(plan_p),
+                    _stat_sig(plan_p.with_name("recent-work.a2ui.json")),
+                    _stat_sig(rw_archive_path(store.home_dir)),
+                )
+                now_rw = time.monotonic()
+                cached_body: Optional[bytes] = None
+                is_owner = False
+                wait_ev: Optional[threading.Event] = None
+                with _SERVER_CACHE_LOCK:
+                    hit_rw = _RECENT_WORK_CACHE.get(cache_key)
+                    if hit_rw is not None and (now_rw - hit_rw[0]) < _RECENT_WORK_TTL:
+                        cached_body = hit_rw[1]
+                    else:
+                        wait_ev = _RECENT_WORK_INFLIGHT.get(cache_key)
+                        if wait_ev is None:
+                            wait_ev = threading.Event()
+                            _RECENT_WORK_INFLIGHT[cache_key] = wait_ev
+                            is_owner = True
+                if cached_body is not None:
+                    return _json_bytes_response(HTTPStatus.OK, cached_body, origin=origin)
+                if not is_owner and wait_ev is not None:
+                    wait_ev.wait(timeout=8.0)
+                    with _SERVER_CACHE_LOCK:
+                        hit_rw = _RECENT_WORK_CACHE.get(cache_key)
+                        if hit_rw is not None and (time.monotonic() - hit_rw[0]) < _RECENT_WORK_TTL:
+                            return _json_bytes_response(HTTPStatus.OK, hit_rw[1], origin=origin)
+                try:
+                    result = overview(store.home_dir)
+                    if view_mode == "reading":
+                        # Only the source page needs transcript bodies.
+                        for row in result["evidence"].values():
+                            row.pop("question", None)
+                            row.pop("answer", None)
+                    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    with _SERVER_CACHE_LOCK:
+                        if len(_RECENT_WORK_CACHE) > 16:
+                            _RECENT_WORK_CACHE.clear()
+                        _RECENT_WORK_CACHE[cache_key] = (time.monotonic(), encoded)
+                    return _json_bytes_response(HTTPStatus.OK, encoded, origin=origin)
+                finally:
+                    if is_owner:
+                        with _SERVER_CACHE_LOCK:
+                            done_rw = _RECENT_WORK_INFLIGHT.pop(cache_key, None)
+                        if done_rw is not None:
+                            done_rw.set()
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             return _json_response(HTTPStatus.CONFLICT, {"error": "recent_work_unavailable"}, origin=origin)
 
@@ -924,7 +1286,18 @@ def dispatch_request(
             return _json_response(HTTPStatus.CONFLICT, {"error": "invalid_replay"}, origin=origin)
         return _json_response(HTTPStatus.OK, {"replay": replay}, origin=origin)
 
-    if path == "/api/conversations" and not mock_only:
+    if path == "/api/conversations":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_conversations_payload
+            result = get_mock_conversations_payload(
+                query=_q1(query, "q"),
+                app=_q1(query, "app"),
+                system=_q1(query, "system") == "1",
+                offset=_int_or(_q1(query, "offset"), 0) or 0,
+                sid=_q1(query, "id"),
+                turn=_int_or(_q1(query, "turn"), 1) or 1,
+            )
+            return _json_response(HTTPStatus.OK, result, origin=origin)
         from .session_archive import browse
         result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
                         system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
@@ -979,6 +1352,79 @@ def dispatch_request(
     if path == "/api/activity" and not mock_only:
         from .activity import recent_sessions
         return _json_response(HTTPStatus.OK, recent_sessions(store), origin=origin)
+
+    if path == "/api/attention":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_attention_payload
+            try:
+                return _json_response_no_cors(HTTPStatus.OK, get_mock_attention_payload(req_mock_state or "ready_race"))
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+        from .attention import build_attention_projection
+        allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
+        return _json_response_no_cors(
+            HTTPStatus.OK,
+            build_attention_projection(store, allowed_repos=allowed_repos, agent_lens_home=agent_lens_home),
+        )
+
+    if path == "/api/postmortem/draft":
+        kind = _q1(query, "kind", "session").strip().lower()
+        target_id = _q1(query, "id").strip()
+        if not target_id:
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_id"})
+        if kind not in ("session", "bounty"):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_postmortem_kind"})
+        if kind == "session" and not is_valid_session_id(target_id):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"})
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_postmortem_draft_payload
+            try:
+                return _json_response_no_cors(HTTPStatus.OK, get_mock_postmortem_draft_payload(kind, target_id))
+            except BountyError as exc:
+                return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+        from .postmortem import build_bounty_postmortem_draft, build_session_postmortem_draft
+        if kind == "bounty":
+            from .bounty.attention_read import read_bounty_postmortem_source
+            allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
+            st_pm, pm_src, pm_err = read_bounty_postmortem_source(
+                allowed_repos,
+                target_id,
+                raw_repo=_q1(query, "repo").strip(),
+                agent_lens_home=agent_lens_home,
+            )
+            if st_pm != 200 or pm_src is None:
+                return _json_response_no_cors(st_pm, {"ok": False, "error": pm_err or "bounty_not_found"})
+            return _json_response_no_cors(HTTPStatus.OK, build_bounty_postmortem_draft(pm_src))
+        detail = store.get_session_detail(target_id, repo_path=repo_path, agent_lens_home=agent_lens_home, _no_copy=True)
+        if detail is None:
+            return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
+        return _json_response_no_cors(HTTPStatus.OK, build_session_postmortem_draft(detail))
+
+    if path == "/api/observer/status":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_observer_status_payload
+            return _json_response_no_cors(HTTPStatus.OK, get_mock_observer_status_payload())
+        from .observer_config import get_observer_status
+        return _json_response_no_cors(HTTPStatus.OK, get_observer_status(store.home_dir, agent_lens_home=agent_lens_home))
+
+    if path == "/api/bridge/capabilities":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_bridge_capabilities_payload
+            return _json_response_no_cors(HTTPStatus.OK, get_mock_bridge_capabilities_payload())
+        from .bridge import probe_bridge_capabilities
+        return _json_response_no_cors(HTTPStatus.OK, probe_bridge_capabilities(include_panes=_q1(query, "panes", "1") != "0"))
+
+    if path == "/api/bridge/snapshot":
+        if mock_only:
+            from .bounty.mock_fixtures import get_mock_bridge_snapshot_payload
+            return _json_response_no_cors(HTTPStatus.OK, get_mock_bridge_snapshot_payload(_q1(query, "paneId") or "%1"))
+        from .bridge import capture_tmux_snapshot
+        st, body_obj = capture_tmux_snapshot(
+            pane_id=_q1(query, "paneId").strip(),
+            cwd=_q1(query, "cwd").strip(),
+            lines=_int_or(_q1(query, "lines"), 80) or 80,
+        )
+        return _json_response_no_cors(st, body_obj)
 
     if path == "/api/snapshot":
         raw_limit = _q1(query, "limit")
@@ -1044,7 +1490,7 @@ def dispatch_request(
 
     if path.startswith("/api/sessions/"):
         sid = _sub_id(path, "/api/sessions/")
-        if not sid or "/" in sid:
+        if not is_valid_session_id(sid):
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"}, origin=origin)
         if mock_only:
             from .bounty.mock_fixtures import get_mock_session_detail_payload
@@ -1084,6 +1530,7 @@ class LensHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.store, self.static_dir, self.skill_manager = store, static_dir, skill_manager
         self.repo_path, self.mock_only, self.agent_lens_home = repo_path, mock_only, agent_lens_home
+        self.local_client_token = os.environ.get("BACKREAD_LOCAL_TOKEN", "").strip() or secrets.token_hex(24)
         super().__init__(server_address, LensRequestHandler)
 
 
@@ -1104,11 +1551,16 @@ class LensRequestHandler(BaseHTTPRequestHandler):
             super().log_message(format, *args)
 
     def _write_dispatched(self, method: str, body: bytes = b"", body_too_large: bool = False) -> None:
+        client_ip = str(self.client_address[0]) if self.client_address else ""
         status, headers, resp_body = dispatch_request(
             method=method, raw_path=self.path, store=self.server.store, static_dir=self.server.static_dir,
             origin=self.headers.get("Origin") or "", host=self.headers.get("Host") or "", body=body,
             skill_manager=self.server.skill_manager, body_too_large=body_too_large,
             repo_path=self.server.repo_path, mock_only=self.server.mock_only, agent_lens_home=self.server.agent_lens_home,
+            client_address=client_ip,
+            local_token=self.headers.get("X-Backread-Local-Token") or "",
+            expected_local_token=getattr(self.server, "local_client_token", ""),
+            sec_fetch_site=self.headers.get("Sec-Fetch-Site") or "",
         )
         self.send_response(status)
         for k, v in headers.items():
@@ -1148,6 +1600,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo", default=None)
     ap.add_argument("--mock-only", action="store_true", default=False)
     ap.add_argument("--reload", action="store_true", default=False)
+    ap.add_argument("--open-chrome", action="store_true", help="Open this server in Chrome on macOS")
     ap.add_argument("--agent-lens-home", default=None)
     ap.add_argument("--static-dir", default=str(DEFAULT_STATIC_DIR))
     ap.add_argument("--home", default=None)
@@ -1196,6 +1649,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if static_p and static_p.is_dir():
         print(f"[backread] serving static UI from {static_p}", flush=True)
 
+    if args.open_chrome and actual_host == "127.0.0.1" and sys.platform == "darwin":
+        import subprocess
+        url = f"http://127.0.0.1:{actual_port}/?lang=zh-CN"
+        # Only open the port this process owns, after a successful bind.
+        try:
+            subprocess.run(["/usr/bin/open", "-a", "Google Chrome", url], check=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            print(f"[backread] Open {url} in your browser.", flush=True)
     reload_triggered = [False]
     if args.reload and argv is None:
         pkg_dir = pathlib.Path(__file__).resolve().parent

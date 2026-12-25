@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -36,7 +37,8 @@ _LOG = logging.getLogger(__name__)
 _EXT_LOCK = threading.Lock()
 _CLAUDE_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
 _PI_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
-_CODEX_SUMMARY_MAP_CACHE: Tuple[int, Dict[str, pathlib.Path]] = (0, {})
+_CODEX_SUMMARY_MAP_CACHE: Tuple[str, int, Dict[str, pathlib.Path]] = ("", 0, {})
+_CODEX_ROLLOUT_TS_PREFIX_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$")
 _MAX_CLAUDE_CACHE = 512
 _MAX_PI_CACHE = 512
 
@@ -108,15 +110,37 @@ def _match_cwd_to_workspace(
     return None, "unassigned", "Unbound workspace"
 
 
+_SAFE_EXT_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,180}$")
+
+
+def _is_safe_ext_id(raw: str) -> bool:
+    s = (raw or "").strip()
+    return bool(s and _SAFE_EXT_ID_RE.fullmatch(s) and ".." not in s and not s.startswith("."))
+
+
+def _is_contained_path(candidate: pathlib.Path, root: pathlib.Path) -> bool:
+    try:
+        r_real = os.path.realpath(str(root)).rstrip(os.sep)
+        c_real = os.path.realpath(str(candidate)).rstrip(os.sep)
+        return c_real.startswith(r_real + os.sep)
+    except OSError:
+        return False
+
+
 def _normalize_external_query_id(raw_id: str) -> Tuple[str, str]:
     s = (raw_id or "").strip()
+    if not _is_safe_ext_id(s):
+        return "", ""
     low = s.lower()
     if low.startswith("codex:"):
-        return "codex", s[6:].strip()
+        rest = s[6:].strip()
+        return ("codex", rest) if _is_safe_ext_id(rest) else ("", "")
     if low.startswith("claude:"):
-        return "claude", s[7:].strip()
+        rest = s[7:].strip()
+        return ("claude", rest) if _is_safe_ext_id(rest) else ("", "")
     if low.startswith("pi:"):
-        return "pi", s[3:].strip()
+        rest = s[3:].strip()
+        return ("pi", rest) if _is_safe_ext_id(rest) else ("", "")
     return "", s
 
 
@@ -130,9 +154,10 @@ def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pat
     except OSError:
         return {}
 
+    codex_key = os.path.realpath(str(codex_dir))
     with _EXT_LOCK:
-        if _CODEX_SUMMARY_MAP_CACHE[0] == dir_mtime and _CODEX_SUMMARY_MAP_CACHE[1]:
-            return dict(_CODEX_SUMMARY_MAP_CACHE[1])
+        if _CODEX_SUMMARY_MAP_CACHE[0] == codex_key and _CODEX_SUMMARY_MAP_CACHE[1] == dir_mtime and _CODEX_SUMMARY_MAP_CACHE[2]:
+            return dict(_CODEX_SUMMARY_MAP_CACHE[2])
 
     mapping: Dict[str, pathlib.Path] = {}
     try:
@@ -140,6 +165,8 @@ def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pat
     except OSError:
         entries = []
     for md_p in entries:
+        if not _is_contained_path(md_p, sum_dir):
+            continue
         try:
             with md_p.open("r", encoding="utf-8", errors="ignore") as fh:
                 for _ in range(8):
@@ -155,7 +182,7 @@ def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pat
             _LOG.debug("Ignored rollout summary read error: %s", exc)
 
     with _EXT_LOCK:
-        _CODEX_SUMMARY_MAP_CACHE = (dir_mtime, dict(mapping))
+        _CODEX_SUMMARY_MAP_CACHE = (codex_key, dir_mtime, dict(mapping))
     return mapping
 
 
@@ -223,17 +250,21 @@ def _scan_codex_summaries(
                 )
                 for r in con.execute(sql, (*params, max(10, limit))).fetchall():
                     if source_paths is not None and r[6]:
-                        source_paths[f"codex:{r[0]}"] = pathlib.Path(r[6])
+                        rp_cand = pathlib.Path(r[6])
+                        if _is_contained_path(rp_cand, codex_dir):
+                            source_paths[f"codex:{r[0]}"] = rp_cand
                     rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
 
-                if target_thread_id and not any(target_thread_id in r[0] for r in rows):
+                if target_thread_id and _is_safe_ext_id(target_thread_id) and not any(r[0] == target_thread_id for r in rows):
                     t_sql = (
                         f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
-                        f"FROM threads WHERE lower(id) LIKE ? LIMIT 5"
+                        f"FROM threads WHERE id = ? LIMIT 1"
                     )
-                    for r in con.execute(t_sql, (f"%{target_thread_id.lower()}%",)).fetchall():
+                    for r in con.execute(t_sql, (target_thread_id,)).fetchall():
                         if source_paths is not None and r[6]:
-                            source_paths[f"codex:{r[0]}"] = pathlib.Path(r[6])
+                            rp_cand = pathlib.Path(r[6])
+                            if _is_contained_path(rp_cand, codex_dir):
+                                source_paths[f"codex:{r[0]}"] = rp_cand
                         rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
         except (sqlite3.Error, OSError) as exc:
             _LOG.debug("Codex state sqlite scan fallback: %s", exc)
@@ -261,11 +292,11 @@ def _scan_codex_summaries(
                     if not tid or tname == "Guardian review":
                         continue
                     if keyword_filter and keyword_filter.lower() not in f"{tid} {tname}".lower():
-                        if not (target_thread_id and target_thread_id.lower() in tid.lower()):
+                        if not (target_thread_id and tid == target_thread_id):
                             continue
                     ut = parse_iso_timestamp(str(obj.get("updated_at") or "")) or 0.0
                     rows.append((tid, ut, "", tname, "Codex", ""))
-                    if len(rows) >= limit and (not target_thread_id or any(target_thread_id.lower() in x[0].lower() for x in rows)):
+                    if len(rows) >= limit and (not target_thread_id or any(x[0] == target_thread_id for x in rows)):
                         break
         except OSError as exc:
             _LOG.debug("Codex session_index fallback error: %s", exc)
@@ -1047,6 +1078,8 @@ def _load_codex_detail(
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
 ) -> Optional[Dict[str, Any]]:
+    if not _is_safe_ext_id(tid):
+        return None
     codex_dir = home_dir / ".codex"
     try:
         if not codex_dir.is_dir():
@@ -1064,21 +1097,20 @@ def _load_codex_detail(
     resolved_tid = tid
 
     db_path = _find_codex_state_db(codex_dir)
-    if db_path is not None:
+    if db_path is not None and _is_contained_path(db_path, codex_dir):
         con: Optional[sqlite3.Connection] = None
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
             cols = [str(r[1]) for r in con.execute("PRAGMA table_info(threads)").fetchall()]
             row = con.execute("SELECT * FROM threads WHERE id = ? LIMIT 1", (tid,)).fetchone()
-            if row is None:
-                row = con.execute(
-                    "SELECT * FROM threads WHERE lower(id) LIKE ? ORDER BY updated_at DESC LIMIT 1",
-                    (f"%{tid.lower()}%",),
-                ).fetchone()
             if row is not None:
                 rec = dict(zip(cols, row))
                 resolved_tid = str(rec.get("id") or tid)
-                rollout_path_str = str(rec.get("rollout_path") or "")
+                cand_rollout = str(rec.get("rollout_path") or "").strip()
+                if cand_rollout:
+                    cand_p = pathlib.Path(cand_rollout)
+                    if _is_contained_path(cand_p, codex_dir):
+                        rollout_path_str = cand_rollout
                 cwd = str(rec.get("cwd") or "")
                 title = str(rec.get("name") or rec.get("title") or rec.get("first_user_message") or "").strip()
                 first_user_msg = str(rec.get("first_user_message") or "").strip()
@@ -1100,23 +1132,33 @@ def _load_codex_detail(
         for base_sub in ("sessions", "archived_sessions"):
             sdir = codex_dir / base_sub
             try:
-                if sdir.is_dir():
-                    hits = list(sdir.rglob(f"*{resolved_tid}*"))
-                    if hits:
-                        resolved_hit = str(hits[0])
+                if not sdir.is_dir():
+                    continue
+                for cand in sdir.rglob("*.jsonl*"):
+                    if not _is_contained_path(cand, sdir):
+                        continue
+                    cname = cand.name
+                    base_stem = cname[:-10] if cname.endswith(".jsonl.zst") else (cname[:-6] if cname.endswith(".jsonl") else "")
+                    if not base_stem:
+                        continue
+                    if base_stem == resolved_tid or (
+                        (m_ts := _CODEX_ROLLOUT_TS_PREFIX_RE.match(base_stem)) is not None and m_ts.group(1) == resolved_tid
+                    ):
+                        resolved_hit = str(cand)
                         rollout_path_str = resolved_hit[:-4] if resolved_hit.endswith(".zst") else resolved_hit
                         break
+                if rollout_path_str:
+                    break
             except OSError:
                 continue
 
+    if rollout_path_str and not _is_contained_path(pathlib.Path(rollout_path_str), codex_dir):
+        rollout_path_str = ""
+
     sum_map = _build_codex_rollout_summary_index(codex_dir)
     sum_md = sum_map.get(resolved_tid)
-    if sum_md is None:
-        for k_id, k_path in sum_map.items():
-            if resolved_tid.lower() in k_id.lower():
-                resolved_tid = k_id
-                sum_md = k_path
-                break
+    if sum_md is not None and not _is_contained_path(sum_md, codex_dir):
+        sum_md = None
 
     if not rollout_path_str and sum_md is None and not title:
         return None
@@ -1391,13 +1433,16 @@ def _load_claude_detail(
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
 ) -> Optional[Dict[str, Any]]:
+    if not _is_safe_ext_id(sid):
+        return None
     proj_root = home_dir / ".claude" / "projects"
     try:
         if not proj_root.is_dir():
             return None
-        matches = list(proj_root.glob(f"*/{sid}.jsonl"))
+        all_files = [p for p in proj_root.glob("*/*.jsonl") if _is_contained_path(p, proj_root)]
+        matches = [p for p in all_files if p.stem == sid]
         if not matches:
-            matches = [p for p in proj_root.glob("*/*.jsonl") if sid.lower() in p.stem.lower()]
+            matches = [p for p in all_files if p.stem.lower() == sid.lower()]
     except OSError:
         return None
     if not matches:
@@ -1558,14 +1603,17 @@ def _load_pi_detail(
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
 ) -> Optional[Dict[str, Any]]:
+    if not _is_safe_ext_id(sid):
+        return None
     pi_root = home_dir / ".pi" / "agent" / "sessions"
     try:
         if not pi_root.is_dir():
             return None
+        all_files = [p for p in pi_root.glob("*/*.jsonl") if _is_contained_path(p, pi_root)]
         matches = [
             p
-            for p in pi_root.glob("*/*.jsonl")
-            if sid.lower() == _extract_pi_sid_from_filename(p).lower() or sid.lower() in p.stem.lower()
+            for p in all_files
+            if sid.lower() == _extract_pi_sid_from_filename(p).lower() or sid.lower() == p.stem.lower()
         ]
     except OSError:
         return None
@@ -1573,9 +1621,9 @@ def _load_pi_detail(
     if not matches:
         # Fallback: scan line 0 session IDs when filename uses a different slug
         try:
-            for cand_p in pi_root.glob("*/*.jsonl"):
+            for cand_p in all_files:
                 meta = _inspect_pi_jsonl_head(cand_p)
-                if meta and sid.lower() in str(meta.get("sid") or "").lower():
+                if meta and sid.lower() == str(meta.get("sid") or "").lower():
                     matches.append(cand_p)
         except OSError:
             return None

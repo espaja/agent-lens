@@ -1,3 +1,5 @@
+import type { CommandRisk } from "./attention";
+
 export type OriginKind = "official" | "external" | "custom";
 export type TriggerKind = "invoked" | "auto_injected" | "dormant";
 export type ManageAgentId = "antigravity" | "claude" | "codex";
@@ -65,7 +67,7 @@ export interface SessionTurn { id: string; turnIndex: number; timestamp: string;
 export interface RosterMember { id: string; handle: string; role: string; model: string; status: string; stepCount: number; sleeping: boolean; isVerifier: boolean; conversationId: string; brief: string; detail: string; }
 export interface BoardPost { id: string; actor: string; target: string; stepTag: string; timestamp: string; summary: string; detail: string; }
 export interface ArtifactRef { id: string; title: string; subtitle: string; path: string; preview: string; fileUrl: string; }
-export interface CardiogramSpike { binIndex: number; barIndices: number[]; label: string; cmd: string; cmdRecorded?: boolean; exitCode: number | null; summary: string; stderrExcerpt?: string; category?: DiagnosticCategory; turnIndex: number; stepIndex: number; }
+export interface CardiogramSpike { binIndex: number; barIndices: number[]; label: string; cmd: string; cmdRecorded?: boolean; commandRisk?: CommandRisk | null; exitCode: number | null; summary: string; stderrExcerpt?: string; category?: DiagnosticCategory; turnIndex: number; stepIndex: number; }
 export interface CardiogramSlice { binIndex: number; turnIndex: number | null; stepIndex: number | null; stepRange?: string; category: DiagnosticCategory; summary: string; cmd?: string; cmdRecorded?: boolean; exitCode?: number | null; stderrExcerpt?: string; toolNames?: string[]; durationSec?: number | null; }
 export interface CardiogramLane { trackLabel: string; handle: string; role: string; segments: number[]; }
 export interface CardiogramData { bars: number[]; orangeBins: number[]; spikes: CardiogramSpike[]; slices?: CardiogramSlice[]; swimlanes: CardiogramLane[]; overflowTracks: number; liveTailStart: number | null; sampleCount: number; }
@@ -81,7 +83,7 @@ export interface WorkspaceAccessItem { id: string; label: string; relPath: strin
 export interface SessionWorkspaceAccess { selected: WorkspaceAccessItem[]; accessed: WorkspaceAccessItem[]; }
 export interface PermissionEventItem { kind: PermissionFlagKind; stepIndex: number; turnIndex: number; summary: string; }
 export interface SessionPermissions { sandboxMode: "workspace" | "multi_workspace" | "extended" | string; connectedFolders: string[]; guardHookCount: number; guardHooks: string[]; crossWorkspaceReads: number; crossWorkspaceWrites: number; networkCount: number; networkSteps: number[]; bypassCount: number; approvalCount: number; approvalSteps: number[]; blockedCount: number; blockedSteps: number[]; events: PermissionEventItem[]; }
-export interface OscilloscopeStep { id: string; pct: number; offsetSec: number; handle: string; role: string; model?: string; turnIndex: number; stepIndex: number; stepKind?: OscilloscopeStepKind; preview?: string; outTok?: number; lastTool?: string; category: DiagnosticCategory | "wake"; summary: string; activeSkills: string[]; wokenSkills?: string[]; turnSkills?: string[]; permFlags?: PermissionFlagKind[]; toolNames: string[]; cmd: string; exitCode: number | null; stderrExcerpt: string; touchedFiles: string[]; readFiles?: string[]; durationSec: number; }
+export interface OscilloscopeStep { id: string; pct: number; offsetSec: number; handle: string; role: string; model?: string; turnIndex: number; stepIndex: number; stepKind?: OscilloscopeStepKind; preview?: string; outTok?: number; lastTool?: string; category: DiagnosticCategory | "wake"; summary: string; activeSkills: string[]; wokenSkills?: string[]; turnSkills?: string[]; permFlags?: PermissionFlagKind[]; toolNames: string[]; cmd: string; commandRisk?: CommandRisk | null; exitCode: number | null; stderrExcerpt: string; touchedFiles: string[]; readFiles?: string[]; durationSec: number; }
 export interface OscilloscopeData { durationSec: number; isRunning: boolean; sparkline: number[]; bootItems: OscilloscopeBootItem[]; lanes: OscilloscopeLane[]; steps: OscilloscopeStep[]; }
 export interface EquipmentChip { id: string; name: string; kind: EquipmentKind; state: EquipmentState; usedInRun?: boolean; badge?: string; meta?: string; scopeLabel?: string; filePath?: string; findingId?: string; fixable?: boolean; fixAction?: string; fixLabel?: string; fixPayload?: Record<string, unknown>; }
 export interface EquipmentCounts { active: number; anomaly: number; idle: number; }

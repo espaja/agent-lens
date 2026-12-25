@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -142,6 +143,74 @@ class RecentTests(unittest.TestCase):
         self.assertEqual(json.loads(payload)["projects"], [])
         self.assertEqual(files, set(self.home.rglob("*")))
 
+    def install_reading(self):
+        path = rw.plan_path(self.home)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.plan))
+        store = SessionStore(home_dir=self.home)
+        self.store = store
+        with patch.object(rw, "sources", return_value=self.sources):
+            code, headers, body = dispatch_request("GET", "/api/recent-work?view=reading", store, host="localhost")
+        self.assertEqual((code, headers["Cache-Control"]), (200, "no-store"))
+        result = json.loads(body)
+        self.assertNotIn("question", result["evidence"]["a"])
+        self.assertNotIn("answer", result["evidence"]["a"])
+        return result
+
+    def read_cited(self, data, *, host="localhost", origin="", mock=False, **query):
+        params = {"id": "one", "turn": 1, "revision": data["revision"], "ref": "a", **query}
+        with patch("lens_data.reading_context.sources", return_value=self.sources):
+            code, headers, raw = dispatch_request("GET", "/api/recent-work/session?" + urlencode(params),
+                                                  self.store, host=host, origin=origin, mock_only=mock)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        return code, json.loads(raw)
+
+    def test_full_native_conversation_without_import_or_archive_write(self):
+        data = self.install_reading()
+        extra = tuple(("user", "Later question " + str(i), NOW + i) for i in range(1, 27))
+        self.sources[0] = self.sources[0]._replace(inline=self.sources[0].inline + extra)
+        files = set(self.home.rglob("*"))
+        first_code, first = self.read_cited(data)
+        self.assertEqual(first_code, 200)
+        self.assertEqual((first["first"], first["anchor"], first["item"]["turns"]), (1, 1, 27))
+        self.assertEqual({m["turn"] for m in first["messages"]}, set(range(1, 21)))
+        self.assertEqual({c["item"] for c in first["context"]}, {"draft", "review"})
+        code, page = self.read_cited(data, turn=21)
+        self.assertEqual((code, page["anchor"], page["first"]), (200, 1, 21))
+        self.assertEqual(set(self.home.rglob("*")), files)
+
+    def test_wrong_or_changed_citation_is_never_silently_substituted(self):
+        data = self.install_reading()
+        for kwargs in ({"id": "two"}, {"revision": "stale"}, {"ref": "missing"}, {"id": "../one"},
+                       {"turn": 99}, {"turn": 0}, {"turn": "bad"}):
+            code, body = self.read_cited(data, **kwargs)
+            self.assertEqual(code, 409)
+            self.assertNotIn("messages", body)
+        self.sources[0] = source("one", ("user", "Different", NOW - 550), ("assistant", "Draft", NOW - 500))
+        self.assertEqual(self.read_cited(data)[0], 409)
+        self.sources.clear()
+        self.assertEqual(self.read_cited(data)[0], 409)
+
+    def test_full_conversation_only_same_local_origin(self):
+        data = self.install_reading()
+        for kwargs in ({"host": "elsewhere.invalid"}, {"origin": "https://elsewhere.invalid"},
+                       {"host": ""}, {"origin": "http://localhost:9500"}):
+            self.assertEqual(self.read_cited(data, **kwargs)[0], 403)
+        self.assertEqual(self.read_cited(data, mock=True)[0], 404)
+
+    def test_layout_is_pinned_to_the_plan_and_fails_back_to_readable_text(self):
+        base = self.install_reading()
+        layout = rw.plan_path(self.home).with_name("recent-work.a2ui.json")
+        layout.write_text(json.dumps({"revision": base["revision"], "messages": []}))
+        self.assertEqual(self.install_reading()["layouts"], [])
+        self.plan["projects"][0]["summary"] = phrase("Changed")
+        changed = self.install_reading()
+        self.assertTrue(changed["layoutUnavailable"])
+        self.assertNotIn("layouts", changed)
+        self.assertEqual(changed["projects"][0]["summary"]["en"], "Changed")
+        layout.write_text("not JSON")
+        self.assertTrue(self.install_reading()["layoutUnavailable"])
+
     def test_archive_is_read_only_and_missing_turn_not_linked(self):
         path = archive_path(self.home)
         path.parent.mkdir(parents=True)
@@ -160,6 +229,10 @@ class RecentTests(unittest.TestCase):
         self.assertTrue(data["a"]["archived"])
         self.assertFalse(data["b"]["archived"])
         self.assertEqual(path.read_bytes(), before)
+
+    def test_renderer_rejects_incomplete_or_unsafe_layouts(self):
+        subprocess.run(["node", str(ROOT / "scripts/check_reading_layout.mjs"), "--mock-only"],
+                       check=True, capture_output=True)
 
     def test_cli_file_modes_replacement_and_no_html_injection(self):
         destination = self.home / "overview.html"

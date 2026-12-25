@@ -9,11 +9,15 @@ import {
   RefreshCw,
   Search,
 } from "lucide-react";
-import { LiveRecent } from "./RecentWork";
+import { LiveRecent } from "./LiveRecent";
+import { fetchAttention, fetchBridgeCapabilities } from "../api/attentionClient";
 import { fetchMatters } from "../api/mattersClient";
 import { useLocale } from "../i18n/locale";
+import type { AttentionProjectionResponse, BridgeCapabilitiesResponse } from "../types/attention";
 import type { MatterProfileItem } from "../types/matters";
 import { localized } from "../utils/matterCopy";
+import { AttentionEvidence } from "./AttentionEvidence";
+import { AttentionQueue } from "./AttentionQueue";
 
 import {
   TracePanel,
@@ -31,16 +35,22 @@ import {
   type Session,
 } from "./ToolTrace";
 
-export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewProps) {
+export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }: OverviewProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const [feed, setFeed] = useState<Feed | null>(null);
+  const [attention, setAttention] = useState<AttentionProjectionResponse | null>(null);
+  const [bridgeCaps, setBridgeCaps] = useState<BridgeCapabilitiesResponse | null>(null);
   const [matters, setMatters] = useState<MatterProfileItem[] | null>(null);
-  const [error, setError] = useState(false);
+  const [activityError, setActivityError] = useState(false);
+  const [attentionError, setAttentionError] = useState(false);
   const [ledgerError, setLedgerError] = useState(false);
   const [tick, setTick] = useState(0);
   const [busy, setBusy] = useState(true);
   const [selected, setSelected] = useState("");
+  const [selectedAttentionKey, setSelectedAttentionKey] = useState("");
+  const [wsFilter, setWsFilter] = useState("");
+  const [triageAgentFilter, setTriageAgentFilter] = useState("");
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("");
   const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
@@ -48,11 +58,20 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
   const [activity, setActivity] = useState(false);
   const reading = !mockState && !activity;
   const panel = useRef<HTMLDivElement>(null);
+  const evidenceRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (reading) return;
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
+    void fetchBridgeCapabilities(mockState, signal)
+      .then((caps) => {
+        if (!signal.aborted) setBridgeCaps(caps);
+      })
+      .catch(() => {
+        if (!signal.aborted) setBridgeCaps(null);
+      });
     const refresh = async () => {
       if (!document.hidden) {
         await Promise.all([
@@ -60,11 +79,21 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
             .then((data) => {
               if (!signal.aborted) {
                 setFeed(data);
-                setError(false);
+                setActivityError(false);
               }
             })
             .catch(() => {
-              if (!signal.aborted) setError(true);
+              if (!signal.aborted) setActivityError(true);
+            }),
+          fetchAttention(mockState, signal)
+            .then((data) => {
+              if (!signal.aborted) {
+                setAttention(data);
+                setAttentionError(false);
+              }
+            })
+            .catch(() => {
+              if (!signal.aborted) setAttentionError(true);
             }),
           fetchMatters(mockState, signal)
             .then((data) => {
@@ -88,7 +117,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [tick, mockState]);
+  }, [tick, mockState, reading]);
 
   const profiles = useMemo(() => (matters ?? []).map((m) => localized(m, locale)), [matters, locale]);
   const priorities = profiles
@@ -100,6 +129,58 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
         b.updatedAt - a.updatedAt,
     );
   const sessions = feed?.sessions ?? [];
+  const attentionItems = attention?.items ?? [];
+  const triageAgents = useMemo(
+    () => Array.from(new Set(attentionItems.map((it) => it.agent).filter(Boolean))),
+    [attentionItems],
+  );
+  const filteredAttention = useMemo(
+    () =>
+      attentionItems.filter(
+        (it) =>
+          (!wsFilter || it.workspaceId === wsFilter) &&
+          (!triageAgentFilter || it.agent === triageAgentFilter),
+      ),
+    [attentionItems, wsFilter, triageAgentFilter],
+  );
+  const activeAttention = useMemo(
+    () =>
+      filteredAttention.find((it) => it.compositeKey === selectedAttentionKey) ??
+      filteredAttention[0] ??
+      null,
+    [filteredAttention, selectedAttentionKey],
+  );
+  const degradedSources = useMemo(() => {
+    const out: string[] = [];
+    const st = attention?.sourceStatus;
+    if (st?.bounty?.error) out.push(zh ? "任务账本" : "tasks");
+    if (st?.activity?.error) out.push(zh ? "活动日志" : "activity");
+    if (st?.liveInbox?.error) out.push(zh ? "实时观测队列" : "live inbox");
+    return out;
+  }, [attention, zh]);
+  const hasAnyError = activityError || attentionError || ledgerError;
+  const lastUpdatedIso = attention?.scannedAt || feed?.scannedAt || "";
+  const staleNoticeParts = useMemo(() => {
+    const parts: string[] = [];
+    if (activityError && feed?.scannedAt) {
+      parts.push(zh ? `会话 ${timeOf(feed.scannedAt, true)}` : `sessions ${timeOf(feed.scannedAt, true)}`);
+    }
+    if (attentionError && attention?.scannedAt) {
+      parts.push(zh ? `队列 ${timeOf(attention.scannedAt, true)}` : `queue ${timeOf(attention.scannedAt, true)}`);
+    }
+    if (ledgerError && matters) {
+      parts.push(zh ? "事项缓存" : "cached matters");
+    }
+    return parts;
+  }, [activityError, attentionError, ledgerError, feed?.scannedAt, attention?.scannedAt, matters, zh]);
+  const handleSelectAttention = (compositeKey: string) => {
+    setSelectedAttentionKey(compositeKey);
+    if (typeof window !== "undefined" && window.innerWidth <= 900) {
+      window.requestAnimationFrame(() =>
+        evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      );
+    }
+  };
   const apps = Array.from(new Set(sessions.map((s) => s.sourceApp)));
   const matches = sessions.filter(
     (s) =>
@@ -123,9 +204,15 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
     setLimit(6);
   };
   return (
-    <div className="br-overview">
+    <div className={reading ? "br-overview br-reading" : "br-overview"}>
       <header className="br-between br-heading">
-        <h1>{zh ? "工作概览" : "Work overview"}</h1>
+        <h1 className={mockState ? undefined : "br-title-accessible"}>{zh ? "工作概览" : "Work overview"}</h1>
+        {!mockState && (
+          <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
+            <button aria-pressed={!activity} onClick={() => setActivity(false)}>{zh ? "近期工作" : "Recent work"}</button>
+            <button aria-pressed={activity} onClick={() => setActivity(true)}>{zh ? "活动记录" : "Activity"}</button>
+          </div>
+        )}
         <button
           className="br-refresh"
           disabled={busy}
@@ -139,38 +226,73 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
             ? zh
               ? "正在读取"
               : "Reading"
-            : error || ledgerError
+            : !reading && hasAnyError
               ? zh
                 ? "重试"
                 : "Retry"
-              : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(feed?.scannedAt || "", true)}
+              : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(lastUpdatedIso, true)}
           <RefreshCw size={14} />
         </button>
       </header>
-      {(error || ledgerError) && (
+      {!reading && (hasAnyError || degradedSources.length > 0) && (
         <div role="alert" className="br-alert">
           {[
-            error && (zh ? "会话读取失败" : "Session scan failed"),
+            activityError && (zh ? "会话读取失败" : "Session scan failed"),
+            attentionError && (zh ? "注意力队列刷新失败" : "Attention refresh failed"),
             ledgerError && (zh ? "事项读取失败" : "Could not load matters"),
+            degradedSources.length > 0 &&
+              (zh
+                ? `部分数据源降级（${degradedSources.join("、")}）`
+                : `Degraded sources (${degradedSources.join(", ")})`),
           ]
             .filter(Boolean)
             .join(" · ")}
-          {((error && feed) || (ledgerError && matters)) &&
-            (zh ? "，保留上一次结果。" : ". Showing previous results.")}
+          {staleNoticeParts.length > 0 &&
+            (zh
+              ? `，保留上次成功结果（${staleNoticeParts.join("、")}）。`
+              : `. Showing previous results (${staleNoticeParts.join(", ")}).`)}
         </div>
       )}
       {!mockState && (
         <>
-          <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
-            <button aria-pressed={!activity} onClick={() => setActivity(false)}>{zh ? "近期工作" : "Recent work"}</button>
-            <button aria-pressed={activity} onClick={() => setActivity(true)}>{zh ? "活动记录" : "Activity"}</button>
-          </div>
           <div hidden={activity}>
-            <LiveRecent tick={tick} jump={(id, turn) => onSession(id, false, undefined, turn)} />
+            <LiveRecent
+              tick={tick}
+              onBusy={setBusy}
+              jump={(id, turn, citation) => onSession(id, false, undefined, turn, citation)}
+            />
           </div>
         </>
       )}
       <div hidden={reading}>
+      {attentionItems.length > 0 && (
+        <div className="br-triage-layout" data-slot="attention-triage-workbench">
+          <AttentionQueue
+            items={filteredAttention}
+            selectedKey={activeAttention?.compositeKey ?? ""}
+            onSelect={handleSelectAttention}
+            workspaces={attention?.workspaces ?? []}
+            workspaceFilter={wsFilter}
+            onWorkspaceFilterChange={setWsFilter}
+            agentFilter={triageAgentFilter}
+            onAgentFilterChange={setTriageAgentFilter}
+            agentOptions={triageAgents}
+          />
+          <div ref={evidenceRef}>
+            <AttentionEvidence
+              item={activeAttention}
+              mockState={mockState}
+              bridgeCaps={bridgeCaps}
+              matters={profiles}
+              onMatter={onMatter}
+              onSession={onSession}
+              onOpenTask={(bountyId, repoPath) =>
+                onOpenTask ? onOpenTask(bountyId, repoPath) : onTasks()
+              }
+            />
+          </div>
+        </div>
+      )}
       {recent && (
         <button
           className="br-latest"
@@ -250,7 +372,7 @@ export function Overview({ mockState, onMatter, onSession, onTasks }: OverviewPr
               onSession={onSession}
               links={profiles.filter((m) => m.linkedSessionIds?.includes(active.id))}
             />
-          ) : !feed && !error ? (
+          ) : !feed && !activityError ? (
             <div className="br-loading" />
           ) : (
             <p>{zh ? "没有可查看的会话" : "No matching sessions"}</p>

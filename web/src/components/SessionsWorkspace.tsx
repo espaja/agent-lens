@@ -1,8 +1,9 @@
 import { readFeed, TracePanel, type Feed } from "./ToolTrace";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, ExternalLink, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, ExternalLink, FileText, RefreshCw, Search, X } from "lucide-react";
 import type { BountyDraftIntent } from "../App";
+import { PostmortemPreviewModal } from "./PostmortemPreviewModal";
 import {
   fetchSessionDetail,
   fetchSnapshot,
@@ -252,6 +253,8 @@ export function SessionsWorkspace({
   const [activeToolFilter, setActiveToolFilter] = useState<string | null>(null);
   const [showAllTools, setShowAllTools] = useState<boolean>(false);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
+  const [assetsDrawerOpen, setAssetsDrawerOpen] = useState<boolean>(false);
+  const [pmOpen, setPmOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [workspaceFilterId, setWorkspaceFilterId] = useState<string>("all");
   const [wsMenuOpen, setWsMenuOpen] = useState<boolean>(false);
@@ -442,7 +445,11 @@ export function SessionsWorkspace({
     setFocusedTurn({ sessionId: activeDetail.id, turnIndex: turnFilter, seq: Date.now() });
     window.requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(`[data-turn-index="${turnFilter}"]`);
-      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el?.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     });
   }, [turnFilter, activeDetail]);
 
@@ -808,7 +815,7 @@ export function SessionsWorkspace({
           </select>
         </div>
 
-        <div className="sw-rail-list" role="list">
+        <ul className="sw-rail-list">
           {visibleSessions.map((s) => {
             const isSel = s.id === effectiveSelectedId;
             const live = isRunningStatus(s.status);
@@ -824,36 +831,37 @@ export function SessionsWorkspace({
             const durCompact = formatDurationCompact(s.durationSec);
             const fullTip = agoStr ? `${agoStr} · ${formatDurationShort(s.durationSec)}` : formatDurationShort(s.durationSec);
             return (
-              <button
-                key={s.id}
-                type="button"
-                data-session-item={s.id}
-                title={fullTip}
-                className={`sw-rail-item${isSel ? " is-selected" : ""}`}
-                onClick={() => setSelectedId(s.id)}
-              >
-                <span className="sw-rail-row-top">
-                  <span className="sw-rail-title-wrap">
-                    <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
-                    <span className="sw-rail-title">{s.title}</span>
-                  </span>
-                  {anomCount > 0 && (
-                    <span
-                      data-session-anomalies={anomCount}
-                      className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
-                    >
-                      {anomCount}
+              <li key={s.id} className="sw-rail-list-item">
+                <button
+                  type="button"
+                  data-session-item={s.id}
+                  title={fullTip}
+                  className={`sw-rail-item${isSel ? " is-selected" : ""}`}
+                  onClick={() => setSelectedId(s.id)}
+                >
+                  <span className="sw-rail-row-top">
+                    <span className="sw-rail-title-wrap">
+                      <span className={`sw-status-dot${dotTone}`} aria-hidden="true" />
+                      <span className="sw-rail-title">{s.title}</span>
                     </span>
-                  )}
-                </span>
-                <span className="sw-rail-row-sub">
-                  <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
-                  <span className="sw-rail-dur">{durCompact}</span>
-                </span>
-              </button>
+                    {anomCount > 0 && (
+                      <span
+                        data-session-anomalies={anomCount}
+                        className={`sw-rail-anom-badge${s.anomalySeverity === "warn" ? " is-warn" : ""}`}
+                      >
+                        {anomCount}
+                      </span>
+                    )}
+                  </span>
+                  <span className="sw-rail-row-sub">
+                    <span className="sw-rail-project">{formatMultiFolderProject(s, isZh)}</span>
+                    <span className="sw-rail-dur">{durCompact}</span>
+                  </span>
+                </button>
+              </li>
             );
           })}
-        </div>
+        </ul>
       </aside>
 
       <div className="sw-canvas">
@@ -910,6 +918,43 @@ export function SessionsWorkspace({
                   </div>
 
                   <div className="sw-head-actions">
+                    {activeDetail && (activeDetail.equipment?.length || activeDetail.awakened?.length) ? (
+                      <button
+                        type="button"
+                        data-action="toggle-assets-drawer"
+                        aria-expanded={assetsDrawerOpen}
+                        className="bh-keycap-quiet"
+                        onClick={() => setAssetsDrawerOpen((v) => !v)}
+                      >
+                        <span>
+                          {t(
+                            "attention.assets.pill",
+                            {
+                              active: activeDetail.equipmentCounts?.active ??
+                                (activeDetail.equipment ?? []).filter((e) => e.usedInRun || e.state === "active").length,
+                              total: (activeDetail.equipment?.length ?? activeDetail.awakened?.length ?? 0),
+                            },
+                            locale,
+                          )}
+                        </span>
+                        {activeDetail.tokenBudget && (
+                          <span>
+                            {t("attention.assets.preload", { tokens: formatTokens(activeDetail.tokenBudget.totalTokens) }, locale)}
+                          </span>
+                        )}
+                      </button>
+                    ) : null}
+                    {activeDetail && (
+                      <button
+                        type="button"
+                        data-action="open-session-postmortem"
+                        className="bh-keycap-quiet"
+                        onClick={() => setPmOpen(true)}
+                      >
+                        <FileText size={12} className="icon-shrink" aria-hidden="true" />
+                        <span>{t("attention.evidence.postmortemDraft", undefined, locale)}</span>
+                      </button>
+                    )}
                     {activeDetail && (
                       <button
                         type="button"
@@ -946,6 +991,19 @@ export function SessionsWorkspace({
                 </div>
 
                 {!pinned?.activity && <h1 className="sw-title">{(activeDetail ?? selectedSummary).title}</h1>}
+
+                {assetsDrawerOpen && activeDetail && (
+                  <div className="sw-assets-drawer" data-slot="session-assets-drawer">
+                    <EquipmentLensBay
+                      equipment={activeDetail.equipment}
+                      awakened={activeDetail.awakened}
+                      tokenBudget={activeDetail.tokenBudget}
+                      onInspectConfig={(cfg) =>
+                        inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
+                      }
+                    />
+                  </div>
+                )}
 
                 {(matterLinks.length > 0 || citations.length > 0) && (
                   <nav className="sw-matter-links" aria-label={isZh ? "关联事项与回放引用" : "Linked matters and replay citations"}>
@@ -1433,6 +1491,16 @@ export function SessionsWorkspace({
           onJumpToManage(intent);
         }}
       />
+
+      {activeDetail && (
+        <PostmortemPreviewModal
+          open={pmOpen}
+          kind="session"
+          targetId={activeDetail.id}
+          mockState={mockState}
+          onClose={() => setPmOpen(false)}
+        />
+      )}
     </section>
   );
 }

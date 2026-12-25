@@ -66,6 +66,38 @@
   justify-content: flex-start;
 }
 
+.replay-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  min-height: 28px;
+  padding: 2px var(--space-2);
+  margin-left: calc(var(--space-2) * -1);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+.replay-link svg {
+  flex: 0 0 auto;
+}
+
+.replay-link:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+
+.replay-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .mt-circle-btn {
   flex: 0 0 auto;
   display: inline-flex;
@@ -238,9 +270,12 @@
 }
 
 .mt-search:focus {
-  outline: none;
   background: var(--surface-card);
-  border-color: var(--border-subtle);
+  border-color: var(--border-strong);
+}
+
+.mt-search:focus:not(:focus-visible) {
+  outline: none;
 }
 
 /* Inline Import Card & Notice Strip */
@@ -371,7 +406,7 @@
   width: 6px;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: var(--action-mono-bg);
+  background: var(--status-blocked-solid);
 }
 
 .mt-dot-row-title {
@@ -618,10 +653,11 @@
 }
 
 .mt-ui-checkbox {
-  flex: 0 0 20px;
-  width: 20px;
-  height: 20px;
-  margin-top: 1px;
+  flex: 0 0 var(--space-6);
+  width: var(--space-6);
+  height: var(--space-6);
+  min-width: var(--space-6);
+  min-height: var(--space-6);
   padding: 0;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
@@ -790,6 +826,10 @@
 }
 
 .mt-briefing-title-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--space-6);
+  min-width: var(--space-6);
   padding: 0;
   border: 0;
   background: transparent;
@@ -971,8 +1011,8 @@
 }
 
 .mt-step-node.is-attention {
-  background: var(--action-mono-bg);
-  color: var(--action-mono-ink);
+  background: var(--status-blocked-solid);
+  color: var(--status-blocked-on-solid);
 }
 
 .mt-step-node.is-danger {
@@ -1017,6 +1057,8 @@
 .mt-step-jump {
   display: inline-flex;
   align-items: center;
+  min-height: var(--space-6);
+  min-width: var(--space-6);
   gap: 4px;
   padding: 0;
   border: 0;
@@ -1859,12 +1901,6 @@
 
   .chat-message.is-user {
     max-width: 92%;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mt-shell * {
-    transition: none;
   }
 }
 

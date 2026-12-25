@@ -2,7 +2,8 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Sun, Moon } from "lucide-react";
 import "./styles/tokens.css";
-import { RecentWork, ReadingLocale, type Reading } from "./components/RecentWork";
+import { ReadingLocale, type Reading } from "./components/RecentWork";
+import ReadingStory from "./components/ReadingStory";
 
 document.documentElement.lang = "zh-CN";
 const data: Reading = JSON.parse(document.getElementById("reading")!.textContent!);
@@ -59,7 +60,7 @@ function LocalOverview() {
             </small>
           </div>
           <ReadingLocale.Provider value={zh ? "zh-CN" : "en"}>
-            <RecentWork data={data} />
+            <ReadingStory data={data} />
           </ReadingLocale.Provider>
         </div>
       </main>

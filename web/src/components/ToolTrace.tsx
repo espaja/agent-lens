@@ -32,8 +32,9 @@ export type Feed = { scannedAt: string; sessions: Session[] };
 export type OverviewProps = {
   mockState: string | null;
   onMatter: (code?: string) => void;
-  onSession: (id?: string, diagnose?: boolean, event?: string, turn?: number) => void;
+  onSession: (id?: string, diagnose?: boolean, event?: string, turn?: number, reading?: {ref: string; revision: string}) => void;
   onTasks: () => void;
+  onOpenTask?: (bountyId: string, repoPath?: string | null) => void;
 };
 
 export const names: Record<string, string> = {

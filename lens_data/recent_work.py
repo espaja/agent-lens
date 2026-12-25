@@ -329,6 +329,9 @@ def main():
         if path.is_file():
             _save(path.with_suffix(".previous.json"), path.read_bytes())
         _save(path, body)
+    elif args.export:
+        from .reading_context import overview
+        data = overview(home)
     else:
         data = load(home)
     if args.export:

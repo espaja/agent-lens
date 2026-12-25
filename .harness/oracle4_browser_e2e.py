@@ -744,6 +744,7 @@ def _create_bounty_via_modal(
     modal = page.locator('[data-slot="new-bounty-modal"]')
     modal.wait_for(state="visible", timeout=10000)
 
+    modal.locator('[data-launch-mode="background"]').click(timeout=5000)
     modal.locator(f'[data-mode-option="{mode}"]').click(timeout=5000)
     modal.locator('[data-field="objective"]').fill(objective, timeout=5000)
     modal.locator('[data-field="invariants"]').fill(invariants, timeout=5000)
@@ -838,16 +839,13 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     # JOURNEY 1: Explore (`exp-1`) -> Triage -> Drawer -> /sessions -> Purge
                     # ================================================================
                     with page.expect_response(lambda r: "/api/bounties" in r.url, timeout=15000):
-                        page.goto(f"{base_url}/", wait_until="domcontentloaded", timeout=15000)
+                        page.goto(f"{base_url}/tasks", wait_until="domcontentloaded", timeout=15000)
                     page.locator('[data-slot="topbar"]').wait_for(state="visible", timeout=10000)
                     page.locator('[data-slot="bounty-hall"]').wait_for(state="visible", timeout=10000)
 
-                    rev_init = page.locator('[data-metric="revert-rate"] .bh-metric-value').inner_text().strip()
-                    lat_init = page.locator('[data-metric="decision-latency"] .bh-metric-value').inner_text().strip()
-                    prg_init = page.locator('[data-metric="purge-ratio"] .bh-metric-value').inner_text().strip()
-                    assert rev_init == "0.0%", f"Expected initial revert-rate '0.0%', got {rev_init!r}"
-                    assert lat_init in ("--", "0.0s"), f"Expected initial decision-latency '--' or '0.0s', got {lat_init!r}"
-                    assert prg_init == "0.0%", f"Expected initial purge-ratio '0.0%', got {prg_init!r}"
+                    assert page.locator('[data-metric="entry-locked"]').count() == 0, (
+                        "Expected topbar free of entry-locked badge on initial load"
+                    )
                     assert_clean("J1:initial-load")
 
                     _create_bounty_via_modal(
@@ -913,6 +911,10 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     # Clear worktree filter (1 -> 2 sessions)
                     page.locator('[data-action="clear-worktree-filter"]').click(timeout=5000)
                     page.locator('[data-slot="worktree-filter"]').wait_for(state="detached", timeout=10000)
+                    if page.locator(".bh-session-picker").count() == 0:
+                        details_btn = page.locator('button:has-text("Details")').first
+                        if details_btn.count() > 0:
+                            details_btn.click(timeout=5000)
                     page.wait_for_function(
                         "() => document.querySelectorAll('.bh-session-picker option').length >= 2",
                         timeout=10000,
@@ -923,13 +925,14 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     assert unfiltered_count == 2, f"Expected 2 unfiltered sessions (sess-main-001 + bounty-exp-1), got {unfiltered_count}"
                     assert_clean("J1:clear-worktree-filter")
 
-                    # Return to Bounties and Purge exp-1
-                    page.locator('[data-nav-tab="bounties"]').click(timeout=5000)
+                    # Return to Tasks and Purge exp-1
+                    page.locator('[data-nav-tab="tasks"]').click(timeout=5000)
                     page.locator('[data-slot="bounty-hall"]').wait_for(state="visible", timeout=10000)
                     exp_card_back = _wait_card_status(page, "exp-1", "AWAITING_TRIAGE", timeout_ms=10000)
                     time.sleep(0.05)
                     with page.expect_response(lambda r: "/api/bounties/exp-1/purge" in r.url, timeout=15000):
                         exp_card_back.locator('button[data-action="purge"]').click(timeout=5000)
+                        exp_card_back.locator('button[data-action="confirm-action"]').click(timeout=5000)
                     _wait_card_status(page, "exp-1", "PURGED", timeout_ms=15000)
                     wt_exp = e2e_home / "worktrees" / repo_hash / "exp-1"
                     assert not wt_exp.exists(), f"Explore worktree still exists after Purge: {wt_exp}"
@@ -951,6 +954,7 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     time.sleep(0.05)
                     with page.expect_response(lambda r: "/api/bounties/del-1/merge" in r.url, timeout=30000):
                         del_card.locator('button[data-action="merge"]').click(timeout=5000)
+                        del_card.locator('button[data-action="confirm-action"]').click(timeout=5000)
                     _wait_card_status(page, "del-1", "MERGED", timeout_ms=20000)
                     assert '"fixed"' in (target_repo / "app.py").read_text(encoding="utf-8"), (
                         "Target repo app.py not updated to 'fixed' after Merge"
@@ -1012,6 +1016,7 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     imp_btn.wait_for(state="visible", timeout=10000)
                     with page.expect_response(lambda r: "/api/bounties/imp-impossible-1/impossible" in r.url, timeout=15000):
                         imp_btn.click(timeout=5000)
+                        drawer.locator('button[data-action="confirm-action"]').click(timeout=5000)
                     page.wait_for_function(
                         "() => { const b = document.querySelector('[data-slot=\"bounty-drawer\"] button[data-action=\"impossible\"]'); return Boolean(b) && b.disabled; }",
                         timeout=10000,
@@ -1027,105 +1032,43 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     print("[oracle4:J3] GATE_BLOCKED -> drawer IMPOSSIBLE.md archive OK", flush=True)
 
                     # ================================================================
-                    # JOURNEY 4: Session -> Run Cockpit (`/sessions`)
+                    # JOURNEY 4: Session Archive -> Diagnostics Cockpit (`/sessions`)
                     # ================================================================
                     page.locator('[data-nav-tab="sessions"]').click(timeout=5000)
                     page.wait_for_function("() => window.location.pathname === '/sessions'", timeout=10000)
-                    page.locator('[data-slot="spatial-canvas"]').wait_for(state="visible", timeout=10000)
-
-                    ws_target_btn = page.locator('button[data-workspace-id*="target"]').first
-                    ws_target_btn.wait_for(state="visible", timeout=10000)
-                    ws_target_btn.click(timeout=5000)
-
-                    ws_runs_btn = page.locator('[data-action="ws-open-runs"]').first
-                    ws_runs_btn.wait_for(state="visible", timeout=10000)
-                    ws_runs_btn.click(timeout=5000)
-
+                    if page.locator('[data-slot="sessions-workspace"]').count() == 0:
+                        details_btn = page.locator('button:has-text("Details")').first
+                        details_btn.wait_for(state="visible", timeout=10000)
+                        details_btn.click(timeout=5000)
+                    page.locator('[data-slot="sessions-workspace"]').wait_for(state="visible", timeout=10000)
                     page.locator('[data-slot="session-board"]').wait_for(state="visible", timeout=10000)
+
                     picker = page.locator(".bh-session-picker").first
                     if picker.input_value() != "sess-main-001":
                         with page.expect_response(lambda r: "/api/sessions/sess-main-001" in r.url, timeout=15000):
                             picker.select_option("sess-main-001")
-                    page.locator('[data-slot="run-cardiogram"]').wait_for(state="visible", timeout=10000)
+                    page.locator('[data-slot="diagnostic-verdict"]').wait_for(state="visible", timeout=10000)
+                    page.locator('[data-slot="session-turns-list"]').wait_for(state="visible", timeout=10000)
                     assert_clean("J4:session-board-loaded")
 
-                    # Cardiogram spike -> micro-inspector shows failed unittest command -> close
-                    spike_pill = page.locator('[data-slot="run-cardiogram"] .tp-spike-pill').first
-                    spike_pill.wait_for(state="visible", timeout=10000)
-                    spike_pill.click(timeout=5000)
-                    micro = page.locator('[data-slot="micro-inspector"]')
-                    micro.wait_for(state="visible", timeout=10000)
-                    micro_text = micro.inner_text().lower()
-                    assert any(tok in micro_text for tok in ("unittest", "assertionerror", "exit", "python3")), (
-                        f"Micro-inspector did not display failed unittest command: {micro_text!r}"
-                    )
-                    page.keyboard.press("Escape")
-                    micro.wait_for(state="detached", timeout=5000)
-                    assert_clean("J4:spike-inspector")
+                    # Expand Diagnostics (Oscilloscope + Session Footprint)
+                    diag_toggle = page.locator('[data-action="toggle-session-diagnostics"]').first
+                    diag_toggle.wait_for(state="visible", timeout=10000)
+                    if diag_toggle.get_attribute("aria-expanded") != "true":
+                        diag_toggle.click(timeout=5000)
+                    page.locator('[data-slot="lifecycle-oscilloscope"]').wait_for(state="visible", timeout=10000)
+                    page.locator('[data-slot="session-footprint"]').wait_for(state="visible", timeout=10000)
+                    assert_clean("J4:diagnostics-expanded")
 
-                    # Turn pill 1 -> step next turn -> clear turn filter
-                    turn1_btn = page.locator('button[data-turn-index="1"]').first
-                    turn1_btn.wait_for(state="visible", timeout=10000)
-                    turn1_btn.click(timeout=5000)
-                    step_next_btn = page.locator('[data-action="step-next-turn"]').first
-                    step_next_btn.wait_for(state="visible", timeout=5000)
-                    step_next_btn.click(timeout=5000)
-                    clear_turn_btn = page.locator('[data-action="clear-turn-filter"]').first
-                    if clear_turn_btn.count() > 0 and clear_turn_btn.is_visible():
-                        clear_turn_btn.click(timeout=5000)
-                    assert_clean("J4:turn-stepper")
-
-                    # Awakened skill node -> InspectorDrawer loads live /api/preview -> close
-                    awakened_node = page.locator(".obsidian-node.is-awakened", has_text="code-review").first
-                    if awakened_node.count() == 0:
-                        awakened_node = page.locator(".obsidian-node.is-awakened").first
-                    awakened_node.wait_for(state="visible", timeout=10000)
-                    with page.expect_response(lambda r: "/api/preview" in r.url, timeout=15000) as insp_prev_info:
-                        awakened_node.click(timeout=5000)
-                    insp_prev_resp = insp_prev_info.value
-                    assert insp_prev_resp.status == 200, f"Inspector /api/preview returned HTTP {insp_prev_resp.status}"
-                    insp_prev_json = insp_prev_resp.json()
-                    insp_content = str(insp_prev_json.get("content") or "").strip()
-                    assert insp_prev_json.get("ok") is True and len(insp_content) > 0, (
-                        f"Inspector /api/preview returned empty payload: {insp_prev_json}"
-                    )
-                    insp_drawer = page.locator('[data-slot="inspector-drawer"]')
-                    insp_drawer.wait_for(state="visible", timeout=10000)
-                    expected_snippet = next((ln.strip() for ln in insp_content.splitlines() if ln.strip()), "")
-                    page.wait_for_function(
-                        "(needle) => (document.querySelector('[data-slot=\"inspector-drawer\"]')?.innerText || '').includes(needle)",
-                        arg=expected_snippet,
-                        timeout=10000,
-                    )
-                    page.keyboard.press("Escape")
-                    insp_drawer.wait_for(state="detached", timeout=5000)
-                    assert_clean("J4:awakened-inspector-preview")
-
-                    # Deliverable wafer -> ReviewSlideSheet loads live /api/preview -> close
-                    wafer_btn = page.locator('[data-slot="deliverables-bay"] .tp-wafer').first
-                    wafer_btn.wait_for(state="visible", timeout=10000)
-                    with page.expect_response(lambda r: "/api/preview" in r.url, timeout=15000):
-                        wafer_btn.click(timeout=5000)
-                    preview_sheet = page.locator('[data-slot="file-preview-sheet"]')
-                    preview_sheet.wait_for(state="visible", timeout=10000)
-                    page.wait_for_function(
-                        "() => (document.querySelector('[data-slot=\"file-preview-sheet\"]')?.innerText || '').includes('get_status')",
-                        timeout=10000,
-                    )
-                    page.keyboard.press("Escape")
-                    preview_sheet.wait_for(state="detached", timeout=5000)
-                    assert_clean("J4:deliverable-preview")
-
-                    # Equipment chip -> micro-open-manage -> lands on /manage
-                    equip_chip = page.locator('[data-slot="equipment-bay"] .tp-chip').first
-                    equip_chip.wait_for(state="visible", timeout=10000)
-                    equip_chip.click(timeout=5000)
-                    micro.wait_for(state="visible", timeout=10000)
-                    micro.locator('[data-action="micro-open-manage"]').click(timeout=5000)
+                    # Check Read/Edited or Config tab and navigate to /manage
+                    files_tab = page.locator('[data-session-tab="edited"], [data-session-tab="files"]').first
+                    if files_tab.count() > 0:
+                        files_tab.click(timeout=5000)
+                    page.locator('[data-nav-tab="manage"]').click(timeout=5000)
                     page.wait_for_function("() => window.location.pathname === '/manage'", timeout=10000)
                     page.locator('[data-slot="manage-view"]').wait_for(state="visible", timeout=10000)
-                    assert_clean("J4:equipment-to-manage")
-                    print("[oracle4:J4] /sessions -> Run cockpit (spike, turns, awakened preview, wafer preview, equipment->manage) OK", flush=True)
+                    assert_clean("J4:sessions-to-manage")
+                    print("[oracle4:J4] /sessions -> Diagnostics cockpit (verdict, turns, oscilloscope, footprint, -> manage) OK", flush=True)
 
                     # ================================================================
                     # JOURNEY 5: Manage Workbench (`/manage`)
@@ -1195,18 +1138,19 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     # ================================================================
                     # JOURNEY 6: Revert `del-1` -> 100.0% Revert Rate Entry Lock
                     # ================================================================
-                    page.locator('[data-nav-tab="bounties"]').click(timeout=5000)
+                    page.locator('[data-nav-tab="tasks"]').click(timeout=5000)
                     page.locator('[data-slot="bounty-hall"]').wait_for(state="visible", timeout=10000)
                     del_merged_card = _wait_card_status(page, "del-1", "MERGED", timeout_ms=10000)
                     with page.expect_response(lambda r: "/api/bounties/del-1/revert" in r.url, timeout=30000):
                         del_merged_card.locator('button[data-action="revert"]').click(timeout=5000)
+                        del_merged_card.locator('button[data-action="confirm-action"]').click(timeout=5000)
                     _wait_card_status(page, "del-1", "REVERTED", timeout_ms=20000)
 
                     assert '"initial"' in (target_repo / "app.py").read_text(encoding="utf-8"), (
                         "Target repo app.py was not restored to 'initial' after Revert"
                     )
                     page.wait_for_function(
-                        "() => (document.querySelector('[data-metric=\"revert-rate\"] .bh-metric-value')?.textContent || '').trim() === '100.0%'",
+                        "() => (document.querySelector('[data-metric=\"entry-locked\"]')?.textContent || '').includes('100.0%')",
                         timeout=10000,
                     )
                     page.locator(".bh-lock-indicator").wait_for(state="visible", timeout=10000)

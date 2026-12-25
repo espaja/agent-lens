@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, ReactNode } from "react";
 import type { Locale } from "../i18n/locale";
 import type { BountyActionKind, BountyCardSummary, BountyHeartbeat } from "../types/bounty";
 import { clampText, getModeLabel, getStatusLabel } from "../utils/bountyProjection";
@@ -13,6 +13,7 @@ export interface BountyCardProps {
   mergeCommitSha?: string | null;
   busy?: boolean;
   locale: Locale;
+  confirmSlot?: ReactNode;
   onInspect: (id: string) => void;
   onAction: (id: string, kind: BountyActionKind) => void;
 }
@@ -32,6 +33,7 @@ export function BountyCard({
   mergeCommitSha,
   busy = false,
   locale,
+  confirmSlot,
   onInspect,
   onAction,
 }: BountyCardProps) {
@@ -56,7 +58,7 @@ export function BountyCard({
         data-bounty-id={card.id}
         data-mode={card.mode}
         data-status={card.status}
-        className="bh-live-row"
+        className={`bh-live-row${confirmSlot ? " has-confirm" : ""}`}
       >
         <div
           role="button"
@@ -86,6 +88,7 @@ export function BountyCard({
             ))}
           </div>
         </div>
+        {confirmSlot && <div className="bh-card-confirm-wrap">{confirmSlot}</div>}
       </article>
     );
   }
@@ -99,7 +102,7 @@ export function BountyCard({
         data-bounty-id={card.id}
         data-mode={card.mode}
         data-status={card.status}
-        className="bh-archive-row"
+        className={`bh-archive-row${confirmSlot ? " has-confirm" : ""}`}
       >
         <div
           role="button"
@@ -126,6 +129,7 @@ export function BountyCard({
             </button>
           ))}
         </div>
+        {confirmSlot && <div className="bh-card-confirm-wrap">{confirmSlot}</div>}
       </article>
     );
   }
@@ -178,6 +182,7 @@ export function BountyCard({
           })}
         </div>
       </div>
+      {confirmSlot && <div className="bh-card-confirm-wrap">{confirmSlot}</div>}
     </article>
   );
 }

@@ -387,7 +387,7 @@ DOM_AUDIT_JS = r"""
       errors.push('Topbar still contains forbidden "闭环" menu copy');
     }
 
-    const expectedTabs = ['bounties', 'sessions', 'manage'];
+    const expectedTabs = ['bounties', 'matters', 'sessions', 'manage', 'tasks'];
     for (const tabName of expectedTabs) {
       const tabEl = topbar.querySelector(`[data-nav-tab="${tabName}"]`);
       if (!tabEl || !isVisible(tabEl)) {
@@ -1633,12 +1633,12 @@ def _probe_live_sqlite_stack(repo_root: Path, all_errors: List[str]) -> None:
                             browser, width, height
                         )
                         try:
-                            # 1. Visit / against live SQLite ledger
+                            # 1. Visit /tasks against live SQLite ledger
                             with page.expect_response(
                                 lambda resp: "/api/bounties" in resp.url and "/inspect" not in resp.url,
                                 timeout=15000,
                             ) as list_resp_info:
-                                page.goto(f"{base_url}/", wait_until="domcontentloaded", timeout=15000)
+                                page.goto(f"{base_url}/tasks", wait_until="domcontentloaded", timeout=15000)
                             if list_resp_info.value.status != 200:
                                 all_errors.append(
                                     f"[{tag}] GET /api/bounties returned HTTP {list_resp_info.value.status}"

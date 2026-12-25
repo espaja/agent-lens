@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 from collections import Counter
 from functools import lru_cache
 
 from .schema import parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
+
+_RECENT_SESSIONS_TTL = 1.5
+_RECENT_SESSIONS_LOCK = threading.Lock()
+_RECENT_SESSIONS_INFLIGHT: dict[tuple[int, int], threading.Event] = {}
+_RECENT_SESSIONS_CACHE: dict[tuple[int, int], tuple[float, dict]] = {}
 
 WINDOW = 512 * 1024
 _EXIT = re.compile(
@@ -281,36 +287,69 @@ def recent_sessions(store, limit=60):
     from .external_sessions import scan_external_session_summaries
     from .session_archive import lookup
 
-    native = store._build_session_index([])[2]
-    external = scan_external_session_summaries(store.home_dir, [], limit=limit, activity=True)
-    rows = sorted([*native, *external], key=lambda s: s["lastModifiedIso"], reverse=True)
+    cache_key = (id(store), int(limit))
+    now = time.monotonic()
+    with _RECENT_SESSIONS_LOCK:
+        hit = _RECENT_SESSIONS_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < _RECENT_SESSIONS_TTL:
+            return {"scannedAt": hit[1]["scannedAt"], "sessions": list(hit[1]["sessions"])}
+        ev = _RECENT_SESSIONS_INFLIGHT.get(cache_key)
+        if ev is None:
+            ev = threading.Event()
+            _RECENT_SESSIONS_INFLIGHT[cache_key] = ev
+            is_owner = True
+        else:
+            is_owner = False
+
+    if not is_owner:
+        ev.wait(timeout=5.0)
+        with _RECENT_SESSIONS_LOCK:
+            hit = _RECENT_SESSIONS_CACHE.get(cache_key)
+            if hit is not None:
+                return {"scannedAt": hit[1]["scannedAt"], "sessions": list(hit[1]["sessions"])}
+
     try:
-        archive = lookup(store.home_dir, [s["id"] for s in rows[:limit]])
-    except (sqlite3.Error, OSError):
-        archive = {}
-    items = []
-    for row in rows[:limit]:
-        activity = row.get("activity")
-        if row["sourceApp"] not in ("codex", "claude", "pi"):
-            root = store._find_brain_dir(row["id"], row["sourceApp"])
-            if root:
-                activity = recent_trace(root / ".system_generated/logs/transcript.jsonl")
-        last = (activity or {}).get("latest") or {}
-        updated = max(row["lastModifiedIso"], last.get("end") or last.get("at") or "")
-        archived = archive.get(row["id"].lower())
-        items.append(
-            {
-                "id": row["id"],
-                "archivedAt": archived["updated"] if archived else None,
-                "sourceApp": row["sourceApp"],
-                "lastModifiedIso": updated,
-                "title": scrub_sensitive_text(row["title"]),
-                "workspaceLabel": scrub_sensitive_text(row["workspaceLabel"].removeprefix("External · ")),
-                "activity": activity,
-            }
-        )
-    items.sort(key=lambda item: item["lastModifiedIso"], reverse=True)
-    return {"scannedAt": ts_to_iso(time.time()), "sessions": items}
+        native = store._build_session_index([])[2]
+        external = scan_external_session_summaries(store.home_dir, [], limit=limit, activity=True)
+        rows = sorted([*native, *external], key=lambda s: s["lastModifiedIso"], reverse=True)
+        try:
+            archive = lookup(store.home_dir, [s["id"] for s in rows[:limit]])
+        except (sqlite3.Error, OSError):
+            archive = {}
+        items = []
+        for row in rows[:limit]:
+            activity = row.get("activity")
+            if row["sourceApp"] not in ("codex", "claude", "pi"):
+                root = store._find_brain_dir(row["id"], row["sourceApp"])
+                if root:
+                    activity = recent_trace(root / ".system_generated/logs/transcript.jsonl")
+            last = (activity or {}).get("latest") or {}
+            updated = max(row["lastModifiedIso"], last.get("end") or last.get("at") or "")
+            archived = archive.get(row["id"].lower())
+            items.append(
+                {
+                    "id": row["id"],
+                    "archivedAt": archived["updated"] if archived else None,
+                    "sourceApp": row["sourceApp"],
+                    "lastModifiedIso": updated,
+                    "title": scrub_sensitive_text(row["title"]),
+                    "workspaceLabel": scrub_sensitive_text(row["workspaceLabel"].removeprefix("External · ")),
+                    "activity": activity,
+                }
+            )
+        items.sort(key=lambda item: item["lastModifiedIso"], reverse=True)
+        payload = {"scannedAt": ts_to_iso(time.time()), "sessions": items}
+        with _RECENT_SESSIONS_LOCK:
+            if len(_RECENT_SESSIONS_CACHE) > 32:
+                _RECENT_SESSIONS_CACHE.clear()
+            _RECENT_SESSIONS_CACHE[cache_key] = (time.monotonic(), payload)
+        return {"scannedAt": payload["scannedAt"], "sessions": list(payload["sessions"])}
+    finally:
+        if is_owner:
+            with _RECENT_SESSIONS_LOCK:
+                done_ev = _RECENT_SESSIONS_INFLIGHT.pop(cache_key, None)
+            if done_ev is not None:
+                done_ev.set()
 
 
 def recent_exchange(store, sid: str):

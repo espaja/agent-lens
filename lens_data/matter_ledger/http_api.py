@@ -57,11 +57,13 @@ def _effective_env(home_dir: Optional[os.PathLike[str] | str]) -> Dict[str, str]
 
 def _open_store_and_policy(
     home_dir: Optional[os.PathLike[str] | str] = None,
+    *,
+    keep_open: bool = False,
 ) -> Tuple[SqliteLedgerStore, PolicyOverlay, str]:
     env = _effective_env(home_dir)
     policy = load_policy_overlay(environ=env)
     xdg = resolve_xdg_paths(env, db_path_override=policy.custom_db_path)
-    store = SqliteLedgerStore(xdg.db_path, auto_init=False)
+    store = SqliteLedgerStore(xdg.db_path, auto_init=False, keep_open=keep_open)
     return store, policy, xdg.db_path
 
 
@@ -341,120 +343,128 @@ def list_matters_api_payload(
     home_dir: Optional[os.PathLike[str] | str] = None,
     include_resolved: bool = True,
 ) -> Dict[str, Any]:
-    store, _policy, db_path = _open_store_and_policy(home_dir)
-    now_ts = int(time.time())
-    if not os.path.isfile(db_path):
+    store, _policy, db_path = _open_store_and_policy(home_dir, keep_open=True)
+    try:
+        now_ts = int(time.time())
+        if not os.path.isfile(db_path):
+            return {
+                "ok": True,
+                "mockState": None,
+                "dbInitialized": False,
+                "categories": [],
+                "summary": {
+                    "needsMeCount": 0,
+                    "pinnedCount": 0,
+                    "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
+                    "activeCount": 0,
+                    "ungroundedCount": 0,
+                    "waitingCount": 0,
+                    "proposedCount": 0,
+                    "resolvedCount": 0,
+                    "unassignedTraceCount": 0,
+                },
+                "matters": [],
+                "unassignedTraces": [],
+            }
+
+        with store.read_snapshot():
+            profiles = store.query_profile(
+                include_resolved=include_resolved,
+                include_sunk_proposed=True,
+                now_ts=now_ts,
+            )
+            matter_ids = [prof.id for prof in profiles]
+            traces_by_matter = store.list_traces_by_matters(matter_ids)
+            copies_by_matter = store.read_copies_by_matters(matter_ids)
+            unassigned_raw = store.list_traces(unassigned_only=True, limit=None)
+
+        items: List[Dict[str, Any]] = []
+        categories_seen: List[str] = []
+        needs_me_cnt = 0
+        pinned_cnt = 0
+        active_cnt = 0
+        ungrounded_cnt = 0
+        waiting_cnt = 0
+        proposed_cnt = 0
+        resolved_cnt = 0
+
+        for prof in profiles:
+            if prof.category and prof.category not in categories_seen:
+                categories_seen.append(prof.category)
+            if prof.status_gate == "active":
+                if prof.is_pinned:
+                    pinned_cnt += 1
+                if prof.wake_condition:
+                    waiting_cnt += 1
+                else:
+                    active_cnt += 1
+                if not prof.is_grounded:
+                    ungrounded_cnt += 1
+            elif prof.status_gate == "proposed":
+                proposed_cnt += 1
+            elif prof.status_gate == "resolved":
+                resolved_cnt += 1
+
+            m_traces = traces_by_matter.get(prof.id, [])
+            copies = copies_by_matter.get(prof.id, {})
+            camel_tr_list = [_trace_to_camel(tr, copies) for tr in m_traces]
+            dead_ends: List[Dict[str, Any]] = []
+            if prof.status_gate != "resolved" and prof.dead_ends_hit > 0:
+                dead_ends = [tr for tr in camel_tr_list if tr["kind"] == "dead_end"][-2:]
+
+            blocker_sum: Optional[str] = None
+            blocker_ts: Optional[int] = None
+            if prof.status_gate == "active" and prof.has_open_blocker:
+                blk_traces = [tr for tr in m_traces if tr.kind == "blocker"]
+                if blk_traces:
+                    blocker_sum = blk_traces[-1].summary
+                    blocker_ts = blk_traces[-1].occurred_at if blk_traces[-1].occurred_at is not None else blk_traces[-1].created_at
+
+            parsed_sources = parse_sources_json(prof.sources_json)
+            sess_refs = extract_session_refs_from_matter(m_traces, prof.resume_point)
+
+            camel_item = _profile_to_camel(
+                prof,
+                now_ts=now_ts,
+                recent_dead_ends=dead_ends,
+                latest_blocker_summary=blocker_sum,
+                latest_blocker_ts=blocker_ts,
+                camel_traces=camel_tr_list,
+                sources=parsed_sources,
+                linked_session_count=len(sess_refs),
+                copies=copies,
+            )
+            camel_item["linkedSessionIds"] = [
+                sid for sid, _, _, ref in sess_refs
+                if ref.lower().startswith(("session://", "conversation://"))
+            ]
+            if camel_item["needsMeReason"] is not None:
+                needs_me_cnt += 1
+            items.append(camel_item)
+
+        unassigned_items = [_trace_to_camel(t) for t in reversed(unassigned_raw)]
+
         return {
             "ok": True,
             "mockState": None,
-            "dbInitialized": False,
-            "categories": [],
+            "dbInitialized": True,
+            "categories": categories_seen,
             "summary": {
-                "needsMeCount": 0,
-                "pinnedCount": 0,
+                "needsMeCount": needs_me_cnt,
+                "pinnedCount": pinned_cnt,
                 "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
-                "activeCount": 0,
-                "ungroundedCount": 0,
-                "waitingCount": 0,
-                "proposedCount": 0,
-                "resolvedCount": 0,
-                "unassignedTraceCount": 0,
+                "activeCount": active_cnt,
+                "ungroundedCount": ungrounded_cnt,
+                "waitingCount": waiting_cnt,
+                "proposedCount": proposed_cnt,
+                "resolvedCount": resolved_cnt,
+                "unassignedTraceCount": len(unassigned_raw),
             },
-            "matters": [],
-            "unassignedTraces": [],
+            "matters": items,
+            "unassignedTraces": unassigned_items,
         }
-
-    profiles = store.query_profile(
-        include_resolved=include_resolved,
-        include_sunk_proposed=True,
-        now_ts=now_ts,
-    )
-    items: List[Dict[str, Any]] = []
-    categories_seen: List[str] = []
-    needs_me_cnt = 0
-    pinned_cnt = 0
-    active_cnt = 0
-    ungrounded_cnt = 0
-    waiting_cnt = 0
-    proposed_cnt = 0
-    resolved_cnt = 0
-
-    for prof in profiles:
-        if prof.category and prof.category not in categories_seen:
-            categories_seen.append(prof.category)
-        if prof.status_gate == "active":
-            if prof.is_pinned:
-                pinned_cnt += 1
-            if prof.wake_condition:
-                waiting_cnt += 1
-            else:
-                active_cnt += 1
-            if not prof.is_grounded:
-                ungrounded_cnt += 1
-        elif prof.status_gate == "proposed":
-            proposed_cnt += 1
-        elif prof.status_gate == "resolved":
-            resolved_cnt += 1
-
-        m_traces = store.list_traces(matter_id=prof.id, limit=None)
-        copies = store.read_copy(prof.id)
-        camel_tr_list = [_trace_to_camel(tr, copies) for tr in m_traces]
-        dead_ends: List[Dict[str, Any]] = []
-        if prof.status_gate != "resolved" and prof.dead_ends_hit > 0:
-            dead_ends = [tr for tr in camel_tr_list if tr["kind"] == "dead_end"][-2:]
-
-        blocker_sum: Optional[str] = None
-        blocker_ts: Optional[int] = None
-        if prof.status_gate == "active" and prof.has_open_blocker:
-            blk_traces = [tr for tr in m_traces if tr.kind == "blocker"]
-            if blk_traces:
-                blocker_sum = blk_traces[-1].summary
-                blocker_ts = blk_traces[-1].occurred_at if blk_traces[-1].occurred_at is not None else blk_traces[-1].created_at
-
-        parsed_sources = parse_sources_json(prof.sources_json)
-        sess_refs = extract_session_refs_from_matter(m_traces, prof.resume_point)
-
-        camel_item = _profile_to_camel(
-            prof,
-            now_ts=now_ts,
-            recent_dead_ends=dead_ends,
-            latest_blocker_summary=blocker_sum,
-            latest_blocker_ts=blocker_ts,
-            camel_traces=camel_tr_list,
-            sources=parsed_sources,
-            linked_session_count=len(sess_refs),
-            copies=copies,
-        )
-        camel_item["linkedSessionIds"] = [
-            sid for sid, _, _, ref in sess_refs
-            if ref.lower().startswith(("session://", "conversation://"))
-        ]
-        if camel_item["needsMeReason"] is not None:
-            needs_me_cnt += 1
-        items.append(camel_item)
-
-    unassigned_raw = store.list_traces(unassigned_only=True, limit=None)
-    unassigned_items = [_trace_to_camel(t) for t in reversed(unassigned_raw)]
-
-    return {
-        "ok": True,
-        "mockState": None,
-        "dbInitialized": True,
-        "categories": categories_seen,
-        "summary": {
-            "needsMeCount": needs_me_cnt,
-            "pinnedCount": pinned_cnt,
-            "maxPinned": MAX_ACTIVE_PINNED_MATTERS,
-            "activeCount": active_cnt,
-            "ungroundedCount": ungrounded_cnt,
-            "waitingCount": waiting_cnt,
-            "proposedCount": proposed_cnt,
-            "resolvedCount": resolved_cnt,
-            "unassignedTraceCount": store.count_unassigned_traces(),
-        },
-        "matters": items,
-        "unassignedTraces": unassigned_items,
-    }
+    finally:
+        store.close()
 
 
 def get_matter_detail_api_payload(

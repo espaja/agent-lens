@@ -1,14 +1,3 @@
-.replay-link {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-secondary);
-  text-decoration: none;
-  font-size: var(--text-caption);
-}
-.replay-link:hover {
-  color: var(--text-primary);
-}
 .rp,
 .rp-empty {
   --paper: var(--surface-card);
@@ -329,11 +318,6 @@
   }
   .rp-list button {
     min-height: 44px;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .rp button {
-    transition: none;
   }
 }
 .rp-modes {

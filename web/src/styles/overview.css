@@ -501,3 +501,17 @@
     max-width: 126px;
   }
 }
+
+.br-title-accessible {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.br-heading .rw-tabs { margin-bottom: 0; }
+.br-reading .br-heading { margin-bottom: var(--space-3); }
+.br-reading .br-heading .rw-tabs button { font-size: var(--text-title); }

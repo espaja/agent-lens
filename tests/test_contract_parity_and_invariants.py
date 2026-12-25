@@ -359,7 +359,8 @@ class TestContractParityAndInvariants(unittest.TestCase):
         hall_src = (REPO_ROOT / "web" / "src" / "components" / "BountyHall.tsx").read_text(encoding="utf-8")
         self.assertIn("reconcileMutationResponse", hall_src)
         self.assertIn("await loadBounties({ manual: true })", hall_src)
-        self.assertIn("busyIdsRef.current.has(id)", hall_src)
+        self.assertIn("bountyKey(id, repoPath)", hall_src)
+        self.assertIn("busyIdsRef.current.has(key)", hall_src)
 
     def test_monotonic_tamper_floor_and_fail_closed_gates(self) -> None:
         self.assertEqual(

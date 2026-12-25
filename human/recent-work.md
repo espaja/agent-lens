@@ -1,12 +1,14 @@
 # Recent work
 
-Open Overview → Recent work. Choose a group to see current progress and what remains unconfirmed. History orders changes by evidence date. The session count opens the cited turns by conversation. A single item may span sessions and one session may cover several items. Each citation shows an excerpt of the question and final response. The app offers an archive link only if the archived text matches.
+On macOS, double-click `Backread.command` in the checkout and leave its window open. Chrome opens the local app. Under Overview → Recent work, select a project to jump to a bookmarkable section.
+
+Read the current result alongside what remains uncertain. A comparison can separate delivery from adoption. A timeline can explain changes, and a simple update can stay in prose. Click an underlined phrase or a change with an arrow to open the full conversation at the exact turn. Page in either direction and return to the same phrase. Timeline switches the group to chronological order. The session count expands to show all cited turns by conversation. A single item can span sessions and a session can cover several items. Changed or missing sources are flagged and never silently replaced.
 
 Activity retains tool traces and the original priorities. Reading never updates the matter ledger, attention markers or conversation archive. A reported delivery alone does not establish receipt, approval or merge.
 
 ## Read locally
 
-In a checkout, install dependencies once with `npm --prefix web ci`. Then run the following commands.
+In a checkout, install dependencies once with `npm --prefix web ci`. Use `./Backread.command` for the full app. Run the following commands for a separate offline copy with filtered excerpts under each change. Full conversations and configuration require the local app.
 
 ```sh
 ./scripts/backread recent
@@ -31,3 +33,11 @@ Without an installed synthesis, the page shows visible recent sessions from the 
 Use objects with both `zh-CN` and `en` for every copy field. Group changes by shared outcome. A matching project or date alone is insufficient. The import checks session, turn, timestamp and content. Review the interpretation separately. To exercise the full flow with temporary data, run `python3 -B scripts/check_recent_work.py --mock-only`.
 
 Reading, preparing and exporting use no network or model. Both source packets and snapshots contain private information. Files are created with mode `0600`. Keep them out of repositories and shared folders.
+
+## Compose a reading from the same facts
+
+An optional private `recent-work.a2ui.json` lives beside the installed plan. Use mode `0600`. Set `revision` to the SHA-256 hex digest of the exact bytes of the installed `recent-work.json`. Set `messages` to a list of A2UI 1.0 `updateComponents` messages, at most one per item, with the item ID as `surfaceId`. Loading, refreshing and changing language require no model calls. Recompose after changing the facts. Stale or invalid layouts fall back to text.
+
+- Compose a tree from `root` using `Stack`, `Compare`, `Steps`, `Timeline`, `Fold` and `Fact`. Include each fact once. Keep `/now` and `/boundary` visible. Number `/event0` and later changes by the time of their last citation.
+- Bind each fact's `text` to a path such as `{"@path":"/now"}`. Optional `marks` on the summary use separate Unicode code point ranges `[start,end)` per language and zero-based `event` and `source` indices within that item. Sort sources by time. The layout can only reference existing citations. It cannot provide URLs, actions or new facts.
+- Review the meaning of each link. The client checks structure and indices, and the server checks revision and source identity. See `web/src/utils/readingLayout.ts` and `web/src/components/ReadingSurface.tsx`.

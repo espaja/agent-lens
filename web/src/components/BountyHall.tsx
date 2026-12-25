@@ -23,12 +23,14 @@ import type {
   BountyStatus,
 } from "../types/bounty";
 import type { TpTheme } from "../types/lens";
-import { formatMetricPercent, toBountyCardDisplayMeta, toBountyCardSummary } from "../utils/bountyProjection";
+import { formatMetricPercent, getModeLabel, getStatusLabel, toBountyCardDisplayMeta, toBountyCardSummary } from "../utils/bountyProjection";
 import { BountyCard, type FocusGalleryTier } from "./BountyCard";
 import { ImportBundleModal } from "./ImportBundleModal";
 import { NewBountyModal } from "./NewBountyModal";
 import { BountyLogDrawer } from "./drawers/BountyLogDrawer";
 import { GatePolicyDrawer } from "./drawers/GatePolicyDrawer";
+import { ConfirmCallout } from "./manage/ConfirmCallout";
+import { FeedbackBanner } from "./manage/FeedbackBanner";
 
 export interface BountyHallProps {
   children?: React.ReactNode;
@@ -66,11 +68,44 @@ const DECISION_STATUSES: ReadonlySet<BountyStatus> = new Set([
 ]);
 
 const LIVE_STATUSES: ReadonlySet<BountyStatus> = new Set(["RUNNING", "PENDING"]);
+const CLOSED_STATUSES: ReadonlySet<BountyStatus> = new Set(["MERGED", "PURGED", "REVERTED"]);
+
+type ConfirmableCardAction = "merge" | "purge" | "revert";
+
+interface PendingCardConfirm {
+  key: string;
+  id: string;
+  repoPath: string | null;
+  kind: ConfirmableCardAction;
+  status: BountyStatus;
+  mode: BountyListItem["mode"];
+  mergeCommitSha: string | null;
+}
+
+function isConfirmEligible(item: BountyListItem, kind: ConfirmableCardAction): boolean {
+  if (kind === "merge") return item.status === "READY_TO_MERGE" && item.mode !== "explore";
+  if (kind === "revert") return item.status === "MERGED";
+  return !CLOSED_STATUSES.has(item.status);
+}
+
+function matchesConfirmSnapshot(item: BountyListItem, snap: PendingCardConfirm): boolean {
+  return (
+    isConfirmEligible(item, snap.kind) &&
+    item.status === snap.status &&
+    item.mode === snap.mode &&
+    (item.mergeCommitSha ?? null) === snap.mergeCommitSha
+  );
+}
 
 function classifyGalleryTier(status: BountyStatus): FocusGalleryTier {
   if (DECISION_STATUSES.has(status)) return "decision";
   if (LIVE_STATUSES.has(status)) return "live";
   return "archive";
+}
+
+function bountyKey(id: string, repoPath?: string | null): string {
+  const repo = (repoPath || "").trim();
+  return repo ? `${repo}::${id}` : id;
 }
 
 export function BountyHall({
@@ -97,6 +132,10 @@ export function BountyHall({
   const [defaultRepoPath, setDefaultRepoPath] = useState<string>(() => initialCached?.repoPath ?? "");
   const [metrics, setMetrics] = useState<BountyMetrics>(() => initialCached?.metrics ?? DEFAULT_METRICS);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [loading, setLoading] = useState<boolean>(() => !initialCached);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorDismissed, setLoadErrorDismissed] = useState<boolean>(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingCardConfirm | null>(null);
 
   const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [modalLaunchMode, setModalLaunchMode] = useState<"open_app" | "background">("background");
@@ -105,6 +144,7 @@ export function BountyHall({
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedRepo, setSelectedRepo] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<"overview" | "diff" | "logs">("overview");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -137,8 +177,11 @@ export function BountyHall({
   }, []);
 
   const loadBounties = useCallback(
-    async (_opts?: { manual?: boolean }) => {
+    async (opts?: { manual?: boolean }) => {
       const seq = ++loadSeqRef.current;
+      if (opts?.manual && bounties.length === 0) {
+        setLoading(true);
+      }
       try {
         const res = await fetchBounties(mockState, undefined, repoScope);
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -148,14 +191,23 @@ export function BountyHall({
         const nextMetrics = res.metrics ?? DEFAULT_METRICS;
         setMetrics(nextMetrics);
         onMetricsChange?.(nextMetrics);
+        setLoadError(null);
+        setLoadErrorDismissed(false);
       } catch (err) {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        if (_opts?.manual) {
-          pushToast(err instanceof Error ? err.message : String(err), true);
+        const msg = err instanceof Error ? err.message : String(err);
+        setLoadError(msg);
+        if (opts?.manual) {
+          setLoadErrorDismissed(false);
+          pushToast(msg, true);
+        }
+      } finally {
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          setLoading(false);
         }
       }
     },
-    [mockState, repoScope, onMetricsChange, pushToast],
+    [mockState, repoScope, onMetricsChange, pushToast, bounties.length],
   );
 
   useEffect(() => {
@@ -185,10 +237,31 @@ export function BountyHall({
   useEffect(() => {
     if (!inspectIntent) return;
     setSelectedId(inspectIntent.bountyId);
+    setSelectedRepo(inspectIntent.repoPath?.trim() || null);
     setDrawerInitialTab(inspectIntent.tab ?? "overview");
     setDrawerOpen(true);
     onConsumeInspectIntent?.();
   }, [inspectIntent, onConsumeInspectIntent]);
+
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const match = bounties.find((b) => bountyKey(b.id, b.repoPath) === pendingConfirm.key);
+    if (!match || !matchesConfirmSnapshot(match, pendingConfirm)) {
+      setPendingConfirm(null);
+    }
+  }, [bounties, pendingConfirm]);
+
+  useEffect(() => {
+    if (!pendingConfirm || drawerOpen || modalOpen || bundleOpen || policyOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busyIdsRef.current.has(pendingConfirm.key)) {
+        e.preventDefault();
+        setPendingConfirm(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [pendingConfirm, drawerOpen, modalOpen, bundleOpen, policyOpen]);
 
   const entryLocked = Boolean(metrics.entryLocked) || metrics.revertRate > 0.1;
 
@@ -202,6 +275,8 @@ export function BountyHall({
           target.tagName === "SELECT" ||
           target.isContentEditable);
 
+      if (inEditable || modalOpen || bundleOpen || policyOpen || drawerOpen) return;
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         if (!entryLocked) {
@@ -211,7 +286,6 @@ export function BountyHall({
         return;
       }
 
-      if (inEditable || modalOpen || bundleOpen || policyOpen || drawerOpen) return;
       if (e.key === "n" && !e.metaKey && !e.ctrlKey && !e.altKey && !entryLocked) {
         e.preventDefault();
         setModalLaunchMode("background");
@@ -227,68 +301,199 @@ export function BountyHall({
       if (res && typeof res === "object") {
         if (res.bounty) {
           const updated = res.bounty;
+          const updatedRepo = (updated.repoPath || "").trim();
           setBounties((prev) => {
-            const exists = prev.some((b) => b.id === updated.id);
-            return exists
-              ? prev.map((b) => (b.id === updated.id ? { ...b, ...updated } : b))
-              : [updated, ...prev];
+            if (updatedRepo) {
+              const exactIdx = prev.findIndex((b) => b.id === updated.id && (b.repoPath || "").trim() === updatedRepo);
+              if (exactIdx >= 0) {
+                return prev.map((b, i) => (i === exactIdx ? { ...b, ...updated } : b));
+              }
+              return [updated, ...prev];
+            }
+            const idMatches = prev.filter((b) => b.id === updated.id);
+            if (idMatches.length === 1) {
+              return prev.map((b) => (b.id === updated.id ? { ...b, ...updated } : b));
+            }
+            return prev;
           });
         }
-        if (res.metrics) {
+        if (res.metrics && (repoScope !== "all" || repos.length <= 1)) {
           setMetrics(res.metrics);
           onMetricsChange?.(res.metrics);
         }
       }
       await loadBounties({ manual: true });
     },
-    [loadBounties, onMetricsChange],
+    [loadBounties, onMetricsChange, repoScope, repos.length],
   );
 
   const runCardMutation = useCallback(
-    async (id: string, fn: () => Promise<BountyActionResponse | void>) => {
-      if (busyIdsRef.current.has(id)) return;
-      busyIdsRef.current.add(id);
+    async (
+      id: string,
+      repoPath: string | null | undefined,
+      fn: () => Promise<BountyActionResponse | void>,
+      onSuccessNotice?: (res?: BountyActionResponse | void) => string | null,
+    ) => {
+      const key = bountyKey(id, repoPath);
+      if (busyIdsRef.current.has(key)) return;
+      busyIdsRef.current.add(key);
       syncBusySet();
       try {
         const res = await fn();
         await reconcileMutationResponse(res);
+        const notice = onSuccessNotice?.(res);
+        if (notice) pushToast(notice);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), true);
         await loadBounties({ manual: true });
       } finally {
-        busyIdsRef.current.delete(id);
+        busyIdsRef.current.delete(key);
         syncBusySet();
       }
     },
     [reconcileMutationResponse, loadBounties, pushToast, syncBusySet],
   );
 
-  const openInspect = useCallback((id: string, tab: "overview" | "diff" | "logs" = "overview") => {
-    setSelectedId(id);
-    setDrawerInitialTab(tab);
-    setDrawerOpen(true);
-  }, []);
+  const openInspect = useCallback(
+    (id: string, tab: "overview" | "diff" | "logs" = "overview", repoPath?: string | null) => {
+      setPendingConfirm(null);
+      setSelectedId(id);
+      setSelectedRepo(repoPath?.trim() || null);
+      setDrawerInitialTab(tab);
+      setDrawerOpen(true);
+    },
+    [],
+  );
 
-  const handleCardAction = useCallback(
-    (id: string, kind: BountyActionKind) => {
-      if (kind === "inspect" || kind === "steer") {
-        openInspect(id, "overview");
+  const executeConfirmedCardAction = useCallback(
+    async (target: PendingCardConfirm) => {
+      const { id, repoPath, kind } = target;
+      const current = bounties.find((b) => bountyKey(b.id, b.repoPath) === target.key);
+      if (!current || !matchesConfirmSnapshot(current, target)) {
+        setPendingConfirm(null);
         return;
       }
       if (kind === "merge") {
-        void runCardMutation(id, () => mergeBounty(id));
+        await runCardMutation(
+          id,
+          repoPath,
+          () => mergeBounty(id, undefined, repoPath),
+          (res) => {
+            const sha = res?.bounty?.mergeCommitSha?.slice(0, 7);
+            return tx("bounty.notice.merged", { id, sha: sha ? ` (${sha})` : "" });
+          },
+        );
       } else if (kind === "purge") {
-        void runCardMutation(id, () => purgeBounty(id));
-      } else if (kind === "resume") {
-        void runCardMutation(id, () => resumeBounty(id));
-      } else if (kind === "pause") {
-        void runCardMutation(id, () => pauseBounty(id));
+        await runCardMutation(
+          id,
+          repoPath,
+          () => purgeBounty(id, undefined, repoPath),
+          () => tx("bounty.notice.purged", { id }),
+        );
       } else if (kind === "revert") {
-        void runCardMutation(id, () => revertBounty(id));
+        await runCardMutation(
+          id,
+          repoPath,
+          () => revertBounty(id, undefined, repoPath),
+          (res) => {
+            const sha = res?.bounty?.mergeCommitSha?.slice(0, 7);
+            return tx("bounty.notice.reverted", { id, sha: sha ? ` (${sha})` : "" });
+          },
+        );
+      }
+      setPendingConfirm((prev) => (prev?.key === target.key ? null : prev));
+    },
+    [bounties, runCardMutation, tx],
+  );
+
+  const handleCardAction = useCallback(
+    (id: string, kind: BountyActionKind, repoPath?: string | null) => {
+      if (kind === "inspect" || kind === "steer") {
+        openInspect(id, "overview", repoPath);
+        return;
+      }
+      if (kind === "merge" || kind === "purge" || kind === "revert") {
+        const key = bountyKey(id, repoPath);
+        const item = bounties.find((b) => bountyKey(b.id, b.repoPath) === key);
+        if (!item || !isConfirmEligible(item, kind)) return;
+        setPendingConfirm({
+          key,
+          id,
+          repoPath: repoPath?.trim() || null,
+          kind,
+          status: item.status,
+          mode: item.mode,
+          mergeCommitSha: item.mergeCommitSha ?? null,
+        });
+        return;
+      }
+      if (kind === "resume") {
+        void runCardMutation(
+          id,
+          repoPath,
+          () => resumeBounty(id, repoPath ? { repoPath } : undefined),
+          () => tx("bounty.notice.resumed", { id }),
+        );
+      } else if (kind === "pause") {
+        void runCardMutation(id, repoPath, () => pauseBounty(id, undefined, undefined, repoPath));
       }
     },
-    [openInspect, runCardMutation],
+    [openInspect, runCardMutation, tx],
   );
+
+  const renderCardConfirm = (item: BountyListItem, key: string) => {
+    if (!pendingConfirm || pendingConfirm.key !== key) return undefined;
+    const kind = pendingConfirm.kind;
+    const summary = toBountyCardSummary(item, locale);
+    const meta = toBountyCardDisplayMeta(item);
+    const summaryLine = tx("bounty.confirm.summary", {
+      title: summary.headline,
+      repo: meta.repoName || item.repoPath || "-",
+      mode: getModeLabel(item.mode, locale),
+      status: getStatusLabel(item.status, locale),
+    });
+    const shaShort = item.mergeCommitSha ? item.mergeCommitSha.slice(0, 7) : "";
+    const impact =
+      kind === "purge"
+        ? tx("bounty.confirm.purgeDesc", { id: item.id })
+        : kind === "merge"
+          ? tx("bounty.confirm.mergeDesc", { id: item.id })
+          : shaShort
+            ? tx("bounty.confirm.revertDescSha", { sha: shaShort })
+            : tx("bounty.confirm.revertDesc");
+    const title =
+      kind === "purge"
+        ? tx("bounty.confirm.purgeTitle")
+        : kind === "merge"
+          ? tx("bounty.confirm.mergeTitle", { id: item.id })
+          : tx("bounty.confirm.revertTitle", { id: item.id });
+    const confirmLabel =
+      kind === "purge"
+        ? tx("bounty.confirm.purgeBtn")
+        : kind === "merge"
+          ? tx("bounty.confirm.mergeBtn")
+          : tx("bounty.confirm.revertBtn");
+    const busyLabel =
+      kind === "purge"
+        ? tx("bounty.confirm.purgeBusy")
+        : kind === "merge"
+          ? tx("bounty.confirm.mergeBusy")
+          : tx("bounty.confirm.revertBusy");
+    return (
+      <ConfirmCallout
+        key={`${key}:${kind}`}
+        tone={kind === "purge" ? "danger" : "warn"}
+        title={title}
+        description={`${summaryLine} — ${impact}`}
+        confirmLabel={confirmLabel}
+        busyLabel={busyLabel}
+        cancelLabel={tx("common.action.cancel")}
+        busy={busyIds.has(key)}
+        onConfirm={() => void executeConfirmedCardAction(pendingConfirm)}
+        onCancel={() => setPendingConfirm(null)}
+      />
+    );
+  };
 
   const { decisionItems, liveItems, archiveItems } = useMemo(() => {
     const decision: BountyListItem[] = [];
@@ -326,12 +531,61 @@ export function BountyHall({
             </div>
           )}
 
-          {isEmptyGallery && !children && (
+          {loading && isEmptyGallery && !children && (
+            <div className="bh-state-loading" role="status" aria-live="polite">
+              {tx("bounty.hall.loading")}
+            </div>
+          )}
+
+          {loadError && !loadErrorDismissed && (
+            <FeedbackBanner
+              kind={isEmptyGallery ? "danger" : "warn"}
+              text={tx("bounty.hall.loadFailed")}
+              onDismiss={isEmptyGallery ? undefined : () => setLoadErrorDismissed(true)}
+            >
+              <span className="bh-load-error-detail">{loadError}</span>
+              <div className="drawer-footer-actions">
+                <button
+                  type="button"
+                  data-action="retry-load"
+                  className="tp-keycap bh-compact-btn"
+                  onClick={() => void loadBounties({ manual: true })}
+                >
+                  {tx("bounty.hall.retry")}
+                </button>
+              </div>
+            </FeedbackBanner>
+          )}
+
+          {!loading && !loadError && isEmptyGallery && !children && (
             <div className="bh-calm-empty">
               <h1 className="bh-calm-title">{tx("bounty.calm.title")}</h1>
               {tx("bounty.calm.copy") && (
                 <p className="bh-calm-copy">{tx("bounty.calm.copy")}</p>
               )}
+            </div>
+          )}
+
+          {decisionItems.length > 0 && (
+            <div className="bh-attention-strip" data-slot="tasks-attention-summary">
+              <span>{tx("attention.tasks.summary", { count: decisionItems.length })}</span>
+              <div className="bh-attention-strip-items">
+                {decisionItems.slice(0, 3).map((item) => {
+                  const key = bountyKey(item.id, item.repoPath);
+                  const meta = toBountyCardDisplayMeta(item);
+                  const label = meta.repoName ? `${item.id} · ${meta.repoName}` : item.id;
+                  return (
+                    <button
+                      key={`attn-${key}`}
+                      type="button"
+                      className="bh-keycap-quiet"
+                      onClick={() => openInspect(item.id, "overview", item.repoPath)}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -345,18 +599,20 @@ export function BountyHall({
                 {decisionItems.map((item) => {
                   const summary = toBountyCardSummary(item, locale);
                   const meta = toBountyCardDisplayMeta(item);
+                  const key = bountyKey(item.id, item.repoPath);
                   return (
                     <BountyCard
-                      key={item.id}
+                      key={key}
                       card={summary}
                       tier="decision"
                       repoName={repos.length > 1 ? meta.repoName : undefined}
                       heartbeat={item.heartbeat}
                       mergeCommitSha={item.mergeCommitSha}
-                      busy={busyIds.has(item.id)}
+                      busy={busyIds.has(key)}
                       locale={locale}
-                      onInspect={(id) => openInspect(id)}
-                      onAction={handleCardAction}
+                      confirmSlot={renderCardConfirm(item, key)}
+                      onInspect={(id) => openInspect(id, "overview", item.repoPath)}
+                      onAction={(id, kind) => handleCardAction(id, kind, item.repoPath)}
                     />
                   );
                 })}
@@ -373,17 +629,19 @@ export function BountyHall({
               <div className="bh-live-list">
                 {liveItems.map((item) => {
                   const summary = toBountyCardSummary(item, locale);
+                  const key = bountyKey(item.id, item.repoPath);
                   return (
                     <BountyCard
-                      key={item.id}
+                      key={key}
                       card={summary}
                       tier="live"
                       heartbeat={item.heartbeat}
                       mergeCommitSha={item.mergeCommitSha}
-                      busy={busyIds.has(item.id)}
+                      busy={busyIds.has(key)}
                       locale={locale}
-                      onInspect={(id) => openInspect(id)}
-                      onAction={handleCardAction}
+                      confirmSlot={renderCardConfirm(item, key)}
+                      onInspect={(id) => openInspect(id, "overview", item.repoPath)}
+                      onAction={(id, kind) => handleCardAction(id, kind, item.repoPath)}
                     />
                   );
                 })}
@@ -400,17 +658,19 @@ export function BountyHall({
               <div className="bh-archive-list">
                 {archiveItems.map((item) => {
                   const summary = toBountyCardSummary(item, locale);
+                  const key = bountyKey(item.id, item.repoPath);
                   return (
                     <BountyCard
-                      key={item.id}
+                      key={key}
                       card={summary}
                       tier="archive"
                       heartbeat={item.heartbeat}
                       mergeCommitSha={item.mergeCommitSha}
-                      busy={busyIds.has(item.id)}
+                      busy={busyIds.has(key)}
                       locale={locale}
-                      onInspect={(id) => openInspect(id)}
-                      onAction={handleCardAction}
+                      confirmSlot={renderCardConfirm(item, key)}
+                      onInspect={(id) => openInspect(id, "overview", item.repoPath)}
+                      onAction={(id, kind) => handleCardAction(id, kind, item.repoPath)}
                     />
                   );
                 })}
@@ -502,35 +762,70 @@ export function BountyHall({
         open={drawerOpen}
         bounties={bounties}
         selectedId={selectedId}
+        selectedRepo={selectedRepo}
         initialTab={drawerInitialTab}
         mockState={mockState}
-        onSelectBounty={(id) => setSelectedId(id)}
+        onSelectBounty={(id, repoPath) => {
+          setSelectedId(id);
+          setSelectedRepo(repoPath?.trim() || null);
+        }}
         onJumpToSessions={onJumpToSessions}
-        onOpenAntigravity={async (id) => {
-          const res = await openBountyInAntigravity(id);
+        onOpenAntigravity={async (id, repoPath) => {
+          const res = await openBountyInAntigravity(id, undefined, undefined, repoPath);
           await reconcileMutationResponse(res);
           return res;
         }}
-        onVerifyBounty={async (id) => {
-          await runCardMutation(id, () => verifyBounty(id));
+        onVerifyBounty={async (id, repoPath) => {
+          await runCardMutation(id, repoPath, () => verifyBounty(id, undefined, repoPath));
         }}
-        onResumeBounty={async (id) => {
-          await runCardMutation(id, () => resumeBounty(id));
+        onResumeBounty={async (id, repoPath) => {
+          await runCardMutation(
+            id,
+            repoPath,
+            () => resumeBounty(id, repoPath ? { repoPath } : undefined),
+            () => tx("bounty.notice.resumed", { id }),
+          );
         }}
-        onPauseBounty={async (id) => {
-          await runCardMutation(id, () => pauseBounty(id));
+        onPauseBounty={async (id, repoPath) => {
+          await runCardMutation(id, repoPath, () => pauseBounty(id, undefined, undefined, repoPath));
         }}
-        onMergeBounty={async (id) => {
-          await runCardMutation(id, () => mergeBounty(id));
+        onMergeBounty={async (id, repoPath) => {
+          await runCardMutation(
+            id,
+            repoPath,
+            () => mergeBounty(id, undefined, repoPath),
+            (res) => {
+              const sha = res?.bounty?.mergeCommitSha?.slice(0, 7);
+              return tx("bounty.notice.merged", { id, sha: sha ? ` (${sha})` : "" });
+            },
+          );
         }}
-        onPurgeBounty={async (id) => {
-          await runCardMutation(id, () => purgeBounty(id));
+        onPurgeBounty={async (id, repoPath) => {
+          await runCardMutation(
+            id,
+            repoPath,
+            () => purgeBounty(id, undefined, repoPath),
+            () => tx("bounty.notice.purged", { id }),
+          );
         }}
-        onRevertBounty={async (id) => {
-          await runCardMutation(id, () => revertBounty(id));
+        onRevertBounty={async (id, repoPath) => {
+          await runCardMutation(
+            id,
+            repoPath,
+            () => revertBounty(id, undefined, repoPath),
+            (res) => {
+              const sha = res?.bounty?.mergeCommitSha?.slice(0, 7);
+              return tx("bounty.notice.reverted", { id, sha: sha ? ` (${sha})` : "" });
+            },
+          );
         }}
-        onArchiveImpossible={async (id) => {
-          await runCardMutation(id, () => archiveImpossibleBounty(id));
+        onArchiveImpossible={async (id, repoPath) => {
+          await runCardMutation(
+            id,
+            repoPath,
+            () => archiveImpossibleBounty(id, undefined, repoPath),
+            () => tx("bounty.notice.archived", { id }),
+          );
         }}
         onTargetedFixTriggered={() => {
           void loadBounties({ manual: true });
