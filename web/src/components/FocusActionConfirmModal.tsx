@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import { t, useLocale } from "../i18n/locale";
 import type { BountyListItem } from "../types/bounty";
@@ -8,6 +8,7 @@ import {
   stripLeadingSlashCommand,
   toBountyCardDisplayMeta,
 } from "../utils/bountyProjection";
+import { useDialogSurface } from "./ui/useDialogSurface";
 
 export type FocusConfirmActionKind = "merge" | "revert" | "impossible";
 
@@ -20,15 +21,6 @@ export interface FocusActionConfirmModalProps {
   onConfirm: () => void;
 }
 
-const FOCUSABLE_SELECTOR = [
-  "button:not([disabled])",
-  "[href]",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
-].join(", ");
-
 const ACTION_COPY: Record<
   FocusConfirmActionKind,
   { titleKey: string; descKey: string; submitKey: string; busyKey: string; tone: "warn" | "danger" }
@@ -36,21 +28,21 @@ const ACTION_COPY: Record<
   merge: {
     titleKey: "bounty.confirm.mergeTitle",
     descKey: "bounty.confirm.mergeDesc",
-    submitKey: "bounty.confirm.mergeSubmit",
+    submitKey: "bounty.confirm.mergeBtn",
     busyKey: "bounty.confirm.mergeBusy",
     tone: "warn",
   },
   revert: {
     titleKey: "bounty.confirm.revertTitle",
     descKey: "bounty.confirm.revertDesc",
-    submitKey: "bounty.confirm.revertSubmit",
+    submitKey: "bounty.confirm.revertBtn",
     busyKey: "bounty.confirm.revertBusy",
     tone: "warn",
   },
   impossible: {
     titleKey: "bounty.confirm.impossibleTitle",
     descKey: "bounty.confirm.impossibleDesc",
-    submitKey: "bounty.confirm.impossibleSubmit",
+    submitKey: "bounty.confirm.impossibleBtn",
     busyKey: "bounty.confirm.impossibleBusy",
     tone: "danger",
   },
@@ -67,68 +59,14 @@ export function FocusActionConfirmModal({
   const locale = useLocale();
   const tx = (k: string, params?: Record<string, string | number>) => t(k, params, locale);
 
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
-  const openerRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const frame = window.requestAnimationFrame(() => {
-        cancelBtnRef.current?.focus();
-      });
-      wasOpenRef.current = true;
-      return () => window.cancelAnimationFrame(frame);
-    }
-    if (!open && wasOpenRef.current) {
-      wasOpenRef.current = false;
-      const opener = openerRef.current;
-      openerRef.current = null;
-      if (opener?.isConnected) {
-        opener.focus({ preventScroll: true });
-      }
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busy) {
-          onCancel();
-        }
-        return;
-      }
-      if (e.key === "Tab") {
-        const root = dialogRef.current;
-        if (!root) return;
-        const focusables = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-          (el) => el.offsetParent !== null,
-        );
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (e.shiftKey) {
-          if (!active || active === first || !root.contains(active)) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (!active || active === last || !root.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, busy, onCancel]);
+  const { surfaceRef, backdropProps } = useDialogSurface<HTMLDivElement>({
+    open: Boolean(open && action && bounty),
+    onClose: onCancel,
+    canClose: !busy,
+    escapeDisabled: busy,
+    initialFocusRef: cancelBtnRef,
+  });
 
   if (!open || !action || !bounty) return null;
 
@@ -137,21 +75,22 @@ export function FocusActionConfirmModal({
   const titleText = stripLeadingSlashCommand(bounty.title || "") || bounty.title || bounty.id;
   const modeLabel = getModeLabel(bounty.mode, locale);
   const statusLabel = getStatusLabel(bounty.status, locale);
-  const shortSha = bounty.mergeCommitSha ? bounty.mergeCommitSha.slice(0, 8) : "";
+  const shortSha = bounty.mergeCommitSha ? bounty.mergeCommitSha.slice(0, 7) : "";
   const metaParts = [displayMeta.repoName, modeLabel, statusLabel, shortSha].filter(Boolean);
+  const descText =
+    action === "revert" && shortSha
+      ? tx("bounty.confirm.revertDescSha", { sha: shortSha })
+      : tx(copy.descKey, { id: bounty.id });
 
   return (
     <div
       className="bh-modal-backdrop bh-confirm-backdrop"
       data-slot="focus-confirm-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
-          onCancel();
-        }
-      }}
+      {...backdropProps}
     >
       <div
-        ref={dialogRef}
+        ref={surfaceRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="bh-confirm-title"
@@ -167,7 +106,7 @@ export function FocusActionConfirmModal({
               <AlertTriangle size={18} />
             </span>
             <h2 id="bh-confirm-title" className="bh-confirm-title">
-              {tx(copy.titleKey)}
+              {tx(copy.titleKey, { id: bounty.id })}
             </h2>
           </div>
           <button
@@ -188,7 +127,7 @@ export function FocusActionConfirmModal({
         </div>
 
         <p id="bh-confirm-desc" className="bh-confirm-desc">
-          {tx(copy.descKey)}
+          {descText}
         </p>
 
         <div className="bh-confirm-foot">
