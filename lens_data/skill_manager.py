@@ -1,4 +1,4 @@
-"""Zero-Database Filesystem-Direct Skill & Rule Manager for Agent Lens."""
+"""Manage local skills, rules and hooks with backups."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from .agents_registry import detect_agent_capabilities
-from .config_scanner import discover_projects, iter_skills_from_manifest, scan_configured_hooks
+from .config_scanner import direct_config_path, hook_entries, hook_files, discover_projects, iter_skills_from_manifest, scan_configured_hooks
 from .origin import load_official_plugins_index, resolve_rule_origin, resolve_skill_origin
 from .schema import (
     AuditFinding,
@@ -35,6 +35,7 @@ from .schema import (
     expand_home_path,
     line_count,
     safe_load_json,
+    scrub_sensitive_text,
     slugify_id,
     to_file_url,
     uri_to_path,
@@ -58,6 +59,7 @@ _AUTH_URL_ERROR_MSG = (
 )
 
 _GIT_IGNORE_CACHE: Dict[Tuple[str, str], Tuple[Any, str, str, Dict[str, Any]]] = {}
+_CONFIG_WRITE_LOCK = threading.Lock()
 _MANAGE_INVENTORY_CACHE_LOCK = threading.Lock()
 _MANAGE_INVENTORY_CACHE: Dict[Any, Tuple[Tuple[Tuple[str, int, int], ...], float, Dict[str, Any]]] = {}
 _MANAGE_INVENTORY_CACHE_TTL_SEC = 3.0
@@ -260,6 +262,33 @@ def _parse_skill_metadata(text: str, fallback_name: str) -> Tuple[str, str, str]
         if heading and first_body:
             break
     return fm_name, (fm_name or heading or fallback_name), (desc or first_body or "On-demand workflow and script skill package")
+
+
+def _codex_skill_catalog(home: pathlib.Path) -> List[Dict[str, str]]:
+    """Keep host-owned files separate from managed mounts and estimated usage."""
+    catalog = []
+    for kind, pattern in (
+        ("system", ".codex/skills/.system/*/SKILL.md"),
+        ("cache", ".codex/plugins/cache/*/*/*/skills/*/SKILL.md"),
+    ):
+        for path in sorted(home.glob(pattern)):
+            try:
+                if not path.is_file() or not direct_config_path(path, home):
+                    continue
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    header = stream.read(8192)
+            except OSError:
+                continue
+            _, name, desc = _parse_skill_metadata(header, path.parent.name)
+            catalog.append({
+                "name": scrub_sensitive_text(name),
+                "description": scrub_sensitive_text(desc),
+                "kind": kind,
+                "plugin": path.parents[3].name if kind == "cache" else "",
+                "version": path.parents[2].name if kind == "cache" else "",
+                "path": display_home_path(path, home),
+            })
+    return catalog
 
 
 def _derive_standalone_slug(fm_name: str, filename: str = "", parent_segment: str = "", fallback: str = "skill") -> str:
@@ -1350,7 +1379,7 @@ class SkillManager:
                 shutil.copy2(str(ep), str(bdir / "exclude"))
                 (bdir / "origin-path.txt").write_text(str(ep) + "\n", encoding="utf-8")
             prefix = existing if (not existing or existing.endswith("\n")) else existing + "\n"
-            _atomic_write_text(ep, f"{prefix}# Added by Agent Lens (local only)\n{pat}\n", prefix=".exclude-", copy_mode_from=ep)
+            _atomic_write_text(ep, f"{prefix}# Added by Backread (local only)\n{pat}\n", prefix=".exclude-", copy_mode_from=ep)
             clear_git_ignore_cache()
             return True, str(ep)
         except OSError:
@@ -1685,39 +1714,85 @@ class SkillManager:
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
 
+    def save_hook(self, payload: Dict[str, Any], workspaces: Sequence[WorkspaceNode]) -> Tuple[int, Dict[str, Any]]:
+        command = payload.get("command")
+        if payload.get("confirmed") is not True or not isinstance(command, str) or not command.strip() or "\x00" in command or len(command.encode()) > 32768:
+            return 400, {"ok": False, "error": "invalid_hook"}
+        roots = [None, *(pathlib.Path(ws["fullPath"]) for ws in workspaces)]
+        target = next((p for root in roots for p, _ in hook_files(self.home_dir, self.gemini_dir, root)
+                       if str(p) == payload.get("path") and direct_config_path(p, root or self.home_dir)), None)
+        if target is None or not target.is_file() or not os.access(target, os.W_OK):
+            return 403, {"ok": False, "error": "hook_read_only"}
+        with _CONFIG_WRITE_LOCK:
+            try:
+                original = target.read_bytes()
+                data = json.loads(original)
+                for location, name, event, matcher, previous in hook_entries(data, target.parent.name == ".agents"):
+                    if location != payload.get("location"):
+                        continue
+                    if not previous or previous != payload.get("previous") or previous != scrub_sensitive_text(previous) or (
+                        name, event, matcher
+                    ) != (payload.get("name"), payload.get("eventName"), payload.get("matcher", "")):
+                        break
+                    node = data
+                    for key in location[:-1]:
+                        node = node[key]
+                    node[location[-1]] = command
+                    updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                    backup = self._new_backup_dir("hook") / target.name
+                    shutil.copy2(target, backup)
+                    if backup.read_bytes() != original or target.read_bytes() != original or target.is_symlink():
+                        break
+                    _atomic_write_text(target, updated, prefix=".hook-save-", copy_mode_from=target)
+                    return 200, {"ok": True, "backupPath": str(backup)}
+            except (ValueError, OSError, RecursionError):
+                return 400, {"ok": False, "error": "hook_save_failed"}
+        return 409, {"ok": False, "error": "hook_changed"}
+
+    def _global_rules(self):
+        return (self.gemini_dir / "GEMINI.md", self.home_dir / ".codex/AGENTS.md",
+                self.home_dir / ".codex/AGENTS.override.md", self.home_dir / ".claude/CLAUDE.md")
+
     def _is_allowed_rule_path(self, raw_path: str, workspaces: Sequence[WorkspaceNode]) -> Optional[pathlib.Path]:
         if not raw_path or "\x00" in raw_path or not raw_path.startswith("/") or ".." in (req_p := pathlib.Path(raw_path)).parts:
             return None
         real_str = os.path.realpath(raw_path)
-        gmd = self.gemini_dir / "GEMINI.md"
-        if real_str == os.path.realpath(str(gmd)) or raw_path == str(gmd):
-            return gmd
+        if req_p in self._global_rules() and direct_config_path(req_p, self.home_dir):
+            return req_p
         for ws in workspaces:
             wp = pathlib.Path(ws["fullPath"])
-            for fn in ("AGENTS.md", "GEMINI.md"):
+            for fn in ("AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CLAUDE.md", ".claude/CLAUDE.md"):
                 cand = wp / fn
-                if real_str == os.path.realpath(str(cand)) or raw_path == str(cand):
+                if raw_path == str(cand) and direct_config_path(cand, wp):
                     return cand
             rr = os.path.realpath(str(wp / ".agents" / "rules"))
-            if req_p.suffix.lower() == ".md" and not req_p.name.startswith(".") and os.path.dirname(real_str) == rr and _is_within(rr, os.path.realpath(str(wp))):
+            if direct_config_path(req_p, wp) and req_p.suffix.lower() == ".md" and not req_p.name.startswith(".") and os.path.dirname(real_str) == rr and _is_within(rr, os.path.realpath(str(wp))):
                 return pathlib.Path(real_str)
         return None
 
-    def save_rule_file(self, raw_path: str, content: str, workspaces: Sequence[WorkspaceNode]) -> Tuple[int, Dict[str, Any]]:
+    def save_rule_file(self, raw_path: str, content: str, workspaces: Sequence[WorkspaceNode], *, revision: Optional[str] = None) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(content, str):
             return 400, {"ok": False, "error": "Rule content must be text."}
         if len(content.encode("utf-8")) > MAX_RULE_CONTENT_BYTES:
             return 400, {"ok": False, "error": "Rule file exceeds 512 KB safety limit."}
         if (target := self._is_allowed_rule_path(raw_path, workspaces)) is None:
-            return 403, {"ok": False, "error": "Only ~/.gemini/GEMINI.md or rule files inside discovered workspaces can be edited."}
+            return 403, {"ok": False, "error": "Only recognized rule files can be edited."}
         try:
-            backup_str = ""
-            if target.is_file():
-                bfile = self._new_backup_dir(f"rule-{target.name}") / target.name
-                shutil.copy2(str(target), str(bfile))
-                backup_str = str(bfile)
-            _atomic_write_text(target, content, prefix=".rule-save-", mode=0o644)
-            return 200, {"ok": True, "path": str(target), "lines": _line_count_text(content), "backupPath": backup_str}
+            with _CONFIG_WRITE_LOCK:
+                backup_str = ""
+                original = target.read_bytes() if target.is_file() else None
+                if revision is not None and (original is None or hashlib.sha256(original).hexdigest() != revision):
+                    return 409, {"ok": False, "error": "rule_changed"}
+                mode = 0o644
+                if original is not None:
+                    mode = (target.stat().st_mode & 0o777) | 0o200
+                    bfile = self._new_backup_dir(f"rule-{target.name}") / target.name
+                    shutil.copy2(target, bfile)
+                    backup_str = str(bfile)
+                    if bfile.read_bytes() != original or target.read_bytes() != original or target.is_symlink():
+                        return 409, {"ok": False, "error": "rule_changed"}
+                _atomic_write_text(target, content, prefix=".rule-save-", mode=mode)
+                return 200, {"ok": True, "path": str(target), "lines": _line_count_text(content), "backupPath": backup_str}
         except OSError as exc:
             return 500, {"ok": False, "error": f"Save failed: {exc}"}
 
@@ -2201,20 +2276,26 @@ class SkillManager:
                 if not rpath.is_file() or (rr := os.path.realpath(str(rpath))) in seen_rules:
                     return
                 seen_rules.add(rr)
-                raw_txt, ro = rpath.read_text(encoding="utf-8", errors="replace")[:MAX_RULE_CONTENT_BYTES], not os.access(str(rpath), os.W_OK)
+                with rpath.open("rb") as stream:
+                    raw = stream.read(MAX_RULE_CONTENT_BYTES + 1)
+                raw_txt = raw[:MAX_RULE_CONTENT_BYTES].decode("utf-8", errors="replace")
+                ro = (not os.access(rpath, os.W_OK) or len(raw) > MAX_RULE_CONTENT_BYTES
+                      or self._is_allowed_rule_path(str(rpath), workspaces) is None)
             except OSError:
                 return
             managed_rules.append({
-                "id": f"rule-{slugify_id((ws_id or 'global') + '-' + rpath.name)}", "title": title, "scope": scope, "scopeLabel": slbl,
+                "id": f"rule-{slugify_id((ws_id or 'global') + '-' + rpath.parent.name + '-' + rpath.name)}", "title": title, "scope": scope, "scopeLabel": slbl,
+                "revision": hashlib.sha256(raw).hexdigest(),
                 "workspaceId": ws_id, "workspaceLabel": ws_lbl, "origin": r_orig, "originLabel": r_lbl, "path": str(rpath),
                 "displayPath": display_path(rpath, self.home_dir), "lines": _line_count_text(raw_txt), "tokens": max(1, len(raw_txt) // 4),
                 "readOnlyOnDisk": ro, "content": raw_txt, "fileUrl": to_file_url(rpath),
             })
 
-        _add_rule(self.gemini_dir / "GEMINI.md", "GEMINI.md Global Rules", "global", "Global Rule", "", "Global")
+        for path in self._global_rules():
+            _add_rule(path, f"{path.name} Global Rules", "global", "Global Rule", "", "Global")
         for ws in workspaces:
             wp = pathlib.Path(ws["fullPath"])
-            for fn in ("AGENTS.md", "GEMINI.md"):
+            for fn in ("AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CLAUDE.md", ".claude/CLAUDE.md"):
                 _add_rule(wp / fn, f"{ws['label']} · {fn}", "workspace", "Workspace Rule", ws["id"], ws["label"])
             try:
                 if (rd := wp / ".agents" / "rules").is_dir():
@@ -2230,19 +2311,19 @@ class SkillManager:
             for idx, hk in enumerate(raw_hooks):
                 name = str(hk.get("name") or f"hook-{idx + 1}").strip()
                 slbl = str(hk.get("scopeLabel") or ("Workspace" if ws_id else "Global")).strip()
-                scope = "workspace" if slbl.lower() == "workspace" or ws_id else "global"
+                scope = "workspace" if slbl.lower() == "workspace" else "global"
                 fp_s = str(hk.get("filePath") or "").strip()
-                if (scope == "global" and ws_id) or (dedup := (scope, name.lower(), fp_s)) in seen_hooks:
+                if (scope == "global" and ws_id) or (dedup := (scope, tuple(hk["location"]), fp_s)) in seen_hooks:
                     continue
                 seen_hooks.add(dedup)
                 ev = str(hk.get("eventName") or "").strip() or (name.split(":", 1)[1].strip() if ":" in name else name)
                 managed_hooks.append({
                     "id": f"hook:{scope}:{ws_id or 'global'}:{len(managed_hooks) + 1}", "name": name, "scope": scope, "scopeLabel": slbl,
                     "workspaceId": ws_id, "workspaceLabel": ws_lbl or "Global",
-                    "agent": "claude" if ".claude" in fp_s else ("antigravity" if (".agents" in fp_s or ".gemini" in fp_s) else "agent"),
+                    "agent": hk["agent"], "location": hk["location"],
                     "eventName": ev, "filePath": fp_s, "displayPath": display_home_path(pathlib.Path(fp_s), self.home_dir) if fp_s else "",
                     "commandSummary": str(hk.get("commandSummary") or ""), "command": str(hk.get("command") or hk.get("commandSummary") or ""),
-                    "readOnly": True, **({"matcher": str(hk["matcher"])} if hk.get("matcher") else {}),
+                    "readOnly": hk["readOnly"], **({"matcher": str(hk["matcher"])} if hk.get("matcher") else {}),
                 })
 
         _add_hooks(scan_configured_hooks(self.home_dir, self.gemini_dir, None), "", "Global")
@@ -2255,6 +2336,7 @@ class SkillManager:
             "configInfo": cfg.to_config_info(home_dir=self.home_dir, store_dir=self.store_dir, backup_root=self.backup_root, code_root=self.code_root),
             "agentCapabilities": detect_agent_capabilities(self.home_dir),
             "skills": managed_skills, "rules": managed_rules, "hooks": managed_hooks,
+            "codexCatalog": _codex_skill_catalog(self.home_dir),
             "plugins": [dict(it) for it in (gb_items or ()) if isinstance(it, dict) and it.get("kind") == "plugin"],
             "mcpServers": [dict(it) for it in (gb_items or ()) if isinstance(it, dict) and it.get("kind") == "mcp"],
             "projects": discover_projects(self.gemini_dir),
@@ -2264,6 +2346,7 @@ class SkillManager:
         }
 
         watched = [
+            *(str(p) for p in self._global_rules()), *(str(p) for p, _ in hook_files(self.home_dir, self.gemini_dir)),
             str(self.store_dir), str(self.gemini_dir / "GEMINI.md"), str(self.gemini_dir / "config" / "skills.json"),
             str(self.gemini_dir / "config" / "config.json"), str(self.global_agents_dir / "skills"), str(self.global_agents_dir / "hooks.json"),
             str(self.home_dir / ".claude" / "skills"), str(self.home_dir / ".claude" / "settings.json"),
@@ -2271,7 +2354,7 @@ class SkillManager:
         ]
         for ws in workspaces:
             wp = pathlib.Path(ws["fullPath"])
-            watched.extend(str(wp / s) for s in ("AGENTS.md", "GEMINI.md", ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".agents/hooks.json", ".claude/skills", ".claude/settings.json", ".gemini/settings.json", ".gitignore"))
+            watched.extend(str(wp / s) for s in ("AGENTS.md", "GEMINI.md", "CLAUDE.md", "AGENTS.override.md", ".claude/CLAUDE.md", ".claude/settings.local.json", ".codex/hooks.json", ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".agents/hooks.json", ".claude/skills", ".claude/settings.json", ".gemini/settings.json", ".gitignore"))
             if (ep := _resolve_local_git_exclude_path(wp)) is not None:
                 watched.append(str(ep))
 

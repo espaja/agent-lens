@@ -22,8 +22,8 @@ const SLASH_DIRECTIVE_PREFIX_RE =
 const LEADING_SLASH_CMD_RE = /^\/[A-Za-z0-9_-]+\s*(?:[:\-–—]\s*)?/i;
 
 function lookupBountyText(key: string, locale: Locale = "en"): string {
-  const dict = locale === "zh-CN" ? BOUNTY_ZH_CN : BOUNTY_EN;
-  return dict[key] ?? BOUNTY_EN[key] ?? key;
+  const dict: Record<string, string> = locale === "zh-CN" ? BOUNTY_ZH_CN : BOUNTY_EN;
+  return dict[key] ?? key;
 }
 
 export function stripLeadingSlashCommand(raw: string): string {

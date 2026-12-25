@@ -141,6 +141,13 @@ export function ManageView({
       const data = await fetchManageInventory();
       if (seq !== inventoryReqSeqRef.current || !mountedRef.current) return;
       setInventory(data);
+      if (!data.usageTelemetry) {
+        void fetchManageInventory(undefined, true).then(full => {
+          if (seq === inventoryReqSeqRef.current && mountedRef.current) setInventory(full);
+        }).catch(() => {
+          if (seq === inventoryReqSeqRef.current) document.documentElement.dataset.usageUnavailable = "true";
+        });
+      }
       if (!scopePinnedRef.current) {
         scopePinnedRef.current = true;
         setActiveScopeId(resolveDefaultScopeId(data));

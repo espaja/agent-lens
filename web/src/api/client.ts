@@ -230,7 +230,7 @@ function buildFilePreviewUrl(absPath: string, lines = 100, opts?: { startLine?: 
   return appendMockStateParam(`${API_BASE}/preview?${params.toString()}`);
 }
 
-const buildManageInventoryUrl = () => appendMockStateParam(`${API_BASE}/manage/inventory`);
+const buildManageInventoryUrl = (usage = false) => appendMockStateParam(`${API_BASE}/manage/inventory${usage ? "" : "?usage=0"}`);
 
 export const getCachedSnapshot = (opts?: SnapshotQueryOpts) => http.getCached<SnapshotResponse>(buildSnapshotUrl(opts));
 export const prefetchSnapshot = (opts?: SnapshotQueryOpts) => http.prefetch<SnapshotResponse>(buildSnapshotUrl(opts));
@@ -252,7 +252,9 @@ export const fetchFilePreview = (absPath: string, lines = 100, signal?: AbortSig
 
 export const getCachedManageInventory = () => http.getCached<ManageInventoryResponse>(buildManageInventoryUrl());
 export const prefetchManageInventory = () => http.prefetch<ManageInventoryResponse>(buildManageInventoryUrl());
-export const fetchManageInventory = (signal?: AbortSignal) => http.get<ManageInventoryResponse>(buildManageInventoryUrl(), signal);
+export const fetchManageInventory = (signal?: AbortSignal, usage = false) => http.get<ManageInventoryResponse>(buildManageInventoryUrl(usage), signal);
+export const saveHook = (payload: { path: string; previous: string; location: (string | number)[]; command: string; name: string; eventName: string; matcher?: string; confirmed: true }) =>
+  http.post<{ok: boolean; backupPath: string}>(`${API_BASE}/hooks/save`, payload);
 
 export const inspectSkillSource = (input: string | { source?: string; upload?: SkillUploadPayload }, signal?: AbortSignal) =>
   http.post<SkillInspectResponse>(`${API_BASE}/skills/inspect`, typeof input === "string" ? { source: input } : input, signal, { invalidateCache: false });
@@ -273,7 +275,7 @@ export const syncManagedCopies = (payload: { canonicalPath: string; slug: string
 export const uninstallSkill = (payload: { canonicalPath: string; slug: string; removeStore: boolean }, signal?: AbortSignal) =>
   http.post<SkillUninstallResponse>(`${API_BASE}/skills/uninstall`, payload, signal);
 
-export const saveRuleFile = (payload: { path: string; content: string }, signal?: AbortSignal) =>
+export const saveRuleFile = (payload: { path: string; content: string; revision?: string }, signal?: AbortSignal) =>
   http.post<RuleSaveResponse>(`${API_BASE}/rules/save`, payload, signal);
 
 export const checkSkillUpdates = (payload: { canonicalPath?: string; slug?: string; checkAll?: boolean }, signal?: AbortSignal) =>
