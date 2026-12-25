@@ -1,4 +1,4 @@
-/* Global Shell & Borderless Translucent Topbar (DESIGN.md §1–§2) */
+/* App shell and navigation */
 
 .al-shell {
   display: flex;
@@ -49,20 +49,13 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: var(--text-body);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-size: var(--text-display);
+  text-decoration: none;
+  font-weight: 650;
+  letter-spacing: -0.04em;
   color: var(--text-primary);
   white-space: nowrap;
   user-select: none;
-}
-
-.bh-brand-mark {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--text-primary);
-  flex-shrink: 0;
 }
 
 /* Entry Lock Indicator (shown ONLY when entryLocked === true, monochrome so chroma <= 15) */
@@ -80,7 +73,7 @@
   white-space: nowrap;
 }
 
-/* Centered 3-Tab Navigation with Zero-Jitter Fixed Slots */
+/* Primary navigation */
 .bh-nav-group {
   display: inline-flex;
   align-items: center;
@@ -275,19 +268,79 @@
   gap: var(--space-6);
 }
 
+.guide-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.guide-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.guide-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.guide-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+
+.guide-jump-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.guide-content:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.guide-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.guide-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .guide-h1 {
   margin: 0;
   font-size: var(--text-display);
 }
 
 .guide-h2 {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   font-size: var(--text-title);
 }
 
 .guide-h3 {
-  margin: var(--space-2) 0 var(--space-1);
+  margin: var(--space-1) 0 0;
   font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .guide-p,
@@ -295,6 +348,7 @@
   margin: 0;
   font-size: var(--text-body);
   color: var(--text-secondary);
+  line-height: var(--leading-relaxed);
 }
 
 .guide-diag-grid {
@@ -304,9 +358,65 @@
 }
 
 .guide-diag-card {
-  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   border-radius: var(--radius-md);
+  background: var(--surface-card);
   border: 1px solid var(--border-hairline);
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.diag-pill.is-error {
+  color: var(--status-danger-ink);
+  background: var(--status-danger-soft);
+  border-color: var(--status-danger-border);
+}
+
+.diag-pill.is-timeout {
+  color: var(--status-blocked-ink);
+  background: var(--status-blocked-soft);
+  border-color: var(--status-blocked-border);
+}
+
+.diag-pill.is-permission {
+  color: var(--status-info-ink);
+  background: var(--status-info-soft);
+  border-color: var(--status-info-border);
+}
+
+.diag-pill.is-benign {
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border-color: var(--border-subtle);
+}
+
+.guide-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
 }
 
 .guide-table {
@@ -376,8 +486,9 @@
 
 @media (max-width: 720px) {
   .bh-topbar {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: var(--space-1);
+    grid-template-columns: 1fr auto;
+    grid-template-rows: 44px 38px;
+    gap: 0;
     padding: 0 var(--space-2);
   }
 
@@ -385,7 +496,6 @@
     gap: 6px;
   }
 
-  .bh-brand-text,
   .bh-lock-text {
     display: none;
   }
@@ -395,7 +505,8 @@
   }
 
   .bh-nav-group {
-    justify-content: center;
+    grid-area: 2 / 1 / 3 / -1;
+    justify-content: space-between;
     gap: 2px;
     min-width: 0;
   }

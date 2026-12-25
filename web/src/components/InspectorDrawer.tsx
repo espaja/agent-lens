@@ -4,8 +4,8 @@ import { fetchFilePreview, getCachedFilePreview, isAbsoluteLocalPath } from "../
 import { t } from "../i18n/locale";
 import type { InspectorPayload, ManageIntent, PreviewResponse } from "../types/lens";
 import { originClassName } from "../utils/inspectorBuilders";
-import { ModalSurface } from "./common/ModalSurface";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
+import { useDialogSurface } from "./ui/useDialogSurface";
 
 function useIsMobileViewport(): boolean {
   const [m, setM] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 960px)").matches);
@@ -38,6 +38,12 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const { copiedKey, handleCopyText } = useClipboardCopy();
+  const { surfaceRef, backdropProps } = useDialogSurface<HTMLElement>({
+    open: Boolean(current),
+    onClose,
+    escapeDisabled: escapeSuppressed,
+    contentKey: current ? `${stack.length}:${current.id}` : null,
+  });
 
   useEffect(() => {
     if (!current || escapeSuppressed || !canGoBack) return;
@@ -70,20 +76,11 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
   const hasFooter = Boolean(current.actionManageIntent || current.actionSessionId || current.actionWorkspaceId || fileUrl);
 
   return (
-    <ModalSurface
-      open={Boolean(current)}
-      as="aside"
-      onClose={onClose}
-      escapeDisabled={escapeSuppressed}
-      contentKey={`${stack.length}:${current.id}`}
-      backdropClassName="tp-sheet-backdrop tp-inspector-layer"
-      className="tp-sheet tp-inspector-sheet"
-      ariaLabelledBy="tp-inspector-title"
-      surfaceProps={{ "data-slot": "inspector-drawer" }}
-    >
-      <div className="tp-sheet-head">
-        <div className="tp-sheet-head-copy">
-          <h2 id="tp-inspector-title" className="tp-sheet-title">{current.title}</h2>
+    <div className="tp-sheet-backdrop tp-inspector-layer" {...backdropProps}>
+      <aside ref={surfaceRef} tabIndex={-1} data-slot="inspector-drawer" className="tp-sheet tp-inspector-sheet" role="dialog" aria-modal="true" aria-labelledby="tp-inspector-title">
+        <div className="tp-sheet-head">
+          <div className="tp-sheet-head-copy">
+            <h2 id="tp-inspector-title" className="tp-sheet-title">{current.title}</h2>
             {(current.originLabel || current.subtitle) && (
               <p className="tp-sheet-sub tp-mono">
                 {current.originLabel && <><span className={originClassName(current.origin)}>{current.originLabel}</span>{current.subtitle ? " · " : ""}</>}
@@ -102,15 +99,15 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
             <div className="tp-inspector-block">
               <div className="tp-inspector-block-head">
                 <span className="tp-inspector-label">{t("sessions.inspector.localPath")}</span>
-                <button type="button" className="tp-keycap is-subtle" style={{ minHeight: "var(--control-h-sm)", padding: "0 var(--space-2)" }} onClick={() => handleCopyText(`path:${current.id}`, current.path!)} aria-label={t("sessions.inspector.copyLocalPathAria")}>
-                  {copiedKey === `path:${current.id}` ? <><Check size={12} color="var(--tp-green)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("common.action.copyPath")}</span></>}
+                <button type="button" className="tp-keycap bh-compact-btn is-subtle" onClick={() => handleCopyText(`path:${current.id}`, current.path!)} aria-label={t("sessions.inspector.copyLocalPathAria")}>
+                  {copiedKey === `path:${current.id}` ? <><Check size={12} color="var(--status-ready-ink)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("common.action.copyPath")}</span></>}
                 </button>
               </div>
               <div className="tp-popover-code">{current.path}</div>
             </div>
           )}
           {current.scope && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.scope")}</span><p className="tp-popover-meta">{current.scope}</p></div>}
-          {current.suggestedAction && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.suggestedAction")}</span><div className="tp-popover-code" style={{ borderColor: "var(--tp-orange)" }}>{current.suggestedAction}</div></div>}
+          {current.suggestedAction && <div className="tp-inspector-block"><span className="tp-inspector-label">{t("sessions.inspector.suggestedAction")}</span><div className="tp-popover-code" style={{ borderColor: "var(--status-blocked-border)" }}>{current.suggestedAction}</div></div>}
 
           {current.relatedItems && current.relatedItems.length > 0 && (
             <div className="tp-inspector-block">
@@ -151,8 +148,8 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
               <div className="tp-inspector-block-head">
                 <span className="tp-inspector-label">{current.bodyLabel || t("sessions.inspector.sourcePreview")}{previewMeta ? ` · ${previewMeta}` : ""}</span>
                 {previewText && (
-                  <button type="button" className="tp-keycap is-subtle" style={{ minHeight: "var(--control-h-sm)", padding: "0 var(--space-2)" }} onClick={() => handleCopyText(`content:${current.id}`, previewText)} aria-label={t("sessions.inspector.copyContentAria")}>
-                    {copiedKey === `content:${current.id}` ? <><Check size={12} color="var(--tp-green)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("sessions.inspector.copy")}</span></>}
+                  <button type="button" className="tp-keycap bh-compact-btn is-subtle" onClick={() => handleCopyText(`content:${current.id}`, previewText)} aria-label={t("sessions.inspector.copyContentAria")}>
+                    {copiedKey === `content:${current.id}` ? <><Check size={12} color="var(--status-ready-ink)" /><span>{t("common.action.copied")}</span></> : <><Copy size={12} /><span>{t("sessions.inspector.copy")}</span></>}
                   </button>
                 )}
               </div>
@@ -171,6 +168,7 @@ export function InspectorDrawer({ stack, escapeSuppressed = false, onClose, onBa
             </div>
           </div>
         )}
-    </ModalSurface>
+      </aside>
+    </div>
   );
 }

@@ -155,7 +155,7 @@ export function BundleImportPanel({ skills, resetNonce, copiedKey, onCopy, onClo
                   const scopes = [...(item.global ? [t("manage.common.global")] : []), ...(item.matchedWorkspaces.length ? [item.matchedWorkspaces.join(", ")] : [])];
                   return (
                     <div key={`${item.slug}-${idx}`} className="path-preview-row">
-                      <span><strong style={{ color: "var(--ink)" }}>{item.slug}</strong> · <span className={st.className}>{st.label}</span></span>
+                      <span><strong style={{ color: "var(--text-primary)" }}>{item.slug}</strong> · <span className={st.className}>{st.label}</span></span>
                       <span className="text-muted path-preview-val">{scopes.length ? scopes.join(" · ") : t("manage.common.localStoreShort")}{item.agents.length ? ` · ${formatAgentList(item.agents)}` : ""}</span>
                     </div>
                   );

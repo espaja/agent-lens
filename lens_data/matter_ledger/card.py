@@ -284,7 +284,7 @@ def write_card(payload: Mapping, *, home: Path, dry_run: bool = False) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Read one reviewed matter from standard input")
+    parser = argparse.ArgumentParser(prog="backread write-card", description="Read one reviewed matter from standard input")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:

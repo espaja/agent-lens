@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single fail-closed Outer Harness merge gate for Agent Lens.
+# Full, fail-closed acceptance for Backread merges and releases.
 # Runs: anti_tamper -> repo_hygiene -> ast_grep -> typecheck_and_build -> unit_tests -> ui_smoke
 # and writes canonical camelCase GateReport JSON to .gate_artifacts/last_gate_report.json.
 
@@ -183,7 +183,8 @@ if details_path:
     p = Path(details_path)
     if p.is_file():
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        diagnostics = "\n".join(lines[-80:])
+        errors = [ln for ln in lines[:-80] if ln.startswith(("FAIL: ", "ERROR: "))]
+        diagnostics = "\n".join(errors[:30] + lines[-80:])
 
 duration_ms = max(0, int(round((time.time() - start_ts) * 1000.0)))
 bounty_id = os.environ.get("BOUNTY_ID", "").strip() or "local"
@@ -223,181 +224,15 @@ fail_stage() {
   exit "$code"
 }
 
-# Stage 1: Anti-tamper check (fail-closed + monotonic manifest floor)
-# Note: --allow-staged-protected (pre-commit) and --author are strictly refused inside bounty / non-interactive runs.
-BASE_REF="${GATE_BASE_REF:-HEAD}"
-MANIFEST_PATH="${REPO_ROOT}/.harness/manifest.json"
-CUR_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
-if [[ -n "${BOUNTY_FILE:-}" || -n "${AGENT_LENS_NONINTERACTIVE:-}" || "$CUR_BRANCH" == bounty/* ]]; then
-  ALLOW_STAGED_PROTECTED=0
-  AUTHOR_MODE=0
-fi
-
-: >"$TMP_LOG"
-"$PYTHON_BIN" - "$MANIFEST_PATH" "$BASE_REF" "$ALLOW_STAGED_PROTECTED" "$AUTHOR_MODE" >"$TMP_LOG" 2>&1 <<'PY'
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
-
-manifest_path = Path(sys.argv[1])
-base_ref = sys.argv[2]
-allow_staged = sys.argv[3] == "1"
-author_mode = sys.argv[4] == "1"
-
-if not manifest_path.is_file():
-    print(f"Missing harness manifest: {manifest_path}")
-    sys.exit(2)
-
-try:
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-except (OSError, ValueError) as exc:
-    print(f"Failed to parse harness manifest {manifest_path}: {exc}")
-    sys.exit(2)
-
-if not isinstance(data, dict):
-    print(f"Harness manifest root must be a JSON object: {manifest_path}")
-    sys.exit(2)
-
-raw_manifest_protected = data.get("protected_paths")
-if not isinstance(raw_manifest_protected, list) or not raw_manifest_protected:
-    print(f"Manifest protected_paths must be a non-empty list: {manifest_path}")
-    sys.exit(2)
-
-manifest_protected = []
-for entry in raw_manifest_protected:
-    if not isinstance(entry, str) or not entry.strip():
-        print(f"Invalid protected_paths entry in manifest: {entry!r}")
-        sys.exit(2)
-    manifest_protected.append(entry.strip())
-
-extra_protected = []
-raw_env = os.environ.get("GATE_PROTECTED_PATHS")
-if raw_env is not None and raw_env.strip() != "":
-    s = raw_env.strip()
-    if s.startswith("["):
-        try:
-            parsed = json.loads(s)
-        except ValueError as exc:
-            print(f"Invalid JSON in GATE_PROTECTED_PATHS: {exc}")
-            sys.exit(2)
-        if not isinstance(parsed, list):
-            print("GATE_PROTECTED_PATHS JSON must be a list")
-            sys.exit(2)
-        for p in parsed:
-            if not isinstance(p, str):
-                print("GATE_PROTECTED_PATHS JSON entries must be strings")
-                sys.exit(2)
-            if p.strip():
-                extra_protected.append(p.strip())
-    else:
-        sep = "\n" if "\n" in s else (":" if ":" in s else ",")
-        extra_protected = [p.strip() for p in s.split(sep) if p.strip()]
-
-# Monotonic floor: manifest protected_paths can never be cleared or shrunk
-protected = list(dict.fromkeys([*manifest_protected, *extra_protected]))
-
-if author_mode:
-    sys.exit(0)
-
-has_base = subprocess.run(
-    ["git", "rev-parse", "--verify", base_ref],
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-).returncode == 0
-
-tampered = []
-seen = set()
-
-def add_lines(out: str) -> None:
-    for line in out.splitlines():
-        item = line.strip()
-        if item and item not in seen:
-            seen.add(item)
-            tampered.append(item)
-
-for path in protected:
-    if allow_staged:
-        # In interactive pre-commit on main, allow explicitly staged protected changes while catching unstaged/untracked drift
-        r_unstaged = subprocess.run(["git", "diff", "--name-only", "--", path], capture_output=True, text=True)
-        add_lines(r_unstaged.stdout)
-    else:
-        if has_base:
-            r1 = subprocess.run(["git", "diff", "--name-only", base_ref, "--", path], capture_output=True, text=True)
-            add_lines(r1.stdout)
-        r2 = subprocess.run(["git", "diff", "--cached", "--name-only", "--", path], capture_output=True, text=True)
-        add_lines(r2.stdout)
-    r3 = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "--", path], capture_output=True, text=True)
-    add_lines(r3.stdout)
-
-if tampered:
-    print("Tampered protected paths:")
-    for item in tampered:
-        print(f"  - {item}")
-    sys.exit(10)
-sys.exit(0)
-PY
+# Stages 1 and 2 use the same protection floor and privacy rules as local commits.
+"$PYTHON_BIN" -B .harness/repo_checks.py protect "${GATE_BASE_REF:-HEAD}" \
+  "$ALLOW_STAGED_PROTECTED" "$AUTHOR_MODE" >"$TMP_LOG" 2>&1
 RC=$?
 if [[ "$RC" -ne 0 ]]; then
   fail_stage "anti_tamper" "$RC" "Protected paths modified or manifest invalid"
 fi
 
-# Stage 2: Repo hygiene, PII, and legacy retirement check
-: >"$TMP_LOG"
-"$PYTHON_BIN" - "$REPO_ROOT" >"$TMP_LOG" 2>&1 <<'PY'
-import pathlib
-import re
-import subprocess
-import sys
-
-repo_root = pathlib.Path(sys.argv[1]).resolve()
-proc = subprocess.run(
-    ["git", "-C", str(repo_root), "ls-files"],
-    capture_output=True,
-    text=True,
-    check=True,
-)
-tracked = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-if not tracked:
-    raise SystemExit("FAIL: git ls-files returned 0 tracked files")
-
-bad_artifact_re = re.compile(
-    r"(?:^|/)(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|venv|env|node_modules|\.ui-loop|\.tmp|\.gate_artifacts|\.bounties|IMPOSSIBLE\.md|\.DS_Store)(?:/|$)"
-    r"|\.(?:pyc|pyo|tsbuildinfo|db|db-wal|db-shm|sqlite|sqlite3)$"
-    r"|^web/(?:dist|\.vite)(?:/|$)"
-)
-retired_re = re.compile(r"^(?:lens_data/flywheel/|prototype/|scripts/converge\.py$|manifests/|flywheel\.config\.json$)")
-personal_home_re = re.compile(r"/(?:Users|home)/(?!example(?:/|$)|alice(?:/|$))[A-Za-z0-9._-]+/")
-private_ipv4_re = re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
-
-errors = []
-for rel in tracked:
-    fpath = repo_root / rel
-    if not fpath.exists():
-        continue
-    if bad_artifact_re.search(rel):
-        errors.append(f"Tracked cache/artifact/DB file: {rel}")
-    if retired_re.search(rel):
-        errors.append(f"Retired legacy path still tracked: {rel}")
-    if not fpath.is_file():
-        continue
-    try:
-        text = fpath.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        continue
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if personal_home_re.search(line):
-            errors.append(f"Personal host path in {rel}:{lineno}")
-        if private_ipv4_re.search(line):
-            errors.append(f"Private IPv4 address in {rel}:{lineno}")
-
-if errors:
-    for err in errors[:30]:
-        print(err)
-    raise SystemExit(1)
-print(f"Hygiene OK ({len(tracked)} tracked files checked)")
-PY
+"$PYTHON_BIN" -B .harness/repo_checks.py hygiene >"$TMP_LOG" 2>&1
 RC=$?
 if [[ "$RC" -ne 0 ]]; then
   fail_stage "repo_hygiene" "$RC" "Repository hygiene or PII policy violation"
@@ -486,7 +321,16 @@ fi
 "$PYTHON_BIN" -m unittest discover -s tests -p "test_*.py" -v >"$TMP_LOG" 2>&1
 RC=$?
 if [[ "$RC" -ne 0 ]]; then
-  fail_stage "unit_tests" "$RC" "tests unit suite failed"
+  # Explain missing capabilities without suppressing other failures or allowing a release.
+  reason="tests unit suite failed"
+  if grep -q 'self.socket.bind(self.server_address)' "$TMP_LOG" &&
+     grep -q 'PermissionError: .*Operation not permitted' "$TMP_LOG"; then
+    reason="$reason. Local port binding denied, integration checks incomplete"
+  fi
+  if grep -q 'sandbox_apply: Operation not permitted' "$TMP_LOG"; then
+    reason="$reason. OS sandbox unavailable, isolation checks incomplete"
+  fi
+  fail_stage "unit_tests" "$RC" "$reason"
 fi
 "$PYTHON_BIN" - "$TMP_LOG" >>"$TMP_LOG" 2>&1 <<'PY'
 import re

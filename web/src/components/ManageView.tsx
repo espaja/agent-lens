@@ -32,7 +32,7 @@ import { ManagePatchbay } from "./manage/ManagePatchbay";
 import { SkillInstallWizard } from "./manage/SkillInstallWizard";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
-import { ModalSurface } from "./common/ModalSurface";
+import { useDialogSurface } from "./ui/useDialogSurface";
 
 export interface ManageViewProps {
   active: boolean;
@@ -142,6 +142,13 @@ export function ManageView({
       const data = await fetchManageInventory();
       if (seq !== inventoryReqSeqRef.current || !mountedRef.current) return;
       setInventory(data);
+      if (!data.usageTelemetry) {
+        void fetchManageInventory(undefined, true).then(full => {
+          if (seq === inventoryReqSeqRef.current && mountedRef.current) setInventory(full);
+        }).catch(() => {
+          if (seq === inventoryReqSeqRef.current) document.documentElement.dataset.usageUnavailable = "true";
+        });
+      }
       if (!scopePinnedRef.current) {
         scopePinnedRef.current = true;
         setActiveScopeId(resolveDefaultScopeId(data));
@@ -272,6 +279,15 @@ export function ManageView({
     setModalMode("none");
     setBundleExportNote(null);
   }, []);
+
+  const { surfaceRef: configModalRef, backdropProps: configModalBackdropProps } =
+    useDialogSurface<HTMLDivElement>({
+      open: modalMode !== "none",
+      onClose: handleCloseModal,
+      escapeDisabled: !active || escapeSuppressed,
+      contentKey: modalMode,
+      onBeforeEscape: () => Boolean(panelKeyHandlerRef.current?.onEscape?.()),
+    });
 
   const handleUpdateCheckEntry = useCallback(
     (entry: SkillUpdateCheck) => setUpdateMap((p) => ({ ...p, [entry.slug]: entry })),
@@ -419,19 +435,23 @@ export function ManageView({
         />
       </div>
 
-      <ModalSurface
-        open={modalMode !== "none"}
-        onClose={handleCloseModal}
-        escapeDisabled={!active || escapeSuppressed}
-        onBeforeEscape={() => Boolean(panelKeyHandlerRef.current?.onEscape?.())}
-        contentKey={modalMode}
-        backdropClassName="wb-modal-backdrop"
-        className="wb-modal-dialog"
-        ariaLabelledBy="wb-config-modal-title"
-        surfaceProps={{ "data-slot": "config-modal" }}
-      >
-        <div className="manage-inspector-top">
-          <span id="wb-config-modal-title" className="manage-inspector-kicker">{modalTitle}</span>
+      {modalMode !== "none" && (
+        <div
+          className="wb-modal-backdrop"
+          role="presentation"
+          {...configModalBackdropProps}
+        >
+          <div
+            ref={configModalRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="wb-config-modal-title"
+            data-slot="config-modal"
+            className="wb-modal-dialog"
+          >
+            <div className="manage-inspector-top">
+              <span id="wb-config-modal-title" className="manage-inspector-kicker">{modalTitle}</span>
               <div className="wb-expand-actions">
                 {modalMode === "bundle" && (
                   <button
@@ -535,7 +555,9 @@ export function ManageView({
                 </>
               )}
             </div>
-      </ModalSurface>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

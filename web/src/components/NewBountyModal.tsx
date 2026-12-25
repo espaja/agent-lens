@@ -9,7 +9,7 @@ import type {
   BountyMode,
   BountyRepoOption,
 } from "../types/bounty";
-import { ModalSurface } from "./common/ModalSurface";
+import { useDialogSurface } from "./ui/useDialogSurface";
 
 export interface NewBountyModalProps {
   open: boolean;
@@ -35,7 +35,9 @@ export function NewBountyModal({
 
   const [launchMode, setLaunchMode] = useState<"open_app" | "background">(initialLaunchMode);
   const [mode, setMode] = useState<BountyMode>(draftIntent?.mode ?? "deliver");
-  const [repoPath, setRepoPath] = useState<string>(draftIntent?.repoPath ?? defaultRepoPath);
+  const [repoPath, setRepoPath] = useState<string>(
+    draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "",
+  );
   const [objective, setObjective] = useState<string>(draftIntent?.objective ?? "");
   const [invariantsText, setInvariantsText] = useState<string>(
     draftIntent?.hardInvariants?.join("\n") ?? "",
@@ -49,23 +51,79 @@ export function NewBountyModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
+  const repoPickerRef = useRef<HTMLDivElement | null>(null);
+  const repoTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuClosedByPointerDownRef = useRef<boolean>(false);
   const prevOpenRef = useRef<boolean>(false);
+
+  const { surfaceRef, backdropProps } = useDialogSurface<HTMLDivElement>({
+    open,
+    onClose,
+    canClose: !busy,
+    initialFocusRef: objectiveRef,
+    onBeforeEscape: () => {
+      if (repoMenuOpen) {
+        setRepoMenuOpen(false);
+        repoTriggerRef.current?.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    },
+    onBeforeBackdropDismiss: () => {
+      if (menuClosedByPointerDownRef.current) {
+        menuClosedByPointerDownRef.current = false;
+        repoTriggerRef.current?.focus({ preventScroll: true });
+        return true;
+      }
+      if (repoMenuOpen) {
+        setRepoMenuOpen(false);
+        repoTriggerRef.current?.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    },
+  });
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       setLaunchMode(initialLaunchMode);
-      if (draftIntent?.mode) setMode(draftIntent.mode);
-      if (draftIntent?.repoPath) setRepoPath(draftIntent.repoPath);
-      else if (!repoPath && defaultRepoPath) setRepoPath(defaultRepoPath);
-      if (draftIntent?.objective) setObjective(draftIntent.objective);
-      if (draftIntent?.hardInvariants?.length) {
-        setInvariantsText(draftIntent.hardInvariants.join("\n"));
-      }
+      setMode(draftIntent?.mode ?? "deliver");
+      setRepoPath(draftIntent?.repoPath || defaultRepoPath || repos[0]?.repoPath || "");
+      setObjective(draftIntent?.objective ?? "");
+      setInvariantsText(draftIntent?.hardInvariants?.join("\n") ?? "");
+      setMaxStrikes("2");
+      setBountyId("");
+      setExecutionBackend("auto");
+      setRepoMenuOpen(false);
+      setAdvancedOpen(false);
       setErrorMsg(null);
+    } else if (!open && prevOpenRef.current) {
+      setRepoMenuOpen(false);
     }
     prevOpenRef.current = open;
-  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repoPath]);
+  }, [open, initialLaunchMode, draftIntent, defaultRepoPath, repos]);
 
+  useEffect(() => {
+    if (!open || repoPath) return;
+    const fallback = defaultRepoPath || repos[0]?.repoPath || "";
+    if (fallback) setRepoPath(fallback);
+  }, [open, repoPath, defaultRepoPath, repos]);
+
+  useEffect(() => {
+    if (!open || !repoMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (
+        repoPickerRef.current &&
+        e.target instanceof Node &&
+        !repoPickerRef.current.contains(e.target)
+      ) {
+        menuClosedByPointerDownRef.current = true;
+        setRepoMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [open, repoMenuOpen]);
   if (!open) return null;
 
   const handleSubmit = async (e: FormEvent) => {
@@ -82,12 +140,14 @@ export function NewBountyModal({
       .map((ln) => ln.replace(/^[-*•]\s*/, "").trim())
       .filter(Boolean);
 
+    const resolvedRepoPath = repoPath.trim() || defaultRepoPath.trim() || repos[0]?.repoPath || "";
+
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await createBounty({
         id: bountyId.trim() || undefined,
-        repoPath: repoPath.trim() || undefined,
+        repoPath: resolvedRepoPath || undefined,
         mode,
         launchMode,
         executionBackend: launchMode === "open_app" ? "auto" : executionBackend,
@@ -107,18 +167,17 @@ export function NewBountyModal({
   };
 
   return (
-    <ModalSurface
-      open={open}
-      onClose={onClose}
-      canClose={!busy}
-      backdropDismissEvent="mousedown"
-      initialFocusRef={objectiveRef}
-      backdropClassName="bh-modal-backdrop"
-      className="bh-modal"
-      ariaLabelledBy="bh-new-task-title"
-      surfaceProps={{ "data-slot": "new-bounty-modal" }}
-    >
-      <header className="bh-modal-head">
+    <div className="bh-modal-backdrop" {...backdropProps}>
+      <div
+        ref={surfaceRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        data-slot="new-bounty-modal"
+        aria-labelledby="bh-new-task-title"
+        className="bh-modal"
+      >
+        <header className="bh-modal-head">
           <h2 id="bh-new-task-title" className="bh-modal-title">
             {tx("bounty.modal.title")}
           </h2>
@@ -174,10 +233,7 @@ export function NewBountyModal({
                   aria-pressed={mode === m}
                   disabled={busy}
                   className={`bh-mode-option${mode === m ? " is-selected" : ""}`}
-                  onClick={() => {
-                    setMode(m);
-                    setLaunchMode("background");
-                  }}
+                  onClick={() => setMode(m)}
                 >
                   <span className="bh-launch-title">
                     {tx(m === "deliver" ? "bounty.mode.deliver" : "bounty.mode.explore")}
@@ -193,8 +249,9 @@ export function NewBountyModal({
           {repos.length > 1 && (
             <div className="bh-field-group">
               <span className="bh-field-label">{tx("bounty.bundle.defaultRepo")}</span>
-              <div className="bh-repo-picker">
+              <div ref={repoPickerRef} className="bh-repo-picker">
                 <button
+                  ref={repoTriggerRef}
                   type="button"
                   disabled={busy}
                   aria-expanded={repoMenuOpen}
@@ -366,6 +423,7 @@ export function NewBountyModal({
             </button>
           </footer>
         </form>
-    </ModalSurface>
+      </div>
+    </div>
   );
 }

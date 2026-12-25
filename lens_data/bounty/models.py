@@ -478,6 +478,12 @@ def parse_bounty_markdown(text: str, file_path: Optional[pathlib.Path] = None) -
     if not objective:
         raise BountyParseError("Bounty markdown must contain a non-empty '## Objective' section.")
 
+    raw_am = fm.get("auto_merge", False)
+    if raw_am is None:
+        raw_am = False
+    if not isinstance(raw_am, bool):
+        raise BountyError("invalid_boolean_field", f"Frontmatter 'auto_merge' must be a boolean (true or false), got {raw_am!r}.", status_code=400)
+
     return BountySpec(
         id=bounty_id, mode=mode, max_strikes=max_strikes, objective=objective, hard_invariants=hard_invariants,
         oracle_cmd=oracle_cmd, protected_paths=_fm_rel_paths(fm, "protected_paths", optional=True),
@@ -489,7 +495,7 @@ def parse_bounty_markdown(text: str, file_path: Optional[pathlib.Path] = None) -
         parent_id=sanitize_bounty_id(str(fm["parent_id"])) if fm.get("parent_id") is not None and str(fm["parent_id"]).strip() else "",
         dag_id=sanitize_bounty_id(str(fm["dag_id"])) if fm.get("dag_id") is not None and str(fm["dag_id"]).strip() else "",
         depends_on=depends_on, dependency_policy=_fm_enum(fm, "dependency_policy", VALID_DEPENDENCY_POLICIES, "merged", require_str=False),
-        auto_merge=bool(fm.get("auto_merge", False)),
+        auto_merge=raw_am,
         allowed_sensitive_paths=_fm_rel_paths(fm, "allowed_sensitive_paths") or (),
         isolation_mode=_fm_enum(fm, "isolation_mode", VALID_ISOLATION_MODES, "best_effort", require_str=False),
         repo=repo, touch_scope=_fm_rel_paths(fm, "touch_scope", strip_dot_slash=True) or (),

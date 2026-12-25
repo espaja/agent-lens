@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand visual diff screenshot probe for Agent Lens.
+"""On-demand visual diff screenshot probe for Backread.
 
 Starts `lens_data.server --mock-only` on port 0 from `--worktree` using an isolated
 temporary AGENT_LENS_HOME, captures desktop (1440x900) and mobile (390x844) PNGs into

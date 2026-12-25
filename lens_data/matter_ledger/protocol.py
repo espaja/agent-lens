@@ -8,6 +8,7 @@ try:
     from .store import (
         DEFAULT_SESSION_TTL_SECONDS,
         FoldResult,
+        MatterLinkRecord,
         MatterProfile,
         MatterRecord,
         SessionBindingRecord,
@@ -18,6 +19,7 @@ except ImportError:
     from store import (  # type: ignore[no-redef]
         DEFAULT_SESSION_TTL_SECONDS,
         FoldResult,
+        MatterLinkRecord,
         MatterProfile,
         MatterRecord,
         SessionBindingRecord,
@@ -52,6 +54,7 @@ class LedgerStore(Protocol):
         sources_json: Optional[str] = None,
         next_action: Optional[str] = None,
         repos_json: Optional[str] = None,
+        playbook_id: Optional[str] = None,
         curated: bool = False,
         code: Optional[str] = None,
         matter_id: Optional[str] = None,
@@ -135,6 +138,7 @@ class LedgerStore(Protocol):
         project_group: Any = ...,
         sources_json: Any = ...,
         repos_json: Any = ...,
+        playbook_id: Any = ...,
         lock_brief: Optional[bool] = None,
         is_auto: bool = False,
         force: bool = False,
@@ -143,6 +147,30 @@ class LedgerStore(Protocol):
         visibility: Optional[str] = None,
         now_ts: Optional[int] = None,
     ) -> FoldResult: ...
+
+    def add_link(
+        self,
+        from_identifier: str,
+        to_identifier: str,
+        relation: str,
+        *,
+        now_ts: Optional[int] = None,
+    ) -> MatterLinkRecord: ...
+
+    def remove_link(self, from_identifier: str, to_identifier: str, relation: str) -> bool: ...
+
+    def list_all_links(self) -> List[MatterLinkRecord]: ...
+
+    def list_links_for_matter(self, matter_id: str) -> List[MatterLinkRecord]: ...
+
+    def update_review(
+        self,
+        identifier: str,
+        *,
+        action: str,
+        next_days: Optional[int] = None,
+        now_ts: Optional[int] = None,
+    ) -> MatterRecord: ...
 
     def query_profile(
         self,
