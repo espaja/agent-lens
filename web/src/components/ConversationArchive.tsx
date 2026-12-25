@@ -1,3 +1,5 @@
+import "../styles/session-page.css";
+import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import {
   lazy,
   Suspense,
@@ -70,7 +72,15 @@ type Message = {
   stamp: string;
 };
 type Link = Pick<MatterProfileItem, "code" | "displayTitle" | "copy"> & { turn: number | null };
-type Thread = { item: Chat; messages: Message[]; first: number; links: Link[] };
+type Thread = {
+  item: Chat;
+  messages: Message[];
+  first: number;
+  links: Link[];
+  anchor?: number;
+  malformed?: number;
+  context?: { item: string; title: Record<Locale, string>; change: Record<Locale, string> }[];
+};
 type SessionDetailTab = "timeline" | "read" | "files" | "config" | "swarm";
 type TurnAttachKind = "progress" | "dead_end" | "blocker" | "grounding";
 type NoticeState = {
@@ -509,7 +519,12 @@ function LinkTurn({
 }
 
 export function ConversationArchive(
-  props: SessionsWorkspaceProps & { onChooseTurn: (id: string, turn: number) => void },
+  props: SessionsWorkspaceProps & {
+    diagnose?: boolean;
+    reading?: { ref: string; revision: string };
+    onBackToReading: () => void;
+    onChooseTurn: (id: string, turn: number) => void;
+  },
 ) {
   const {
     mockState,
@@ -531,6 +546,7 @@ export function ConversationArchive(
     (k: string, params?: Record<string, string | number>) => t(k, params, locale),
     [locale],
   );
+  const citation = props.reading;
 
   // Shared left-rail and view state (never discarded when toggling Diagnostics or tabs)
   const [query, setQuery] = useState("");
@@ -552,7 +568,8 @@ export function ConversationArchive(
   const [threadError, setThreadError] = useState(false);
 
   // Inline telemetry & diagnostics state
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(Boolean(props.diagnose));
+  useEffect(() => setShowDiagnostics(Boolean(props.diagnose)), [props.diagnose, props.sessionFilter]);
   const [activeTab, setActiveTab] = useState<SessionDetailTab>("timeline");
   const [focusedTurn, setFocusedTurn] = useState<{
     sessionId: string;
@@ -581,7 +598,9 @@ export function ConversationArchive(
   const mountedRef = useRef(true);
   const snapshotSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
-
+  const focusTitle = useRef<HTMLHeadingElement>(null);
+  const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
+  const [, setFocusedHit] = useState("");
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -658,6 +677,7 @@ export function ConversationArchive(
 
   // Load conversation archive list
   useEffect(() => {
+    if (citation) return;
     const controller = new AbortController();
     const params = new URLSearchParams({
       q: search,
@@ -688,7 +708,7 @@ export function ConversationArchive(
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [search, app, offset, system, refresh, locale]);
+  }, [search, app, offset, system, refresh, locale, Boolean(citation)]);
 
   // Unified rail items: filter by drilldown when worktree/bounty filter is active, otherwise show archive items
   const railItems = useMemo(() => {
@@ -747,8 +767,10 @@ export function ConversationArchive(
       }
       return selected;
     }
-    return railItems[0]?.id ?? visibleSnapshotSessions[0]?.id ?? "";
-  }, [selected, hasDrilldown, visibleSnapshotSessions, railItems]);
+    if (railItems.length > 0) return railItems[0].id;
+    if (hasDrilldown || results !== null) return visibleSnapshotSessions[0]?.id ?? "";
+    return "";
+  }, [selected, hasDrilldown, visibleSnapshotSessions, railItems, results]);
 
   const selectedSummary = useMemo(
     () => (current ? snapshotById.get(current) ?? null : null),
@@ -773,8 +795,13 @@ export function ConversationArchive(
     if (!current) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ id: current, turn: String(start) });
+    if (citation) {
+      params.set("ref", citation.ref);
+      params.set("revision", citation.revision);
+    }
+    const readEndpoint = citation ? "/api/recent-work/session" : endpoint;
     service
-      .get<Thread>(endpoint + "?" + params, controller.signal, { cache: false })
+      .get<Thread>(readEndpoint + "?" + params, controller.signal, { cache: false })
       .then((r) => {
         if (controller.signal.aborted) return;
         if (!r.item) {
@@ -801,7 +828,7 @@ export function ConversationArchive(
         }
       });
     return () => controller.abort();
-  }, [current, start, refresh, reloadThread, sessionFilter, system]);
+  }, [current, start, refresh, reloadThread, sessionFilter, system, citation?.ref, citation?.revision]);
 
   // Load telemetry detail ONLY when current session exists in snapshot (avoids 404 for archive-only sessions)
   useEffect(() => {
@@ -996,7 +1023,6 @@ export function ConversationArchive(
     }
     return map;
   }, [activeDetail]);
-
   const related = useMemo(() => {
     const byCode = new Map<string, Link>();
     for (const link of thread?.links ?? []) {
@@ -1119,9 +1145,8 @@ export function ConversationArchive(
     onChooseTurn(id, index);
     setNotice(null);
   }
-
   const headerTitle =
-    focusedTitle ||
+    (citation ? undefined : focusedTitle) ||
     activeDetail?.title ||
     (thread ? titleOf(thread.item, locale) : selectedSummary?.title || currentRailItem?.title || "");
 
@@ -1143,6 +1168,7 @@ export function ConversationArchive(
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
+                setFocusedHit("");
                 resetSelection();
               }}
             />
@@ -1192,7 +1218,6 @@ export function ConversationArchive(
               align="right"
             />
           </div>
-
           <select
             aria-hidden="true"
             tabIndex={-1}
@@ -1253,6 +1278,7 @@ export function ConversationArchive(
               <button
                 key={row.id}
                 type="button"
+                data-chat={row.id}
                 data-session-item={row.id}
                 aria-current={isSel ? "true" : undefined}
                 className={`sw-rail-item mt-dot-row${isSel ? " is-selected" : ""}`}
@@ -1273,7 +1299,12 @@ export function ConversationArchive(
                   )}
                 </span>
                 <span className="sw-rail-row-sub">
-                  <span className="sw-rail-project">{subLeft}</span>
+                  <span className="sw-rail-project">
+                    {subLeft}
+                    {bySession.has(row.id) && (
+                      <Link2 size={11} aria-label={tx("common.nav.matters")} />
+                    )}
+                  </span>
                   <span className="sw-rail-dur">{subRight}</span>
                 </span>
               </button>
@@ -1367,6 +1398,16 @@ export function ConversationArchive(
                   </div>
 
                   <div className="sw-head-actions">
+                    {citation && (
+                      <button
+                        type="button"
+                        className="mt-btn mt-btn-quiet"
+                        onClick={props.onBackToReading}
+                      >
+                        <ChevronLeft size={14} aria-hidden="true" />
+                        <span>{isZh ? "返回近期工作" : "Back to recent work"}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-action="toggle-session-diagnostics"
@@ -1402,7 +1443,32 @@ export function ConversationArchive(
                   </div>
                 </div>
 
-                {headerTitle && <h1 className="sw-title mt-hero-title">{headerTitle}</h1>}
+                {headerTitle && (
+                  <h1 tabIndex={-1} ref={focusTitle} className="sw-title mt-hero-title">
+                    {headerTitle}
+                  </h1>
+                )}
+
+                {thread?.context && (
+                  <div className="chat-origin">
+                    <span>{thread.context.map((c) => c.title[locale]).join(" · ")}</span>
+                    {thread.anchor !== thread.first && thread.anchor != null && (
+                      <button
+                        type="button"
+                        className="mt-btn mt-btn-quiet"
+                        onClick={() => open(thread.item.id, thread.anchor!)}
+                      >
+                        {isZh ? "回到引用的第 " + thread.anchor + " 轮" : "Return to cited turn " + thread.anchor}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!!thread?.malformed && (
+                  <p role="status">
+                    {isZh ? "部分原始记录无法解析。" : "Some original records could not be parsed."}
+                  </p>
+                )}
 
                 {alertVerdict && (
                   <div className={`sw-verdict-line${verdictSeverity}`} data-slot="diagnostic-verdict">
@@ -1410,30 +1476,34 @@ export function ConversationArchive(
                   </div>
                 )}
 
-                {related.length > 0 && (
+                {(related.length > 0 || (thread && (replayLinks[thread.item.id]?.length ?? 0) > 0)) && (
                   <div className="chat-tools">
-                    {related.map((link) => (
-                      <button
-                        key={link.code + String(link.turn ?? "")}
-                        type="button"
-                        className="mt-btn"
-                        onClick={() => onJumpToMatter?.(link.code)}
-                      >
-                        <Link2 size={14} />
-                        {focusedTitle
-                          ? tx("sessions.archive.viewMatter")
-                          : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
-                        {link.turn && thread && link.turn <= thread.item.turns
-                          ? " · " +
-                            tx(
-                              thread.item.summaries
-                                ? "sessions.archive.summaryNumber"
-                                : "sessions.wake.turnLabel",
-                              { turn: link.turn },
-                            )
-                          : ""}
-                      </button>
-                    ))}
+                    <div className="sw-matter-links">
+                      {related.map((link) => (
+                        <button
+                          key={link.code + String(link.turn ?? "")}
+                          type="button"
+                          className="mt-btn"
+                          title={link.copy?.displayTitle?.[locale] ?? link.displayTitle}
+                          onClick={() => onJumpToMatter?.(link.code)}
+                        >
+                          <Link2 size={14} />
+                          {focusedTitle
+                            ? tx("sessions.archive.viewMatter")
+                            : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
+                          {link.turn && thread && link.turn <= thread.item.turns
+                            ? " · " +
+                              tx(
+                                thread.item.summaries
+                                  ? "sessions.archive.summaryNumber"
+                                  : "sessions.wake.turnLabel",
+                                { turn: link.turn },
+                              )
+                            : ""}
+                        </button>
+                      ))}
+                      {thread && <ReplayLinks citations={replayLinks[thread.item.id] ?? []} />}
+                    </div>
                     {focusedTitle && thread?.item.title && thread.item.title !== focusedTitle && (
                       <details className="mt-original">
                         <summary>{tx("sessions.archive.sourceTitle")}</summary>
@@ -1594,6 +1664,17 @@ export function ConversationArchive(
                         {tx("sessions.archive.retry")}
                       </button>
                     </div>
+                  ) : missing && citation ? (
+                    <div className="mt-calm-empty" role="alert" data-slot="thread-missing-state">
+                      <p>
+                        {isZh
+                          ? "原会话已变化或无法读取，无法确认这条引用。"
+                          : "The original conversation changed or is unavailable. This citation could not be verified."}
+                      </p>
+                      <button type="button" className="mt-btn" onClick={props.onBackToReading}>
+                        {isZh ? "返回近期工作" : "Back to recent work"}
+                      </button>
+                    </div>
                   ) : missing && !activeDetail?.turns?.length ? (
                     <div className="mt-calm-empty" data-slot="thread-missing-state">
                       <p>{tx("sessions.archive.lost")}</p>
@@ -1636,9 +1717,10 @@ export function ConversationArchive(
 
                         return (
                           <article
-                            key={index}
+                            key={thread.item.id + ":" + index}
                             className={`chat-turn chat-turn-card${isFocused ? " is-focused" : ""}${!matchesTool ? " is-dimmed" : ""}`}
                             data-turn-index={index}
+                            data-cited={index === thread.anchor || undefined}
                             onClick={() =>
                               setFocusedTurn({
                                 sessionId: thread.item.id,
@@ -1649,6 +1731,9 @@ export function ConversationArchive(
                           >
                             <div className="sw-turn-head mt-section-head">
                               <span className="sw-turn-title">
+                                {index === thread.anchor && (
+                                  <b className="chat-cited">{isZh ? "引用原文" : "Cited turn"}</b>
+                                )}
                                 <span className="sw-turn-idx">{`#${index}`}</span>
                                 <span>
                                   {telTurn?.userPrompt ||
@@ -1662,6 +1747,17 @@ export function ConversationArchive(
                                 </span>
                               </span>
                               <span className="sw-turn-head-right">
+                                {messages[0]?.stamp && Number.isFinite(Date.parse(messages[0].stamp)) && (
+                                  <time dateTime={messages[0].stamp} className="chat-turn-time">
+                                    {new Date(messages[0].stamp).toLocaleString(locale, {
+                                      month: "short",
+                                      day: "numeric",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                      hourCycle: "h23",
+                                    })}
+                                  </time>
+                                )}
                                 <button
                                   type="button"
                                   data-action="attach-turn-matter"

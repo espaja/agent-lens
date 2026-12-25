@@ -256,6 +256,31 @@ class DesignTokenAuditTests(unittest.TestCase):
             r"\.tp-topology-shell\s+\.ws-action-bar-anchor\.tp-ws-action-tray\s+\.ws-action-bar\s*\{[^}]*background\s*:\s*var\(--tp-module\)",
         )
 
+    def test_no_undefined_css_custom_properties_in_styles_or_tsx(self) -> None:
+        decl_re = re.compile(r"(--[\w-]+)\s*:")
+        ref_re = re.compile(r"var\(\s*(--[\w-]+)\s*(?:,|\))")
+        tokens_text = _strip_css_comments(TOKENS_CSS.read_text(encoding="utf-8"))
+        global_tokens = set(decl_re.findall(tokens_text))
+
+        violations: List[str] = []
+        for css_path in self._non_token_stylesheets():
+            text = _strip_css_comments(css_path.read_text(encoding="utf-8"))
+            local_tokens = set(decl_re.findall(text))
+            allowed = global_tokens | local_tokens
+            for var_name in sorted(set(ref_re.findall(text))):
+                if var_name not in allowed:
+                    violations.append(f"{css_path.name}: undefined CSS variable {var_name}")
+
+        src_root = REPO_ROOT / "web" / "src"
+        for tsx_path in sorted(src_root.rglob("*.tsx")):
+            text = tsx_path.read_text(encoding="utf-8")
+            for var_name in sorted(set(ref_re.findall(text))):
+                if var_name not in global_tokens:
+                    rel = tsx_path.relative_to(REPO_ROOT).as_posix()
+                    violations.append(f"{rel}: undefined CSS variable {var_name}")
+
+        self.assertEqual(violations, [], "Found undefined CSS custom properties:\n" + "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()

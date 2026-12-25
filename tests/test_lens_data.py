@@ -1096,6 +1096,166 @@ class TestLensData(unittest.TestCase):
             clamped = _build_bounty_outcome(brow, [])
             self.assertEqual(clamped["strike"], 4)
 
+    def test_worktree_diff_cache_preserves_bounty_id_and_skips_error_caching(self) -> None:
+        from unittest import mock
+        from lens_data import session_store as ss
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = pathlib.Path(tmp) / "repo"
+            repo_dir.mkdir()
+            with ss._WORKTREE_DIFF_CACHE_LOCK:
+                ss._WORKTREE_DIFF_CACHE.clear()
+
+            brow_a = {"id": "bounty-alpha", "repo_path": str(repo_dir), "base_commit": "aaa111", "head_commit": "bbb222"}
+            brow_b = {"id": "bounty-beta", "repo_path": str(repo_dir), "base_commit": "aaa111", "head_commit": "bbb222"}
+
+            # Transient git failure must NOT be cached as None; immutable commit range caches pure stats
+            fail_proc = mock.Mock(returncode=1, stdout="", stderr="fatal: transient")
+            ok_proc = mock.Mock(returncode=0, stdout="4\t2\tsrc/app.py\n", stderr="")
+            with mock.patch.object(ss.subprocess, "run", side_effect=[fail_proc, ok_proc]) as run_mock:
+                self.assertIsNone(ss._compute_worktree_diff_summary_ro(brow_a))
+                res_a = ss._compute_worktree_diff_summary_ro(brow_a)
+                res_b = ss._compute_worktree_diff_summary_ro(brow_b)
+
+            self.assertEqual(run_mock.call_count, 2)
+            assert res_a is not None and res_b is not None
+            self.assertEqual(res_a["bountyId"], "bounty-alpha")
+            self.assertEqual(res_b["bountyId"], "bounty-beta")
+            self.assertEqual(res_a["filesChanged"], 1)
+            self.assertEqual(res_a["totalAdditions"], 4)
+            self.assertEqual(res_a["totalDeletions"], 2)
+
+            # Live worktree diffs must NOT be stale-cached across calls even when root dir mtime is unchanged
+            wt_dir = pathlib.Path(tmp) / "live-wt"
+            wt_dir.mkdir()
+            brow_wt = {"id": "bounty-live", "worktree_path": str(wt_dir), "base_commit": "aaa111", "head_commit": ""}
+            p1 = mock.Mock(returncode=0, stdout="1\t0\ta.py\n", stderr="")
+            p2 = mock.Mock(returncode=0, stdout="5\t1\ta.py\n", stderr="")
+            with mock.patch.object(ss.subprocess, "run", side_effect=[p1, p2]) as wt_mock:
+                r1 = ss._compute_worktree_diff_summary_ro(brow_wt)
+                r2 = ss._compute_worktree_diff_summary_ro(brow_wt)
+            self.assertEqual(wt_mock.call_count, 2)
+            assert r1 is not None and r2 is not None
+            self.assertEqual(r1["totalAdditions"], 1)
+            self.assertEqual(r2["totalAdditions"], 5)
+
+            # invalidate_session_store_caches clears _WORKTREE_DIFF_CACHE
+            ss.invalidate_session_store_caches()
+            with ss._WORKTREE_DIFF_CACHE_LOCK:
+                self.assertEqual(len(ss._WORKTREE_DIFF_CACHE), 0)
+
+    def test_cross_repo_same_bounty_id_produces_unique_synthetic_session_ids_and_legacy_gate_runs_fallback(self) -> None:
+        from lens_data import session_store as ss
+        from lens_data.bounty.ledger import BountyLedger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            home = root / "home"
+            lens_home = root / "lens-home"
+            code_root = home / "code"
+            repo_a = code_root / "alpha"
+            repo_b = code_root / "beta"
+            for r in (repo_a, repo_b):
+                (r / ".git").mkdir(parents=True, exist_ok=True)
+            ledger = BountyLedger(lens_home)
+            rh_a, rh_b = "aaaa1111aaaa1111", "bbbb2222bbbb2222"
+            now = "2026-12-20T12:00:00Z"
+            for rh, rp, obj in ((rh_a, repo_a, "Alpha task"), (rh_b, repo_b, "Beta task")):
+                ledger.create_bounty(
+                    repo_hash=rh,
+                    repo_path=str(rp),
+                    bounty_id="shared-id",
+                    bounty_file=".bounties/shared-id.bounty.md",
+                    title=obj,
+                    mode="deliver",
+                    status="READY_TO_MERGE",
+                    max_strikes=2,
+                    objective=obj,
+                    hard_invariants=(),
+                    strikes=0,
+                    branch_name="bounty/deliver/shared-id",
+                    worktree_path=str(lens_home / "worktrees" / rh / "shared-id"),
+                )
+
+            store = SessionStore(home_dir=home, code_root=code_root, gemini_dir=home / ".gemini", global_agents_dir=home / ".agents")
+            ss.invalidate_session_store_caches()
+            snap = store.get_snapshot(include_system=True, agent_lens_home=lens_home)
+            syn = [s for s in snap["sessions"] if s.get("linkedCardId") == "shared-id"]
+            self.assertEqual(len(syn), 2)
+            syn_ids = [s["id"] for s in syn]
+            self.assertEqual(len(set(syn_ids)), 2, f"Duplicate synthetic session IDs: {syn_ids}")
+            self.assertIn(f"bounty-run-{rh_a[:8]}-shared-id", syn_ids)
+            self.assertIn(f"bounty-run-{rh_b[:8]}-shared-id", syn_ids)
+
+            # Detail lookup resolves each scoped synthetic session ID to the right repo's bounty
+            det_a = store.get_session_detail(f"bounty-run-{rh_a[:8]}-shared-id", agent_lens_home=lens_home)
+            det_b = store.get_session_detail(f"bounty-run-{rh_b[:8]}-shared-id", agent_lens_home=lens_home)
+            assert det_a is not None and det_b is not None
+            self.assertEqual(det_a["bountyObjective"], "Alpha task")
+            self.assertEqual(det_b["bountyObjective"], "Beta task")
+
+            # Legacy gate_runs schema (missing timeout_kind & transcript_entry_json) falls back cleanly
+            legacy_home = root / "legacy-home"
+            legacy_home.mkdir()
+            with sqlite3.connect(legacy_home / "ledger.db") as con:
+                con.execute(
+                    "CREATE TABLE gate_runs ("
+                    "run_id INTEGER PRIMARY KEY, repo_hash TEXT, bounty_id TEXT, strike INTEGER, "
+                    "stage TEXT, passed INTEGER, duration_ms INTEGER, created_at TEXT, transcript TEXT)"
+                )
+                con.execute(
+                    "INSERT INTO gate_runs VALUES (1, 'rh1', 'b1', 0, 'unit_tests', 1, 500, ?, '')",
+                    (now,),
+                )
+                con.commit()
+            batch_res = ss._read_ledger_gate_runs_summary_batch_ro(legacy_home, [("rh1", "b1")])
+            self.assertIsNotNone(batch_res)
+            assert batch_res is not None
+            self.assertEqual(len(batch_res[("rh1", "b1")]), 1)
+            single_res = ss._read_ledger_gate_runs_summary_ro(legacy_home, "rh1", "b1")
+            self.assertEqual(len(single_res), 1)
+
+    def test_mock_conversations_endpoint_and_sync_readonly_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            store = SessionStore(home_dir=root, code_root=root / "code")
+            st_list, _, raw_list = dispatch_request(
+                "GET",
+                "/api/conversations?q=cherry-pick",
+                store,
+                host="127.0.0.1:4318",
+                origin="http://127.0.0.1:4318",
+                mock_only=True,
+            )
+            self.assertEqual(st_list, 200)
+            payload = json.loads(raw_list.decode("utf-8"))
+            self.assertTrue(payload["ready"])
+            self.assertGreaterEqual(payload["total"], 1)
+            self.assertEqual(payload["items"][0]["id"], "sess-dlv-ready-001")
+
+            st_thread, _, raw_thread = dispatch_request(
+                "GET",
+                "/api/conversations?id=sess-dlv-ready-001&turn=1",
+                store,
+                host="127.0.0.1:4318",
+                origin="http://127.0.0.1:4318",
+                mock_only=True,
+            )
+            self.assertEqual(st_thread, 200)
+            thread = json.loads(raw_thread.decode("utf-8"))
+            self.assertEqual(thread["item"]["id"], "sess-dlv-ready-001")
+            self.assertGreaterEqual(len(thread["messages"]), 2)
+
+            st_sync, _, _ = dispatch_request(
+                "POST",
+                "/api/conversations/sync",
+                store,
+                host="127.0.0.1:4318",
+                origin="http://127.0.0.1:4318",
+                mock_only=True,
+            )
+            self.assertEqual(st_sync, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

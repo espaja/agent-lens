@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import os
 import pathlib
+import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
+
+from .models import BountyError
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,187 @@ def _decode_partial(value: Any) -> str:
     if value is None:
         return ""
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+
+
+def _dir_nofollow_flags() -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return flags
+
+
+def ensure_safe_worktree_artifacts_dir(worktree_path: pathlib.Path, *, create_logs: bool = False) -> pathlib.Path:
+    """Create and validate worktree .gate_artifacts (and optional logs/) without following symlinks."""
+    dir_flags = _dir_nofollow_flags()
+    wt_fd = -1
+    art_fd = -1
+    logs_fd = -1
+    try:
+        wt_fd = os.open(str(worktree_path), dir_flags)
+        try:
+            os.mkdir(".gate_artifacts", 0o700, dir_fd=wt_fd)
+        except FileExistsError as exc:
+            _ = exc
+        try:
+            art_fd = os.open(".gate_artifacts", dir_flags, dir_fd=wt_fd)
+        except OSError as exc:
+            raise BountyError("sandbox_symlink_escape", ".gate_artifacts must not be a symlink.", status_code=409) from exc
+        if create_logs:
+            try:
+                os.mkdir("logs", 0o700, dir_fd=art_fd)
+            except FileExistsError as exc:
+                _ = exc
+            try:
+                logs_fd = os.open("logs", dir_flags, dir_fd=art_fd)
+            except OSError as exc:
+                raise BountyError("sandbox_symlink_escape", ".gate_artifacts/logs must not be a symlink.", status_code=409) from exc
+    finally:
+        if logs_fd >= 0:
+            os.close(logs_fd)
+        if art_fd >= 0:
+            os.close(art_fd)
+        if wt_fd >= 0:
+            os.close(wt_fd)
+    return worktree_path / ".gate_artifacts"
+
+
+def _assert_safe_existing_entry(name: str, *, dir_fd: int, label: str) -> None:
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or int(st.st_nlink) > 1:
+        raise BountyError("sandbox_symlink_escape", f"{label} must not be a symlink or hardlink.", status_code=409)
+
+
+def safe_write_worktree_artifact(worktree_path: pathlib.Path, filename: str, text: str) -> pathlib.Path:
+    """Atomically write worktree .gate_artifacts/<filename> via O_DIRECTORY|O_NOFOLLOW without truncating symlinks/hardlinks."""
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise BountyError("sandbox_symlink_escape", f"Invalid artifact filename: {filename!r}", status_code=409)
+    dir_flags = _dir_nofollow_flags()
+    wt_fd = -1
+    art_fd = -1
+    tmp_name = f".tmp-{filename}-{secrets.token_hex(6)}"
+    created_tmp = False
+    try:
+        wt_fd = os.open(str(worktree_path), dir_flags)
+        try:
+            os.mkdir(".gate_artifacts", 0o700, dir_fd=wt_fd)
+        except FileExistsError as exc:
+            _ = exc
+        try:
+            art_fd = os.open(".gate_artifacts", dir_flags, dir_fd=wt_fd)
+        except OSError as exc:
+            raise BountyError("sandbox_symlink_escape", ".gate_artifacts must not be a symlink.", status_code=409) from exc
+        _assert_safe_existing_entry(filename, dir_fd=art_fd, label=f".gate_artifacts/{filename}")
+        file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            file_flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_name, file_flags, 0o600, dir_fd=art_fd)
+        created_tmp = True
+        try:
+            encoded = text.encode("utf-8")
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short artifact write")
+                written += n
+        finally:
+            os.close(fd)
+        _assert_safe_existing_entry(filename, dir_fd=art_fd, label=f".gate_artifacts/{filename}")
+        os.replace(tmp_name, filename, src_dir_fd=art_fd, dst_dir_fd=art_fd)
+        created_tmp = False
+    finally:
+        if created_tmp and art_fd >= 0:
+            try:
+                os.unlink(tmp_name, dir_fd=art_fd)
+            except OSError as exc:
+                _ = exc
+        if art_fd >= 0:
+            os.close(art_fd)
+        if wt_fd >= 0:
+            os.close(wt_fd)
+    return worktree_path / ".gate_artifacts" / filename
+
+
+def open_safe_log_fd(log_path: pathlib.Path, *, truncate: bool = True, append: bool = False) -> int:
+    """Open a runner/desktop log file anchored on non-symlink directory descriptors, rejecting symlinks & hardlinks."""
+    name = log_path.name
+    if "/" in name or "\\" in name or name in ("", ".", ".."):
+        raise BountyError("sandbox_symlink_escape", f"Invalid log filename: {name!r}", status_code=409)
+    dir_flags = _dir_nofollow_flags()
+    wt_fd = -1
+    art_fd = -1
+    parent_fd = -1
+    try:
+        if log_path.parent.name == "logs" and log_path.parent.parent.name == ".gate_artifacts":
+            wt_fd = os.open(str(log_path.parent.parent.parent), dir_flags)
+            try:
+                os.mkdir(".gate_artifacts", 0o700, dir_fd=wt_fd)
+            except FileExistsError as exc:
+                _ = exc
+            try:
+                art_fd = os.open(".gate_artifacts", dir_flags, dir_fd=wt_fd)
+            except OSError as exc:
+                raise BountyError("sandbox_symlink_escape", ".gate_artifacts must not be a symlink.", status_code=409) from exc
+            try:
+                os.mkdir("logs", 0o700, dir_fd=art_fd)
+            except FileExistsError as exc:
+                _ = exc
+            try:
+                parent_fd = os.open("logs", dir_flags, dir_fd=art_fd)
+            except OSError as exc:
+                raise BountyError("sandbox_symlink_escape", ".gate_artifacts/logs must not be a symlink.", status_code=409) from exc
+        elif log_path.parent.name == ".gate_artifacts":
+            wt_fd = os.open(str(log_path.parent.parent), dir_flags)
+            try:
+                os.mkdir(".gate_artifacts", 0o700, dir_fd=wt_fd)
+            except FileExistsError as exc:
+                _ = exc
+            try:
+                parent_fd = os.open(".gate_artifacts", dir_flags, dir_fd=wt_fd)
+            except OSError as exc:
+                raise BountyError("sandbox_symlink_escape", ".gate_artifacts must not be a symlink.", status_code=409) from exc
+        else:
+            if log_path.parent.is_symlink():
+                raise BountyError("sandbox_symlink_escape", "Log parent directory must not be a symlink.", status_code=409)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            parent_fd = os.open(str(log_path.parent), dir_flags)
+
+        _assert_safe_existing_entry(name, dir_fd=parent_fd, label=str(log_path))
+        if truncate:
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError as exc:
+                _ = exc
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            return os.open(name, flags, 0o600, dir_fd=parent_fd)
+
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or int(st.st_nlink) > 1:
+                raise BountyError("sandbox_symlink_escape", f"Log path {name!r} must not be a hardlink.", status_code=409)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
+        if art_fd >= 0:
+            os.close(art_fd)
+        if wt_fd >= 0:
+            os.close(wt_fd)
 
 
 def pid_is_alive(pid: int) -> bool:
@@ -212,11 +397,15 @@ class ProcessGroupRunner:
             tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="agent-lens-stream-"))
         out_p = stdout_path or (tmp_dir / "stdout.log")  # type: ignore[operator]
         err_p = stderr_path or (tmp_dir / "stderr.log")  # type: ignore[operator]
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        err_p.parent.mkdir(parents=True, exist_ok=True)
 
         start_mono = time.monotonic()
-        with out_p.open("wb", buffering=0) as ofh, err_p.open("wb", buffering=0) as efh:
+        out_fd = open_safe_log_fd(out_p, truncate=True)
+        try:
+            err_fd = open_safe_log_fd(err_p, truncate=True)
+        except Exception:
+            os.close(out_fd)
+            raise
+        with os.fdopen(out_fd, "wb", buffering=0) as ofh, os.fdopen(err_fd, "wb", buffering=0) as efh:
             proc = subprocess.Popen(
                 list(argv_tuple), cwd=cwd_str, env=env_dict,
                 stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,

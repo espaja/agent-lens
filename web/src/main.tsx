@@ -8,6 +8,9 @@ import "./styles/manage.css";
 import "./styles/tactile.css";
 import "./styles/bounty-hall.css";
 import "./styles/matters.css";
+import "./styles/overview.css";
+import "./styles/attention.css";
+import "./styles/usage.css";
 import { App } from "./App";
 
 const rootElement = document.getElementById("root");
