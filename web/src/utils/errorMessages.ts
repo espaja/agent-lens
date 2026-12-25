@@ -1,6 +1,6 @@
 import { ApiError } from "../api/client";
 
-const NETWORK_ERROR_MSG = "Unable to reach the local Agent Lens server. Make sure it is running and retry.";
+const NETWORK_ERROR_MSG = "Unable to reach the local Backread server. Make sure it is running and retry.";
 const REMOTE_NETWORK_MSG = "Unable to reach remote repository. Check your network connection and try again.";
 
 const MACHINE_CODE_MAP: Record<string, string> = {

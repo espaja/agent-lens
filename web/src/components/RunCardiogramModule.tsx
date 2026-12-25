@@ -7,6 +7,7 @@ import {
   type PointerEvent,
 } from "react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
+import { CommandRiskStrip } from "./CommandRiskStrip";
 import { t, useLocale } from "../i18n/locale";
 import type {
   OscilloscopeData,
@@ -712,6 +713,7 @@ export function RunCardiogramModule({
         {(displayStep.cmd || errorHeadline || dedupedStderr) && (
           <div className="osc-payload-box">
             {displayStep.cmd && <div>{`$ ${displayStep.cmd}`}</div>}
+            {displayStep.commandRisk && <CommandRiskStrip risk={displayStep.commandRisk} compact />}
             {errorHeadline && <div className="osc-payload-err">{errorHeadline}</div>}
             {dedupedStderr && <div className="osc-payload-err">{dedupedStderr}</div>}
           </div>

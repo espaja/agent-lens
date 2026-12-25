@@ -6,15 +6,18 @@ export interface UseRovingTabsOptions<T extends string> {
   activeTab: T | null;
   onSelect: (tab: T) => void;
   idPrefix?: string;
+  hasPanel?: boolean;
 }
 
 export interface RovingTabProps {
   id: string;
   role: "tab";
   "aria-selected": boolean;
-  "aria-controls": string;
+  "aria-controls": string | undefined;
   tabIndex: number;
   ref: (el: HTMLButtonElement | null) => void;
+  onFocus: () => void;
+  onKeyDown: (e: ReactKeyboardEvent<HTMLButtonElement>) => void;
 }
 
 export interface RovingPanelProps {
@@ -30,7 +33,9 @@ export interface UseRovingTabsResult<T extends string> {
   };
   getTabId: (tab: T) => string;
   getPanelId: (tab: T) => string;
-  getTabProps: (tab: T) => RovingTabProps;
+  tabId: (tab: T) => string;
+  panelId: (tab: T) => string;
+  getTabProps: (tab: T, opts?: { hasPanel?: boolean }) => RovingTabProps;
   getPanelProps: (tab: T) => RovingPanelProps;
 }
 
@@ -43,10 +48,12 @@ export function useRovingTabs<T extends string>({
   activeTab,
   onSelect,
   idPrefix,
+  hasPanel = true,
 }: UseRovingTabsOptions<T>): UseRovingTabsResult<T> {
   const reactId = useId();
   const baseId = idPrefix ? `${idPrefix}-${reactId}` : `tabs-${reactId}`;
   const tabRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
+  const lastFocusedRef = useRef<T | null>(null);
 
   const getTabId = useCallback(
     (tab: T) => `${baseId}-tab-${sanitizeIdPart(tab)}`,
@@ -60,6 +67,7 @@ export function useRovingTabs<T extends string>({
 
   const focusAndSelect = useCallback(
     (target: T) => {
+      lastFocusedRef.current = target;
       onSelect(target);
       const btn = tabRefs.current.get(target);
       if (btn) {
@@ -73,24 +81,9 @@ export function useRovingTabs<T extends string>({
     [onSelect],
   );
 
-  const handleKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLElement>) => {
+  const navigateFromIndex = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>, currentIdx: number) => {
       if (tabs.length === 0) return;
-
-      const currentEl = document.activeElement;
-      let currentIdx = -1;
-      for (let i = 0; i < tabs.length; i += 1) {
-        if (tabRefs.current.get(tabs[i]) === currentEl) {
-          currentIdx = i;
-          break;
-        }
-      }
-      if (currentIdx === -1 && activeTab !== null) {
-        currentIdx = tabs.indexOf(activeTab);
-      }
-      if (currentIdx === -1) {
-        currentIdx = 0;
-      }
 
       let nextIdx = -1;
       if (e.key === "ArrowRight") {
@@ -112,28 +105,70 @@ export function useRovingTabs<T extends string>({
         focusAndSelect(target);
       }
     },
-    [tabs, activeTab, focusAndSelect],
+    [tabs, focusAndSelect],
   );
 
-  const tabbableTab =
-    activeTab !== null && tabs.includes(activeTab) ? activeTab : (tabs[0] ?? null);
+  const handleTablistKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLElement>) => {
+      if (tabs.length === 0) return;
+
+      const currentEl = document.activeElement;
+      let currentIdx = -1;
+      for (let i = 0; i < tabs.length; i += 1) {
+        if (tabRefs.current.get(tabs[i]) === currentEl) {
+          currentIdx = i;
+          break;
+        }
+      }
+      if (currentIdx === -1 && activeTab !== null) {
+        currentIdx = tabs.indexOf(activeTab);
+      }
+      if (currentIdx === -1) {
+        currentIdx = 0;
+      }
+
+      navigateFromIndex(e, currentIdx);
+    },
+    [tabs, activeTab, navigateFromIndex],
+  );
+
+  const effectiveTabStop: T | null =
+    (activeTab !== null && tabs.includes(activeTab) ? activeTab : null) ??
+    (lastFocusedRef.current !== null && tabs.includes(lastFocusedRef.current)
+      ? lastFocusedRef.current
+      : null) ??
+    tabs[0] ??
+    null;
 
   const getTabProps = useCallback(
-    (tab: T): RovingTabProps => ({
-      id: getTabId(tab),
-      role: "tab",
-      "aria-selected": activeTab === tab,
-      "aria-controls": getPanelId(tab),
-      tabIndex: tabbableTab === tab ? 0 : -1,
-      ref: (el: HTMLButtonElement | null) => {
-        if (el) {
-          tabRefs.current.set(tab, el);
-        } else {
-          tabRefs.current.delete(tab);
-        }
-      },
-    }),
-    [activeTab, tabbableTab, getTabId, getPanelId],
+    (tab: T, opts?: { hasPanel?: boolean }): RovingTabProps => {
+      const isSelected = activeTab === tab;
+      const controlsPanel = (opts?.hasPanel ?? hasPanel) && isSelected;
+      return {
+        id: getTabId(tab),
+        role: "tab",
+        "aria-selected": isSelected,
+        "aria-controls": controlsPanel ? getPanelId(tab) : undefined,
+        tabIndex: effectiveTabStop === tab ? 0 : -1,
+        ref: (el: HTMLButtonElement | null) => {
+          if (el) {
+            tabRefs.current.set(tab, el);
+          } else {
+            tabRefs.current.delete(tab);
+          }
+        },
+        onFocus: () => {
+          lastFocusedRef.current = tab;
+        },
+        onKeyDown: (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+          const idx = tabs.indexOf(tab);
+          if (idx >= 0) {
+            navigateFromIndex(e, idx);
+          }
+        },
+      };
+    },
+    [activeTab, effectiveTabStop, hasPanel, tabs, getTabId, getPanelId, navigateFromIndex],
   );
 
   const getPanelProps = useCallback(
@@ -148,10 +183,12 @@ export function useRovingTabs<T extends string>({
   return {
     tablistProps: {
       role: "tablist",
-      onKeyDown: handleKeyDown,
+      onKeyDown: handleTablistKeyDown,
     },
     getTabId,
     getPanelId,
+    tabId: getTabId,
+    panelId: getPanelId,
     getTabProps,
     getPanelProps,
   };

@@ -1470,17 +1470,9 @@ class TestBountyServerApiAndCli(unittest.TestCase):
             self.assertEqual(cli_metrics["purgeRatioPct"], 50.0)
             self.assertTrue(cli_metrics["entryLocked"])
 
-            # 3. Verify release_host.sh --skip-build installs standalone host binary & runs metrics
-            rel = subprocess.run(
-                ["bash", str(REPO_ROOT / "scripts" / "release_host.sh"), "--skip-build"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(rel.returncode, 0, f"stdout={rel.stdout}\nstderr={rel.stderr}")
+            # Exercise the real packaging step without recursively starting the release gate.
+            from scripts._package_host import stage_host
+            stage_host(REPO_ROOT, lens_home / "host")
             host_bin = lens_home / "host" / "bin" / "agent-lens"
             self.assertTrue(host_bin.is_file())
             self.assertTrue(os.access(host_bin, os.X_OK))

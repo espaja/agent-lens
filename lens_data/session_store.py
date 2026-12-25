@@ -1,4 +1,4 @@
-"""Two-tier zero-database read-only session observability store for Agent Lens."""
+"""Read local sessions and derive diagnostics."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from .audit import run_audit
 from .bounty.ledger import get_ledger_version_token
 from .bounty.models import BountyError, compute_repo_hash, resolve_agent_lens_home
+from .command_risk import analyze_command_risk
 from .config_scanner import _read_git_branch, build_skill_lookup, estimate_skill_preload_tokens, estimate_tokens, iter_skills_from_manifest, scan_configured_hooks, scan_global_baseline, scan_workspaces
 from .external_sessions import get_external_session_detail, scan_external_session_summaries
 from .origin import load_official_plugins_index, resolve_skill_origin
@@ -70,8 +72,8 @@ MAX_FULL_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024
 MAX_CHILD_TRANSCRIPTS_TO_SCAN = 64
 
 _FULL_STEP_INDEX_BYTES_RE = re.compile(rb'"step_index"\s*:\s*(\d+)')
-_BG_CMD_QUOTED_RE = re.compile(r"Command\s+[`\"']([^`\"'\n]+)[`\"']\s+exited\s+with\s+code", re.I)
-_BG_CMD_AFTER_RE = re.compile(r"Command\s+exited\s+with\s+code\s+-?\d+\s*[:\-]\s*(.+)", re.I)
+_BG_CMD_QUOTED_START_RE = re.compile(r"\bCommand\s+([`\"'])", re.I)
+_BG_CMD_AFTER_HEAD_RE = re.compile(r"Command\s+exited\s+with\s+code\s+-?\d+\s*[:\-]\s*", re.I)
 _BG_CMD_FIELD_RE = re.compile(r"(?:^|\b)(?:commandline|command)\s*[=:]\s*([^\n;]+)", re.I)
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _CONNECTED_FOLDERS_RE = re.compile(r"connected the following local folders[^:\n]*:\s*\[([^\]]+)\]", re.I)
@@ -111,7 +113,15 @@ _ERR_TOKENS = ("error", "fail", "exception", "traceback", "assert", "cannot", "f
 _NOISE_LINE_PREFIXES = ("Created At:", "Completed At:", "Command exited with code", "Command output:", "<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>", "[Message] timestamp=")
 _DIAG_PRIORITY = {"none": 0, "benign": 1, "permission": 2, "timeout": 3, "error": 4}
 
-_WORKTREE_DIFF_CACHE: Dict[Tuple[str, str, str, int], Optional[Dict[str, Any]]] = {}
+_WORKTREE_DIFF_CACHE: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
+_WORKTREE_DIFF_CACHE_LOCK = threading.Lock()
+_MAX_WORKTREE_DIFF_CACHE = 512
+_GATE_RUN_SUMMARY_COLS = (
+    "run_id, repo_hash, bounty_id, strike, stage, passed, duration_ms, "
+    "runner_duration_ms, created_at, started_at, timeout_kind, "
+    "(INSTR(transcript, '[manual_verify]') > 0) AS has_manual_verify, "
+    "transcript_entry_json"
+)
 _TRANSCRIPT_SIGNAL_CACHE: Dict[str, Tuple[int, int, str, Dict[str, Any]]] = {}
 _STORE_CACHE_LOCK = threading.Lock()
 _PARSED_TRANSCRIPT_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
@@ -131,16 +141,69 @@ _PREACTIVATED_TOKEN_RE = re.compile(r"(?:\bname\s*[:=]\s*[\"']?([A-Za-z0-9_.:-]+
 _XML_WRAPPER_TAG_RE = re.compile(r"</?(?:USER_REQUEST|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|ADDITIONAL_METADATA|memory|preactivated_skills|user_selected_skills)[^>]*>", re.I)
 
 
+def _scrub_display_prefix(raw: str, max_len: int = 120) -> str:
+    """Scrub a bounded command prefix for short display fields without burning CPU on multi-KB heredocs."""
+    if not raw:
+        return ""
+    if len(raw) <= 2048:
+        return scrub_sensitive_text(raw)[:max_len]
+    budget = max(max_len * 8, 1024)
+    # Extend past any partial token/secret near budget so slicing never exposes half a token
+    end = budget
+    n_r = len(raw)
+    while end < n_r and end < budget + 512 and raw[end] not in (" ", "\t", "\n", "\r", ";", "|", "&", ")", "}", "]"):
+        end += 1
+    return scrub_sensitive_text(raw[:end])[:max_len]
+
+
 def _clean_step_preview(raw: Any, max_len: int = 180) -> str:
-    txt = _XML_WRAPPER_TAG_RE.sub(" ", str(raw or "")).strip()
+    raw_s = str(raw or "")
+    if not raw_s.strip():
+        return ""
+    head = raw_s[:16384] if len(raw_s) > 16384 else raw_s
+    txt = _XML_WRAPPER_TAG_RE.sub(" ", head).strip()
     if not txt:
         return ""
-    for ln in txt.splitlines():
-        s = _WS_COLLAPSE_RE.sub(" ", ln).strip()
-        if not s or s.startswith(_NOISE_LINE_PREFIXES) or s.startswith(("===", "---", "<")):
+    if "-----BEGIN " in txt:
+        scrubbed_txt = scrub_sensitive_text(txt)
+        for ln in scrubbed_txt.splitlines():
+            s = _WS_COLLAPSE_RE.sub(" ", ln).strip()
+            if not s or s.startswith(_NOISE_LINE_PREFIXES) or s.startswith(("===", "---", "<")):
+                continue
+            return s[:max_len]
+        return _WS_COLLAPSE_RE.sub(" ", scrubbed_txt).strip()[:max_len]
+
+    lines_head = txt.splitlines()
+    cand_budget = max(max_len * 8, 1024)
+    for idx_ln, ln in enumerate(lines_head[:48]):
+        s_raw = _WS_COLLAPSE_RE.sub(" ", ln).strip()
+        if not s_raw or s_raw.startswith(_NOISE_LINE_PREFIXES) or s_raw.startswith(("===", "---", "<")):
             continue
-        return scrub_sensitive_text(s)[:max_len]
-    return scrub_sensitive_text(_WS_COLLAPSE_RE.sub(" ", txt).strip())[:max_len]
+        chunk = ln
+        # Include immediate continuation lines when line ends with `\` or has an unclosed quote/container
+        if idx_ln + 1 < len(lines_head) and (
+            ln.rstrip().endswith("\\")
+            or (ln.count('"') % 2 == 1)
+            or (ln.count("'") % 2 == 1)
+            or ln.lstrip().startswith(("{", "["))
+        ):
+            chunk = "\n".join(lines_head[idx_ln : idx_ln + 4])
+        if len(chunk) > cand_budget:
+            end_c = cand_budget
+            n_c = len(chunk)
+            while end_c < n_c and end_c < cand_budget + 512 and chunk[end_c] not in (" ", "\t", "\n", "\r", ";", "|", "&", ")", "}", "]"):
+                end_c += 1
+            chunk = chunk[:end_c]
+        scrubbed = scrub_sensitive_text(chunk)
+        for sln in scrubbed.splitlines():
+            s = _WS_COLLAPSE_RE.sub(" ", sln).strip()
+            if not s or s.startswith(_NOISE_LINE_PREFIXES) or s.startswith(("===", "---", "<")):
+                continue
+            return s[:max_len]
+        return _WS_COLLAPSE_RE.sub(" ", scrubbed).strip()[:max_len]
+
+    scrubbed_fb = scrub_sensitive_text(txt[:cand_budget])
+    return _WS_COLLAPSE_RE.sub(" ", scrubbed_fb).strip()[:max_len]
 
 
 def _extract_tool_preview(tname: str, targs: Mapping[str, Any], home_dir: Optional[pathlib.Path] = None) -> str:
@@ -360,12 +423,18 @@ def collect_manifest_skill_entrypoints(
     store_dir: pathlib.Path,
     session_workspaces: Sequence[WorkspaceNode] = (),
     global_agents_dir: Optional[pathlib.Path] = None,
+    *,
+    include_global: bool = True,
 ) -> Set[str]:
     store_prefs = _dir_prefix_variants(store_dir, home_dir)
-    manifests = [
-        gemini_dir / "config" / "skills.json",
-        *(pathlib.Path(ws["fullPath"]) / ".agents" / "skills.json" for ws in session_workspaces if ws.get("fullPath")),
-    ]
+    manifests: List[pathlib.Path] = []
+    if include_global:
+        manifests.append(gemini_dir / "config" / "skills.json")
+    manifests.extend(
+        pathlib.Path(ws["fullPath"]) / ".agents" / "skills.json"
+        for ws in session_workspaces
+        if ws.get("fullPath")
+    )
     out: Set[str] = set()
     for mp in manifests:
         if not _safe_is_file(mp):
@@ -376,13 +445,23 @@ def collect_manifest_skill_entrypoints(
                 continue
             out.update(vars_md)
     eff_agents = global_agents_dir if global_agents_dir is not None else (home_dir / ".agents")
-    mount_dirs = [
-        eff_agents / "skills",
-        home_dir / ".claude" / "skills",
-        home_dir / ".codex" / "skills",
-        *(pathlib.Path(ws["fullPath"]) / ".agents" / "skills" for ws in session_workspaces if ws.get("fullPath")),
-        *(pathlib.Path(ws["fullPath"]) / ".claude" / "skills" for ws in session_workspaces if ws.get("fullPath")),
-    ]
+    mount_dirs: List[pathlib.Path] = []
+    if include_global:
+        mount_dirs.extend([
+            eff_agents / "skills",
+            home_dir / ".claude" / "skills",
+            home_dir / ".codex" / "skills",
+        ])
+    mount_dirs.extend(
+        pathlib.Path(ws["fullPath"]) / ".agents" / "skills"
+        for ws in session_workspaces
+        if ws.get("fullPath")
+    )
+    mount_dirs.extend(
+        pathlib.Path(ws["fullPath"]) / ".claude" / "skills"
+        for ws in session_workspaces
+        if ws.get("fullPath")
+    )
     for mdir in mount_dirs:
         if not _safe_is_dir(mdir):
             continue
@@ -485,6 +564,8 @@ def invalidate_session_store_caches() -> None:
     with _STORE_CACHE_LOCK:
         for c in (_DB_ROWS_CACHE, _LAST_GOOD_DB_ROWS_BY_PATH, _AUDIT_CACHE, _SNAPSHOT_CACHE, _SESSION_DETAIL_CACHE, _CONFIG_TELEMETRY_CACHE):
             c.clear()
+    with _WORKTREE_DIFF_CACHE_LOCK:
+        _WORKTREE_DIFF_CACHE.clear()
 
 
 def cached_run_audit(*, home_dir: pathlib.Path, code_root: pathlib.Path, global_agents_dir: pathlib.Path, gemini_dir: pathlib.Path, workspaces: Sequence[WorkspaceNode], settings: Any = None) -> List[Dict[str, Any]]:
@@ -1461,12 +1542,15 @@ def _build_cardiogram(parsed: Mapping[str, Any], distilled: Mapping[str, Any], f
                 scnt = int(sig_counts.get(str(fo.get("sig") or ""), 1))
                 sev_rank = (3 if ex_c is not None else 2) + (1 if ec == "error" else 0)
                 lbl = f"Retry ×{scnt}" if scnt >= 2 else (f"Exit {ex_c}" if ex_c is not None else "Tool Error")
+                rcmd_full = str(fo.get("fullCmd") or fo.get("cmd") or "").strip()
+                rcmd_trunc = bool(fo.get("cmdTruncated"))
                 rcmd, rtool = str(fo.get("cmd") or "").strip(), str(fo.get("tool") or "").strip()
                 cmd_rec = bool(fo.get("cmdRecorded", bool((rcmd and rcmd != "background task") or (rtool and rtool != "run_command"))))
                 rsum = str(fo.get("summary") or "").strip()
+                spike_risk = analyze_command_risk(rcmd_full, truncated=rcmd_trunc) if (rcmd_full and rcmd_full != "background task") else None
                 orange_set.add(b_ex)
                 bars[b_ex] = max(bars[b_ex], 86 if ex_c is not None else 78)
-                raw_spikes.append((b_ex, sev_rank, {"binIndex": b_ex, "barIndices": [b_ex], "label": lbl, "cmd": scrub_sensitive_text(rcmd or rtool or "background task")[:120], "cmdRecorded": cmd_rec, "exitCode": ex_c, "summary": "Command execution failed" if (not rsum or rsum == "命令执行异常") else rsum[:200], "stderrExcerpt": str(fo.get("stderrExcerpt") or ""), "category": ec, "turnIndex": t_idx, "stepIndex": step_n}))
+                raw_spikes.append((b_ex, sev_rank, {"binIndex": b_ex, "barIndices": [b_ex], "label": lbl, "cmd": scrub_sensitive_text(rcmd or rtool or "background task")[:120], "cmdRecorded": cmd_rec, "exitCode": ex_c, "summary": "Command execution failed" if (not rsum or rsum == "命令执行异常") else rsum[:200], "stderrExcerpt": str(fo.get("stderrExcerpt") or ""), "category": ec, "turnIndex": t_idx, "stepIndex": step_n, **({"commandRisk": spike_risk} if spike_risk else {})}))
             elif (gs := float(smp.get("gapSec") or 0.0)) >= 60.0:
                 turns_with_spike.add(t_idx)
                 orange_set.add(b_ex)
@@ -1721,7 +1805,32 @@ def _build_oscilloscope(
                 })
 
             cat = "none"
-            cmd_s = scrub_sensitive_text(str(smp.get("lastCmd") or "").strip())[:160]
+            raw_cmd_full = str(smp.get("fullCmd") or smp.get("lastCmd") or "").strip()
+            cmd_truncated = bool(smp.get("cmdTruncated") or smp.get("approxToolCalls"))
+            cmd_s = scrub_sensitive_text(raw_cmd_full)[:160]
+            _risk_ord = {"safe": 0, "write": 1, "exec": 2, "unknown": 3, "danger": 4}
+
+            def _pick_higher_risk(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+                if a is None:
+                    return b
+                if b is None:
+                    return a
+                ra = (_risk_ord.get(str(a.get("highestRisk") or "safe"), 0), 1 if a.get("truncated") else 0, 0 if a.get("parseStatus") == "complete" else 1)
+                rb = (_risk_ord.get(str(b.get("highestRisk") or "safe"), 0), 1 if b.get("truncated") else 0, 0 if b.get("parseStatus") == "complete" else 1)
+                return b if rb > ra else a
+
+            step_cmd_risk: Optional[Dict[str, Any]] = None
+            all_cmds_raw = smp.get("allCmds") if isinstance(smp.get("allCmds"), list) else []
+            if all_cmds_raw:
+                for c_item in all_cmds_raw:
+                    c_str = str(c_item.get("cmd") or "").strip() if isinstance(c_item, dict) else str(c_item or "").strip()
+                    c_tr = bool((c_item.get("truncated") if isinstance(c_item, dict) else False) or cmd_truncated)
+                    if c_str and c_str != "background task":
+                        step_cmd_risk = _pick_higher_risk(step_cmd_risk, analyze_command_risk(c_str, truncated=c_tr))
+            elif raw_cmd_full and raw_cmd_full != "background task":
+                step_cmd_risk = analyze_command_risk(raw_cmd_full, truncated=cmd_truncated)
+            if step_cmd_risk is None and smp.get("approxToolCalls"):
+                step_cmd_risk = analyze_command_risk("", truncated=True)
             raw_ec = smp.get("exitCode")
             exit_c: Optional[int] = raw_ec if (isinstance(raw_ec, int) and not isinstance(raw_ec, bool)) else None
             stderr_s = ""
@@ -1755,9 +1864,12 @@ def _build_oscilloscope(
 
             if isinstance(fo := smp.get("fail"), dict):
                 cat = _cat_for(fo, step_n, is_root)
-                rcmd = str(fo.get("cmd") or fo.get("tool") or "").strip()
+                rcmd = str(fo.get("fullCmd") or fo.get("cmd") or fo.get("tool") or "").strip()
+                rcmd_trunc = bool(fo.get("cmdTruncated") or cmd_truncated)
                 if rcmd:
                     cmd_s = scrub_sensitive_text(rcmd)[:160]
+                    if rcmd != "background task":
+                        step_cmd_risk = _pick_higher_risk(step_cmd_risk, analyze_command_risk(rcmd, truncated=rcmd_trunc))
                 if isinstance(fo.get("exitCode"), int) and not isinstance(fo.get("exitCode"), bool):
                     exit_c = fo.get("exitCode")
                 stderr_s = scrub_sensitive_text(str(fo.get("stderrExcerpt") or ""))[:360]
@@ -1845,6 +1957,7 @@ def _build_oscilloscope(
                 "permFlags": perm_flags,
                 "toolNames": tools_l,
                 "cmd": cmd_s,
+                **({"commandRisk": step_cmd_risk} if step_cmd_risk is not None else {}),
                 "exitCode": exit_c,
                 "stderrExcerpt": stderr_s,
                 "touchedFiles": t_files,
@@ -2102,11 +2215,32 @@ def _build_deliverables_and_tmp(parsed: Mapping[str, Any], child_parsed_map: Map
 
 
 def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, byte_budget: int = FULL_TRANSCRIPT_BYTE_BUDGET, max_line_bytes: int = MAX_FULL_TRANSCRIPT_LINE_BYTES) -> Tuple[Dict[int, List[Dict[str, Any]]], Set[int]]:
-    if not needed or not full_path.is_file():
+    if not needed:
+        return {}, set(needed)
+    try:
+        if full_path.is_symlink() or not full_path.is_file():
+            return {}, set(needed)
+        parent_real = os.path.realpath(str(full_path.parent)).rstrip(os.sep)
+        full_real = os.path.realpath(str(full_path))
+        if os.path.dirname(full_real) != parent_real:
+            return {}, set(needed)
+    except OSError:
         return {}, set(needed)
     hydrated, approx, bread = {}, set(), 0
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        with full_path.open("rb") as fh:
+        fd = os.open(str(full_path), flags)
+        try:
+            st_f = os.fstat(fd)
+            if not stat.S_ISREG(st_f.st_mode):
+                os.close(fd)
+                return {}, set(needed)
+        except OSError:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "rb") as fh:
             for rb in fh:
                 if not rb:
                     continue
@@ -2132,10 +2266,297 @@ def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, 
     return hydrated, approx | (set(needed) - set(hydrated))
 
 
+def _skip_shell_line_continuations(text: str, idx: int) -> int:
+    n = len(text)
+    while idx + 1 < n and text[idx] == "\\":
+        if text[idx + 1] == "\n":
+            idx += 2
+        elif text[idx + 1] == "\r" and idx + 2 < n and text[idx + 2] == "\n":
+            idx += 3
+        else:
+            break
+    return idx
+
+
+def _scan_bg_shell_command_end(tail: str) -> int:
+    """Single-pass O(N) incremental shell boundary scanner for exit-code-first background messages.
+
+    Advances through line continuations (`\\<LF>` / `\\<CRLF>`), unclosed quotes (`'`, `"`, `$'`),
+    multiline substitutions (`$(...)`, backticks), multiline subshells/groups (`(...)`, `{ ... }`),
+    and trailing or continuation-split binary operators (`&&`, `||`, `|`, `|&`),
+    while respecting `# ...` shell comments after word-delimiting metacharacters so apostrophes
+    in comments never swallow trailing output.
+    """
+    n = len(tail)
+    i = 0
+    stack: List[str] = []  # frames: "'", "$'", '"', "`", ")", "}"
+    escaped = False
+    in_comment = False
+    at_word_start = True
+    pending_op = False
+
+    while i < n:
+        ch = tail[i]
+        nxt = tail[i + 1] if i + 1 < n else ""
+
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                if not stack and not pending_op:
+                    return i
+                at_word_start = True
+            i += 1
+            continue
+
+        if escaped:
+            if ch == "\r" and nxt == "\n":
+                escaped = False
+                i += 2
+                continue
+            escaped = False
+            if ch != "\n":
+                at_word_start = False
+                pending_op = False
+            i += 1
+            continue
+
+        top = stack[-1] if stack else ""
+
+        if top == "'":
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+
+        if top == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+
+        if top == "`":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+            i += 1
+            continue
+
+        if top == '"':
+            if ch == "\\":
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt == "\r" and i + 2 < n and tail[i + 2] == "\n":
+                    i += 3
+                    continue
+                escaped = True
+                i += 1
+                continue
+            if ch == "$":
+                nxt_i = _skip_shell_line_continuations(tail, i + 1)
+                if nxt_i < n and tail[nxt_i] == "(":
+                    stack.append(")")
+                    at_word_start = True
+                    pending_op = False
+                    i = nxt_i + 1
+                    continue
+                i = nxt_i
+                continue
+            if ch == "`":
+                stack.append("`")
+                i += 1
+                continue
+            if ch == '"':
+                stack.pop()
+            i += 1
+            continue
+
+        # Unquoted context (top-level or inside `$(...)`, `(...)`, `{ ... }`)
+        if ch == "\n":
+            if not stack and not pending_op:
+                return i
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "\r" and nxt == "\n":
+            if not stack and not pending_op:
+                return i
+            at_word_start = True
+            i += 2
+            continue
+        if ch in (" ", "\t", "\v", "\f"):
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "#" and at_word_start:
+            in_comment = True
+            i += 1
+            continue
+        if ch == "\\":
+            if nxt == "\n":
+                i += 2
+                continue
+            if nxt == "\r" and i + 2 < n and tail[i + 2] == "\n":
+                i += 3
+                continue
+            escaped = True
+            at_word_start = False
+            pending_op = False
+            i += 1
+            continue
+        if ch == "$":
+            nxt_i = _skip_shell_line_continuations(tail, i + 1)
+            if nxt_i < n and tail[nxt_i] == "'":
+                stack.append("$'")
+                at_word_start = False
+                pending_op = False
+                i = nxt_i + 1
+                continue
+            if nxt_i < n and tail[nxt_i] == "(":
+                stack.append(")")
+                at_word_start = True
+                pending_op = False
+                i = nxt_i + 1
+                continue
+            pending_op = False
+            at_word_start = False
+            i = nxt_i
+            continue
+        if ch == "'":
+            stack.append("'")
+            at_word_start = False
+            pending_op = False
+            i += 1
+            continue
+        if ch == '"':
+            stack.append('"')
+            at_word_start = False
+            pending_op = False
+            i += 1
+            continue
+        if ch == "`":
+            stack.append("`")
+            at_word_start = False
+            pending_op = False
+            i += 1
+            continue
+        if ch == "(":
+            stack.append(")")
+            at_word_start = True
+            pending_op = False
+            i += 1
+            continue
+        if ch == ")":
+            if top == ")":
+                stack.pop()
+            at_word_start = True
+            pending_op = False
+            i += 1
+            continue
+        if ch == "{" and at_word_start:
+            nxt_i = _skip_shell_line_continuations(tail, i + 1)
+            if nxt_i < n and tail[nxt_i] in (" ", "\t", "\v", "\f", "\n", "\r"):
+                stack.append("}")
+                at_word_start = True
+                pending_op = False
+                i = nxt_i
+                continue
+        if ch == "}" and top == "}" and at_word_start:
+            stack.pop()
+            at_word_start = True
+            pending_op = False
+            i += 1
+            continue
+        # Pending binary operators that validly continue onto the next line in POSIX shell: `&&`, `||`, `|`, `|&`
+        # (including operators split across backslash-newline continuations, e.g. `&\\\n&`, `|\\\n&`, `|\\\n|`)
+        if ch == "&":
+            nxt_i = _skip_shell_line_continuations(tail, i + 1)
+            if nxt_i < n and tail[nxt_i] == "&":
+                pending_op = True
+                at_word_start = True
+                i = nxt_i + 1
+                continue
+            pending_op = False
+            at_word_start = True
+            i = nxt_i
+            continue
+        if ch == "|":
+            nxt_i = _skip_shell_line_continuations(tail, i + 1)
+            if nxt_i < n and tail[nxt_i] in ("|", "&"):
+                pending_op = True
+                at_word_start = True
+                i = nxt_i + 1
+                continue
+            pending_op = True
+            at_word_start = True
+            i = nxt_i
+            continue
+        if ch == ";":
+            pending_op = False
+            at_word_start = True
+            i += 1
+            continue
+
+        pending_op = False
+        at_word_start = False
+        i += 1
+
+    return n
+
+
+def _match_bg_quoted_cmd(txt: str) -> str:
+    r"""O(N) multiline-safe extractor for leading `Command \`...\` exited with code N` messages."""
+    if not txt or "exited with code" not in txt.lower():
+        return ""
+    stripped = txt.lstrip()
+    if _BG_CMD_AFTER_HEAD_RE.match(stripped):
+        return ""
+    m_start = _BG_CMD_QUOTED_START_RE.match(stripped)
+    if m_start is None:
+        m_start = _BG_CMD_QUOTED_START_RE.search(stripped)
+        if m_start is None or "\n" in stripped[: m_start.start()]:
+            return ""
+    q = m_start.group(1)
+    m_end = re.search(re.escape(q) + r"\s+exited\s+with\s+code\s+-?\d+", stripped[m_start.end() :], re.I)
+    if m_end is not None:
+        cand = stripped[m_start.end() : m_start.end() + m_end.start()].strip()
+        if cand and not cand.lower().startswith("exited with code") and cand.lower() != "command":
+            return cand
+    return ""
+
+
 def _extract_bg_command_from_system_msg(content: str) -> str:
-    for pat in (_BG_CMD_QUOTED_RE, _BG_CMD_AFTER_RE, _BG_CMD_FIELD_RE):
-        if (m := pat.search(content or "")) and (c := m.group(1).strip().strip("`'\"")) and not c.lower().startswith("exited with code") and c.lower() != "command":
-            return c[:120]
+    txt = content or ""
+    stripped = txt.lstrip()
+    if (m_head := _BG_CMD_AFTER_HEAD_RE.match(stripped)):
+        tail = stripped[m_head.end() :]
+        end_idx = _scan_bg_shell_command_end(tail)
+        c = tail[:end_idx].strip()
+        if len(c) >= 2 and c[0] == c[-1] and c[0] in ("`", '"', "'"):
+            c = c[1:-1].strip()
+        if c and not c.lower().startswith("exited with code") and c.lower() != "command":
+            return c
+    if (quoted := _match_bg_quoted_cmd(txt)):
+        return quoted
+    if (m_head_any := _BG_CMD_AFTER_HEAD_RE.search(txt)):
+        tail = txt[m_head_any.end() :]
+        end_idx = _scan_bg_shell_command_end(tail)
+        c = tail[:end_idx].strip()
+        if len(c) >= 2 and c[0] == c[-1] and c[0] in ("`", '"', "'"):
+            c = c[1:-1].strip()
+        if c and not c.lower().startswith("exited with code") and c.lower() != "command":
+            return c
+    if (m := _BG_CMD_FIELD_RE.search(txt)):
+        c = m.group(1).strip()
+        if len(c) >= 2 and c[0] == c[-1] and c[0] in ("`", '"', "'"):
+            c = c[1:-1].strip()
+        if c and not c.lower().startswith("exited with code") and c.lower() != "command":
+            return c
     return "background task"
 
 
@@ -2155,7 +2576,7 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
             return result
         tst = os.stat(str(transcript_path))
         t_sig = (int(tst.st_mtime_ns), int(tst.st_size), *_fast_stat_sig(transcript_path.parent / "transcript_full.jsonl"))
-        t_key = (os.path.realpath(str(transcript_path)), actor_handle, bool(is_child), "v7")
+        t_key = (os.path.realpath(str(transcript_path)), actor_handle, bool(is_child), "v10")
         with _STORE_CACHE_LOCK:
             if (hit := _PARSED_TRANSCRIPT_CACHE.get(t_key)) is not None and hit[0] == t_sig:
                 return hit[1]
@@ -2319,9 +2740,12 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
                 "step": s_num, "ts": ev_ts, "tools": 0, "outTok": 0, "gapSec": 0.0, "fail": None,
                 "turn": st_turn, "model": last_model, "toolNames": [], "lastCmd": "", "files": [],
                 "readFiles": [], "wakes": [], "stepKind": "", "preview": "", "exitCode": None,
-                "lastTool": "", "permFlags": [],
+                "lastTool": "", "permFlags": [], "allCmds": [], "approxToolCalls": False,
             },
         )
+        if ev.get("_approx_tool_calls"):
+            st_rec["approxToolCalls"] = True
+            st_rec["cmdTruncated"] = True
         st_rec["ts"], st_rec["turn"] = (st_rec["ts"] if st_rec["ts"] is not None else ev_ts), st_turn
         if last_model:
             st_rec["model"] = last_model
@@ -2465,10 +2889,16 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
                         we = result["writeStats"][wp]
                         we.update({"addLines": we["addLines"] + al, "delLines": we["delLines"] + dl, "editCount": we["editCount"] + 1, "lastTurn": max(we["lastTurn"], wt_i), "approx": bool(we["approx"] or ev_approx)})
 
-            if tname == "run_command":
+            if tname in ("run_command", "execute_bash"):
                 cl = _as_str(targs.get("CommandLine") or targs.get("command") or targs.get("cmd"))
                 if cl:
-                    st_rec["lastCmd"] = scrub_sensitive_text(cl)[:120]
+                    is_cl_trunc = bool(len(cl) > 8192 or ev.get("_approx_tool_calls"))
+                    cl_for_risk = cl[:MAX_TRANSCRIPT_LINE_BYTES]
+                    st_rec["allCmds"].append({"cmd": cl_for_risk, "truncated": is_cl_trunc})
+                    if not st_rec.get("fullCmd"):
+                        st_rec["fullCmd"] = cl_for_risk
+                    st_rec["cmdTruncated"] = bool(st_rec.get("cmdTruncated")) or is_cl_trunc
+                    st_rec["lastCmd"] = _scrub_display_prefix(cl, 120)
                 pending_cmds.append({"cmd": cl, "tool": tname, "step": si if valid_si else 0, "turn": st_turn})
             elif tname:
                 last_tc = {"cmd": "", "tool": tname, "step": si if valid_si else 0, "turn": st_turn}
@@ -2568,7 +2998,7 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
         low_evc = ev_content.lower()
         if is_sys and any(tok in low_evc for tok in ("user_take_over", "tcc_prompt_blocking", "waiting for user approval", "requires user confirmation")):
             _rec_perm("approval", _clean_step_preview(ev_content, 120) or "User confirmation required")
-        is_bg_exit = is_sys and "command exited with code" in low_evc
+        is_bg_exit = is_sys and ("command exited with code" in low_evc or bool(_match_bg_quoted_cmd(ev_content)))
         meta_cmd = _extract_command_from_event_meta(ev)
         matched_cmd = None
         if is_bg_exit:
@@ -2605,7 +3035,14 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
         if not cmd_rec and (parsed_exit is not None or is_bg_exit):
             cmd_s = "background task"
         if cmd_rec and cmd_s:
-            st_rec["lastCmd"] = scrub_sensitive_text(cmd_s)[:120]
+            cmd_s_trunc = bool(len(cmd_s) > 8192 or ev.get("_approx_tool_calls"))
+            cmd_for_risk = cmd_s[:MAX_TRANSCRIPT_LINE_BYTES]
+            if not any(isinstance(x, dict) and x.get("cmd") == cmd_for_risk for x in st_rec["allCmds"]):
+                st_rec["allCmds"].append({"cmd": cmd_for_risk, "truncated": cmd_s_trunc})
+            if not st_rec.get("fullCmd") or len(cmd_s) >= len(str(st_rec.get("fullCmd") or "")):
+                st_rec["fullCmd"] = cmd_for_risk
+                st_rec["cmdTruncated"] = bool(st_rec.get("cmdTruncated")) or cmd_s_trunc
+            st_rec["lastCmd"] = _scrub_display_prefix(cmd_s, 120)
         if parsed_exit is not None and st_rec["exitCode"] is None:
             st_rec["exitCode"] = parsed_exit
         if t_ev and not st_rec["lastTool"]:
@@ -2647,7 +3084,8 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
             pf = st_rec["fail"]
             pcat = str(pf.get("category") or "error") if isinstance(pf, dict) else "none"
             if pf is None or (_DIAG_PRIORITY.get(dcat, 0) >= _DIAG_PRIORITY.get(pcat, 0) if is_exit_fail else _DIAG_PRIORITY.get(dcat, 0) > _DIAG_PRIORITY.get(pcat, 0)):
-                st_rec["fail"] = {"kind": kind, "exitCode": parsed_exit, "cmd": (cmd_s or "background task") if is_exit_fail else cmd_s, "cmdRecorded": cmd_rec, "tool": t_ev, "summary": esum, "stderrExcerpt": sex, "category": dcat, "sig": sig, "turn": ev_turn}
+                eff_fail_cmd = (cmd_s or "background task") if is_exit_fail else cmd_s
+                st_rec["fail"] = {"kind": kind, "exitCode": parsed_exit, "cmd": eff_fail_cmd, "fullCmd": eff_fail_cmd[:MAX_TRANSCRIPT_LINE_BYTES] if eff_fail_cmd else "", "cmdTruncated": len(eff_fail_cmd) > 8192 if eff_fail_cmd else False, "cmdRecorded": cmd_rec, "tool": t_ev, "summary": esum, "stderrExcerpt": sex, "category": dcat, "sig": sig, "turn": ev_turn}
             if cur_turn is not None and dcat != "benign":
                 cur_turn["errorCount"] += 1
                 if len(cur_turn["errorSummaries"]) < 3 and esum not in cur_turn["errorSummaries"]:
@@ -2701,6 +3139,101 @@ def _read_ledger_gate_runs_ro(eff_home: pathlib.Path, repo_hash: str, bounty_id:
     return _query_ledger_ro(eff_home, "SELECT * FROM gate_runs WHERE repo_hash = ? AND bounty_id = ? ORDER BY run_id ASC", (repo_hash, bounty_id))
 
 
+def _read_ledger_gate_runs_summary_ro(eff_home: pathlib.Path, repo_hash: str, bounty_id: str) -> List[Dict[str, Any]]:
+    db_path = eff_home / "ledger.db"
+    if not db_path.is_file():
+        return []
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=5000;")
+        try:
+            rows = con.execute(
+                f"SELECT {_GATE_RUN_SUMMARY_COLS} FROM gate_runs WHERE repo_hash = ? AND bounty_id = ? ORDER BY run_id ASC",
+                (repo_hash, bounty_id),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = con.execute(
+                "SELECT * FROM gate_runs WHERE repo_hash = ? AND bounty_id = ? ORDER BY run_id ASC",
+                (repo_hash, bounty_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                con = None
+
+
+def _read_ledger_gate_runs_summary_batch_ro(
+    eff_home: pathlib.Path,
+    keys: Sequence[Tuple[str, str]],
+) -> Optional[Dict[Tuple[str, str], List[Dict[str, Any]]]]:
+    """Batch-read minimal gate_runs summary columns for specific (repo_hash, bounty_id) pairs.
+
+    Falls back to SELECT * on legacy schemas missing optional columns.
+    Returns None on SQLite error so callers can distinguish failures from empty run history.
+    """
+    unique_keys = list(dict.fromkeys((rh, bid) for rh, bid in keys if rh and bid))
+    if not unique_keys:
+        return {}
+    db_path = eff_home / "ledger.db"
+    if not db_path.is_file():
+        return {k: [] for k in unique_keys}
+    by_repo: Dict[str, List[str]] = {}
+    for rh, bid in unique_keys:
+        by_repo.setdefault(rh, []).append(bid)
+    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {k: [] for k in unique_keys}
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=5000;")
+        use_legacy_select = False
+        for rh, bids in by_repo.items():
+            for idx in range(0, len(bids), 400):
+                chunk = bids[idx : idx + 400]
+                ph = ", ".join("?" for _ in chunk)
+                if not use_legacy_select:
+                    try:
+                        rows = con.execute(
+                            f"SELECT {_GATE_RUN_SUMMARY_COLS} FROM gate_runs "
+                            f"WHERE repo_hash = ? AND bounty_id IN ({ph}) ORDER BY run_id ASC",
+                            (rh, *chunk),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        use_legacy_select = True
+                        rows = con.execute(
+                            f"SELECT * FROM gate_runs "
+                            f"WHERE repo_hash = ? AND bounty_id IN ({ph}) ORDER BY run_id ASC",
+                            (rh, *chunk),
+                        ).fetchall()
+                else:
+                    rows = con.execute(
+                        f"SELECT * FROM gate_runs "
+                        f"WHERE repo_hash = ? AND bounty_id IN ({ph}) ORDER BY run_id ASC",
+                        (rh, *chunk),
+                    ).fetchall()
+                for row in rows:
+                    d = dict(row)
+                    key = (str(d.get("repo_hash") or rh), str(d.get("bounty_id") or ""))
+                    if key in grouped:
+                        grouped[key].append(d)
+        return grouped
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                con = None
+
+
 def _read_all_ledger_bounties_ro(eff_home: pathlib.Path, repo_hash: Optional[str] = None) -> List[Dict[str, Any]]:
     if repo_hash:
         return _query_ledger_ro(eff_home, "SELECT * FROM bounties WHERE repo_hash = ? ORDER BY updated_at DESC, created_at DESC, id ASC", (repo_hash,))
@@ -2734,15 +3267,49 @@ def _discover_bounty_worktree_workspaces(eff_home: pathlib.Path, repo_hash: str,
     return out
 
 
-def _norm_realpath(raw_path: str) -> str:
+def _norm_realpath(raw_path: str, realpath_cache: Optional[Dict[str, str]] = None) -> str:
     if not (t := str(raw_path or "").strip()):
         return ""
+    if realpath_cache is not None and t in realpath_cache:
+        return realpath_cache[t]
     try:
         r = os.path.realpath(t)
     except OSError:
         r = t
     n = r.replace("\\", "/").rstrip("/")
-    return n.casefold() if sys.platform == "darwin" else n
+    out = n.casefold() if sys.platform == "darwin" else n
+    if realpath_cache is not None:
+        realpath_cache[t] = out
+    return out
+
+
+def _iter_path_prefixes(norm_path: str) -> List[str]:
+    if not norm_path:
+        return []
+    prefixes = [norm_path]
+    cur = norm_path
+    while "/" in cur:
+        cur = cur.rsplit("/", 1)[0]
+        if not cur:
+            break
+        prefixes.append(cur)
+    return prefixes
+
+
+def _build_ledger_bounty_index(
+    ledger_bounties: Sequence[Mapping[str, Any]],
+    realpath_cache: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, List[Tuple[int, Mapping[str, Any]]]], Dict[str, List[Tuple[int, Mapping[str, Any]]]]]:
+    by_sid: Dict[str, List[Tuple[int, Mapping[str, Any]]]] = {}
+    by_wt: Dict[str, List[Tuple[int, Mapping[str, Any]]]] = {}
+    for idx, brow in enumerate(ledger_bounties):
+        bsid = str(brow.get("session_id") or "").strip()
+        if bsid:
+            by_sid.setdefault(bsid, []).append((idx, brow))
+        wt_n = _norm_realpath(str(brow.get("worktree_path") or ""), realpath_cache)
+        if wt_n:
+            by_wt.setdefault(wt_n, []).append((idx, brow))
+    return by_sid, by_wt
 
 
 def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2751,26 +3318,27 @@ def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[
         return None
     wt_p = pathlib.Path(s) if (s := str(brow.get("worktree_path") or "").strip()) else None
     repo_p = pathlib.Path(s) if (s := str(brow.get("repo_path") or "").strip()) else None
-    git_dir, diff_args, mtime_ns = None, [], 0
+    git_dir, diff_args, mtime_ns, is_immutable_range = None, [], 0, False
     try:
         if wt_p is not None and wt_p.is_dir():
             git_dir, mtime_ns, diff_args = wt_p, wt_p.stat().st_mtime_ns, ["git", "-C", str(wt_p), "diff", "--numstat", base_c]
         elif repo_p is not None and repo_p.is_dir() and head_c and head_c != base_c:
-            git_dir, mtime_ns, diff_args = repo_p, repo_p.stat().st_mtime_ns, ["git", "-C", str(repo_p), "diff", "--numstat", f"{base_c}..{head_c}"]
+            git_dir, mtime_ns, diff_args, is_immutable_range = repo_p, repo_p.stat().st_mtime_ns, ["git", "-C", str(repo_p), "diff", "--numstat", f"{base_c}..{head_c}"], True
     except OSError:
         git_dir = None
     if git_dir is None:
         return None
-    ck = (str(git_dir), base_c, head_c, mtime_ns)
-    if ck in _WORKTREE_DIFF_CACHE:
-        return dict(_WORKTREE_DIFF_CACHE[ck]) if _WORKTREE_DIFF_CACHE[ck] is not None else None  # type: ignore[arg-type]
+    ck = (str(git_dir), base_c, head_c, 0 if is_immutable_range else mtime_ns)
+    if is_immutable_range:
+        with _WORKTREE_DIFF_CACHE_LOCK:
+            cached_stats = _WORKTREE_DIFF_CACHE.get(ck)
+        if cached_stats is not None:
+            return {"bountyId": bid, **cached_stats}
     try:
         proc = subprocess.run(diff_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3.0)
     except (OSError, subprocess.TimeoutExpired):
-        _WORKTREE_DIFF_CACHE[ck] = None
         return None
     if proc.returncode != 0:
-        _WORKTREE_DIFF_CACHE[ck] = None
         return None
     fc = ta = td = 0
     for ln in proc.stdout.splitlines():
@@ -2778,13 +3346,22 @@ def _compute_worktree_diff_summary_ro(brow: Mapping[str, Any]) -> Optional[Dict[
             fc += 1
             ta += int(p[0]) if p[0].isdigit() else 0
             td += int(p[1]) if p[1].isdigit() else 0
-    obj = {"bountyId": bid, "filesChanged": fc, "totalAdditions": ta, "totalDeletions": td, "truncated": False}
-    _WORKTREE_DIFF_CACHE[ck] = obj
-    return dict(obj)
+    stats = {"filesChanged": fc, "totalAdditions": ta, "totalDeletions": td, "truncated": False}
+    if is_immutable_range:
+        with _WORKTREE_DIFF_CACHE_LOCK:
+            if len(_WORKTREE_DIFF_CACHE) >= _MAX_WORKTREE_DIFF_CACHE:
+                _WORKTREE_DIFF_CACHE.clear()
+            _WORKTREE_DIFF_CACHE[ck] = stats
+    return {"bountyId": bid, **stats}
 
 
 def _is_exec_strike_run(gr: Mapping[str, Any]) -> bool:
-    return str(gr.get("stage") or "").strip() != "merge_rebase_gate" and "[manual_verify]" not in str(gr.get("transcript") or "") and not any(k in str(gr.get("transcript_entry_json") or "") for k in ("manual_verify", "merge_rebase_gate"))
+    return (
+        str(gr.get("stage") or "").strip() != "merge_rebase_gate"
+        and not bool(gr.get("has_manual_verify"))
+        and "[manual_verify]" not in str(gr.get("transcript") or "")
+        and not any(k in str(gr.get("transcript_entry_json") or "") for k in ("manual_verify", "merge_rebase_gate"))
+    )
 
 
 def _annotate_worktree_diff_attribution(wt_diff: Optional[Mapping[str, Any]], *, session_direct_edits: int, subagent_edits: int) -> Optional[Dict[str, Any]]:
@@ -2855,17 +3432,41 @@ def _build_human_outcome(status: str, anomaly_severity: str, *, last_turn_has_er
     return {"kind": "error", "label": "Ended with error"} if (anomaly_severity == "danger" or last_turn_has_error) else {"kind": "idle", "label": "Completed"}
 
 
-def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequence[str], session_start_ts: Optional[float], session_end_ts: Optional[float], ledger_bounties: Sequence[Mapping[str, Any]], eff_home: Optional[pathlib.Path]) -> Optional[Tuple[Mapping[str, Any], List[Dict[str, Any]]]]:
+def _join_session_to_ledger(
+    summary: Mapping[str, Any],
+    candidate_paths: Sequence[str],
+    session_start_ts: Optional[float],
+    session_end_ts: Optional[float],
+    ledger_bounties: Sequence[Mapping[str, Any]],
+    eff_home: Optional[pathlib.Path],
+    *,
+    realpath_cache: Optional[Dict[str, str]] = None,
+    bounty_index: Optional[Tuple[Dict[str, List[Tuple[int, Mapping[str, Any]]]], Dict[str, List[Tuple[int, Mapping[str, Any]]]]]] = None,
+) -> Optional[Tuple[Mapping[str, Any], List[Dict[str, Any]]]]:
     if not ledger_bounties:
         return None
     sid = str(summary.get("id") or "").strip()
-    norm_cands = {_norm_realpath(p) for p in candidate_paths if p} - {""}
-    matched = []
-    for brow in ledger_bounties:
-        wt_n, bsid = _norm_realpath(str(brow.get("worktree_path") or "")), str(brow.get("session_id") or "").strip()
-        exp = bool(sid and bsid and sid == bsid)
-        if exp or (wt_n and any(c == wt_n or c.startswith(wt_n + "/") for c in norm_cands)):
-            matched.append((exp, brow))
+    norm_cands = {_norm_realpath(p, realpath_cache) for p in candidate_paths if p} - {""}
+    matched: List[Tuple[bool, Mapping[str, Any]]] = []
+    if bounty_index is not None:
+        by_sid, by_wt = bounty_index
+        seen_idx: Dict[int, Tuple[bool, Mapping[str, Any]]] = {}
+        if sid:
+            for idx, brow in by_sid.get(sid, ()):
+                seen_idx[idx] = (True, brow)
+        for cand in norm_cands:
+            for pref in _iter_path_prefixes(cand):
+                for idx, brow in by_wt.get(pref, ()):
+                    if idx not in seen_idx:
+                        seen_idx[idx] = (False, brow)
+        for idx in sorted(seen_idx):
+            matched.append(seen_idx[idx])
+    else:
+        for brow in ledger_bounties:
+            wt_n, bsid = _norm_realpath(str(brow.get("worktree_path") or ""), realpath_cache), str(brow.get("session_id") or "").strip()
+            exp = bool(sid and bsid and sid == bsid)
+            if exp or (wt_n and any(c == wt_n or c.startswith(wt_n + "/") for c in norm_cands)):
+                matched.append((exp, brow))
     if not matched:
         return None
     s_end = session_end_ts if (session_end_ts and session_end_ts > 0) else None
@@ -2875,7 +3476,7 @@ def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequenc
 
     for exp, brow in matched:
         bid, rh = str(brow.get("id") or "").strip(), str(brow.get("repo_hash") or "").strip()
-        exec_runs = [gr for gr in (_read_ledger_gate_runs_ro(eff_home, rh, bid) if (eff_home and rh and bid) else ()) if _is_exec_strike_run(gr)]
+        exec_runs = [gr for gr in (_read_ledger_gate_runs_summary_ro(eff_home, rh, bid) if (eff_home and rh and bid) else ()) if _is_exec_strike_run(gr)]
         m_runs = []
         if s_start is not None and s_end is not None:
             for gr in exec_runs:
@@ -2899,12 +3500,12 @@ def _join_session_to_ledger(summary: Mapping[str, Any], candidate_paths: Sequenc
     return None
 
 
-def _apply_ledger_outcome(target: Dict[str, Any], *, row_meta: Optional[Mapping[str, Any]], ws_hints: Sequence[str], matched_ws: Optional[WorkspaceNode], start_ts: Optional[float], ledger_bounties: Sequence[Mapping[str, Any]], eff_home: Optional[pathlib.Path], direct_edits: int, subagent_edits: int, last_turn_err: bool, unres_cat: str) -> None:
+def _apply_ledger_outcome(target: Dict[str, Any], *, row_meta: Optional[Mapping[str, Any]], ws_hints: Sequence[str], matched_ws: Optional[WorkspaceNode], start_ts: Optional[float], ledger_bounties: Sequence[Mapping[str, Any]], eff_home: Optional[pathlib.Path], direct_edits: int, subagent_edits: int, last_turn_err: bool, unres_cat: str, realpath_cache: Optional[Dict[str, str]] = None, bounty_index: Optional[Tuple[Dict[str, List[Tuple[int, Mapping[str, Any]]]], Dict[str, List[Tuple[int, Mapping[str, Any]]]]]] = None) -> None:
     cands = [str(up) for u in ((row_meta or {}).get("workspace_uris") or ()) if (up := uri_to_path(u)) is not None] + [h for h in ws_hints if h]
     if matched_ws is not None and matched_ws.get("domain") == "Bounty Worktree":
         cands.append(str(matched_ws.get("fullPath") or ""))
     end_ts = parse_iso_timestamp(target.get("lastModifiedIso"))
-    joined = _join_session_to_ledger(target, cands, start_ts if isinstance(start_ts, (int, float)) else end_ts, end_ts, ledger_bounties, eff_home)
+    joined = _join_session_to_ledger(target, cands, start_ts if isinstance(start_ts, (int, float)) else end_ts, end_ts, ledger_bounties, eff_home, realpath_cache=realpath_cache, bounty_index=bounty_index)
     if joined is not None:
         brow, mruns = joined
         bo = _build_bounty_outcome(brow, mruns, session_status=str(target.get("status") or ""))
@@ -2919,7 +3520,7 @@ def _apply_ledger_outcome(target: Dict[str, Any], *, row_meta: Optional[Mapping[
         target["outcome"] = _build_human_outcome(str(target.get("status") or "idle"), str(target.get("anomalySeverity") or "none"), last_turn_has_error=last_turn_err, issue_category=unres_cat)
 
 
-def _build_synthetic_bounty_summary(brow: Mapping[str, Any], gate_runs: Sequence[Mapping[str, Any]], workspaces: Sequence[WorkspaceNode]) -> Tuple[float, SessionSummary, Optional[WorkspaceNode]]:
+def _build_synthetic_bounty_summary(brow: Mapping[str, Any], gate_runs: Sequence[Mapping[str, Any]], workspaces: Sequence[WorkspaceNode], *, session_id_override: Optional[str] = None) -> Tuple[float, SessionSummary, Optional[WorkspaceNode]]:
     bid, wt_s, st_raw = str(brow.get("id") or "").strip(), str(brow.get("worktree_path") or "").strip(), str(brow.get("status") or "").upper()
     ws_obj, ws_id, ws_lbl = _match_workspace([wt_s] if wt_s else [], workspaces)
     if ws_obj is None and not wt_s:
@@ -2932,7 +3533,7 @@ def _build_synthetic_bounty_summary(brow: Mapping[str, Any], gate_runs: Sequence
     ic = {"error": 1 if okind in ("blocked", "error") else 0, "timeout": 1 if okind == "timed_out" else 0, "permission": 0, "benign": 0}
     fails = sum(1 for gr in gate_runs if not bool(gr.get("passed")))
     summary: SessionSummary = {
-        "id": f"bounty-run-{bid}", "workspaceId": ws_id, "workspaceLabel": ws_lbl,
+        "id": session_id_override or f"bounty-run-{bid}", "workspaceId": ws_id, "workspaceLabel": ws_lbl,
         "title": str(brow.get("title") or brow.get("objective") or f"Bounty {bid}").strip()[:72],
         "mode": "single", "modeLabel": f"Bounty · {brow.get('mode') or 'deliver'}",
         "status": "running" if is_run else "idle", "statusLabel": "Running" if is_run else "Idle",
@@ -2969,6 +3570,21 @@ def _group_root_children(rows_by_id: Mapping[str, Dict[str, Any]]) -> Tuple[Set[
     return roots, children
 
 
+_VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,180}$")
+
+
+def is_valid_session_id(session_id: Any) -> bool:
+    """Canonical session ID validator rejecting path traversal, slashes, globs, and control chars."""
+    if not isinstance(session_id, str):
+        return False
+    s = session_id.strip()
+    if not s or not _VALID_SESSION_ID_RE.fullmatch(s):
+        return False
+    if ".." in s or s.startswith("."):
+        return False
+    return True
+
+
 class SessionStore:
     def __init__(self, home_dir: Optional[pathlib.Path] = None, code_root: Optional[pathlib.Path] = None, global_agents_dir: Optional[pathlib.Path] = None, gemini_dir: Optional[pathlib.Path] = None) -> None:
         self.home_dir = (home_dir or pathlib.Path.home()).expanduser()
@@ -2980,11 +3596,37 @@ class SessionStore:
         return [(sub, br) for sub in APP_SUBDIRS if _safe_is_dir(br := self.gemini_dir / sub / "brain")]
 
     def _find_brain_dir(self, conv_id: str, preferred_app: str = "") -> Optional[pathlib.Path]:
+        if not is_valid_session_id(conv_id):
+            return None
         order = [preferred_app, *(s for s in APP_SUBDIRS if s != preferred_app)] if preferred_app in APP_SUBDIRS else list(APP_SUBDIRS)
         for sub in order:
-            if _safe_is_dir(cand := self.gemini_dir / sub / "brain" / conv_id):
-                return cand
+            brain_root = self.gemini_dir / sub / "brain"
+            if not _safe_is_dir(brain_root):
+                continue
+            cand = brain_root / conv_id
+            if not _safe_is_dir(cand):
+                continue
+            try:
+                root_real = os.path.realpath(str(brain_root)).rstrip(os.sep)
+                cand_real = os.path.realpath(str(cand)).rstrip(os.sep)
+                if os.path.dirname(cand_real) == root_real and cand_real.startswith(root_real + os.sep):
+                    return cand
+            except OSError:
+                continue
         return None
+
+    def _safe_transcript_path(self, sdir: Optional[pathlib.Path]) -> Optional[pathlib.Path]:
+        if sdir is None:
+            return None
+        tp = sdir / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            sdir_real = os.path.realpath(str(sdir)).rstrip(os.sep)
+            tp_real = os.path.realpath(str(tp))
+            if not tp_real.startswith(sdir_real + os.sep):
+                return None
+            return tp if tp.is_file() else None
+        except OSError:
+            return None
 
     def _db_wal_sigs(self) -> Tuple[Tuple[int, int, int, int], ...]:
         return tuple((*_fast_stat_sig(p := self.gemini_dir / sub / "conversation_summaries.db"), *_fast_stat_sig(pathlib.Path(str(p) + "-wal"))) for sub in APP_SUBDIRS)
@@ -3188,7 +3830,7 @@ class SessionStore:
         cand = resolve_agent_lens_home(None) if (os.environ.get("AGENT_LENS_HOME", "").strip() or self.home_dir.resolve() == pathlib.Path.home().resolve()) else (self.home_dir / ".local" / "share" / "agent-lens").resolve()
         return (None, cand, _read_all_ledger_bounties_ro(cand)) if (cand / "ledger.db").is_file() else (None, None, [])
 
-    def _enrich_summary_signals(self, summary: SessionSummary, matched_ws: Optional[WorkspaceNode], global_items: Sequence[GlobalItem], audit_findings: Sequence[Dict[str, Any]], *, workspaces: Sequence[WorkspaceNode] = (), row_meta: Optional[Mapping[str, Any]] = None, children: Sequence[Mapping[str, Any]] = (), ledger_bounties: Sequence[Mapping[str, Any]] = (), eff_lens_home: Optional[pathlib.Path] = None) -> SessionSummary:
+    def _enrich_summary_signals(self, summary: SessionSummary, matched_ws: Optional[WorkspaceNode], global_items: Sequence[GlobalItem], audit_findings: Sequence[Dict[str, Any]], *, workspaces: Sequence[WorkspaceNode] = (), row_meta: Optional[Mapping[str, Any]] = None, children: Sequence[Mapping[str, Any]] = (), ledger_bounties: Sequence[Mapping[str, Any]] = (), eff_lens_home: Optional[pathlib.Path] = None, realpath_cache: Optional[Dict[str, str]] = None, bounty_index: Optional[Tuple[Dict[str, List[Tuple[int, Mapping[str, Any]]]], Dict[str, List[Tuple[int, Mapping[str, Any]]]]]] = None) -> SessionSummary:
         if summary.get("sourceApp") in ("bounty-ledger", "codex", "claude", "pi"):
             return dict(summary)
         sdir = self._find_brain_dir(summary["id"], summary["sourceApp"])
@@ -3271,7 +3913,7 @@ class SessionStore:
                 if (mw := _CONTROL_PLANE_WORKTREE_URI_RE.search(h.replace("\\", "/"))):
                     enr["linkedCardId"] = mw.group(1)
                     break
-        _apply_ledger_outcome(enr, row_meta=row_meta, ws_hints=ws_hints, matched_ws=matched_ws, start_ts=metrics.get("firstTs"), ledger_bounties=ledger_bounties, eff_home=eff_lens_home, direct_edits=int(metrics["directEditCount"]), subagent_edits=0, last_turn_err=bool(metrics["lastTurnErr"]), unres_cat=str(metrics["unresolvedCategory"]))
+        _apply_ledger_outcome(enr, row_meta=row_meta, ws_hints=ws_hints, matched_ws=matched_ws, start_ts=metrics.get("firstTs"), ledger_bounties=ledger_bounties, eff_home=eff_lens_home, direct_edits=int(metrics["directEditCount"]), subagent_edits=0, last_turn_err=bool(metrics["lastTurnErr"]), unres_cat=str(metrics["unresolvedCategory"]), realpath_cache=realpath_cache, bounty_index=bounty_index)
         return enr
 
     def find_bounty_exec_sessions(self) -> Dict[str, Dict[str, Any]]:
@@ -3412,13 +4054,29 @@ class SessionStore:
                 workspaces.extend(_discover_bounty_worktree_workspaces(eff_home, rh, self.home_dir, workspaces))
 
         db_conn, broots, sessions, rows_by_id, ch_by_root, hidden = self._build_session_index(workspaces, include_system=include_system)
+        realpath_cache: Dict[str, str] = {}
+        bounty_index = _build_ledger_bounty_index(ledger_bounties, realpath_cache) if ledger_bounties else None
         if eff_home is not None and include_system and ledger_bounties:
             cov_bids, ex_ids, added = {s["linkedCardId"] for s in sessions if s.get("linkedCardId")}, {s["id"] for s in sessions}, False
+            bid_counts = Counter(str(b.get("id") or "").strip() for b in ledger_bounties if str(b.get("id") or "").strip())
+            uncovered: List[Tuple[Mapping[str, Any], str, str, str]] = []
+            seen_syn_ids = set(ex_ids)
             for brow in ledger_bounties:
-                if not (bid := str(brow.get("id") or "").strip()) or bid in cov_bids or (sid := f"bounty-run-{bid}") in ex_ids:
+                if not (bid := str(brow.get("id") or "").strip()) or (bid_counts[bid] == 1 and bid in cov_bids):
                     continue
                 brh = str(brow.get("repo_hash") or def_rh).strip()
-                _, ssum, ws_obj = _build_synthetic_bounty_summary(brow, _read_ledger_gate_runs_ro(eff_home, brh, bid) if brh else [], workspaces)
+                sid = f"bounty-run-{brh[:8]}-{bid}" if (bid_counts[bid] > 1 and brh) else f"bounty-run-{bid}"
+                if sid in seen_syn_ids:
+                    continue
+                seen_syn_ids.add(sid)
+                uncovered.append((brow, brh, bid, sid))
+            syn_runs_map = _read_ledger_gate_runs_summary_batch_ro(eff_home, [(brh, bid) for _, brh, bid, _ in uncovered if brh]) if uncovered else {}
+            for brow, brh, bid, sid in uncovered:
+                if syn_runs_map is not None:
+                    gruns = syn_runs_map.get((brh, bid), []) if brh else []
+                else:
+                    gruns = _read_ledger_gate_runs_summary_ro(eff_home, brh, bid) if brh else []
+                _, ssum, ws_obj = _build_synthetic_bounty_summary(brow, gruns, workspaces, session_id_override=sid)
                 if ws_obj is not None and ws_obj.get("domain") == "Bounty Worktree":
                     ws_obj["sessionCount"] += 1
                     ws_obj["runningSessionCount"] += 1 if ssum["status"] == "running" else 0
@@ -3429,7 +4087,7 @@ class SessionStore:
                 sessions.sort(key=lambda s: (1 if s["status"] == "running" else 0, parse_iso_timestamp(s["lastModifiedIso"]) or 0.0), reverse=True)
 
         eff_lim = cfg.snapshot_sessions if limit is None else int(limit)
-        ext_sessions = scan_external_session_summaries(self.home_dir, workspaces, limit=max(80, eff_lim or 80), session_filter=nsess or None)
+        ext_sessions = scan_external_session_summaries(self.home_dir, workspaces, limit=max(80, eff_lim or 80), session_filter=nsess or None, activity=True)
         if ext_sessions:
             ex_sids = {s["id"] for s in sessions}
             ws_map_ext = {ws["id"]: ws for ws in workspaces}
@@ -3473,7 +4131,7 @@ class SessionStore:
                     extra_b += 1
 
         ws_by_id = {ws["id"]: ws for ws in workspaces}
-        enriched = [self._enrich_summary_signals(s, ws_by_id.get(s["workspaceId"]), gb["items"], audit_f, workspaces=workspaces, row_meta=rows_by_id.get(s["id"]), children=ch_by_root.get(s["id"], ()), ledger_bounties=ledger_bounties, eff_lens_home=eff_home) for s in selected]
+        enriched = [self._enrich_summary_signals(s, ws_by_id.get(s["workspaceId"]), gb["items"], audit_f, workspaces=workspaces, row_meta=rows_by_id.get(s["id"]), children=ch_by_root.get(s["id"], ()), ledger_bounties=ledger_bounties, eff_lens_home=eff_home, realpath_cache=realpath_cache, bounty_index=bounty_index) for s in selected]
         payload = {"schemaVersion": SCHEMA_VERSION, "scannedAt": now_scanned_at(), "dataSource": {"dbConnected": db_conn, "brainRoots": broots, "sessionTotal": len(sessions), "runningCount": sum(1 for s in sessions if s["status"] == "running"), "hiddenSystemCount": hidden}, "globalBaseline": gb, "workspaces": workspaces, "sessions": enriched, "auditFindings": audit_f}
         watched = list(dict.fromkeys([*self._ws_watch_paths(user_ws), *(str(ed / ".system_generated" / "logs" / "transcript.jsonl") for es in enriched[:24] if (ed := self._find_brain_dir(str(es["id"]), str(es.get("sourceApp") or ""))))]))
         with _STORE_CACHE_LOCK:
@@ -3517,9 +4175,26 @@ class SessionStore:
         summary = sum_by_id.get(tid)
         if summary is None:
             if (fb := self._find_brain_dir(session_id)) is None:
-                if bctx is not None and session_id.startswith("bounty-run-") and (bid := session_id[11:]):
-                    if (brows := _query_ledger_ro(bctx[2], "SELECT * FROM bounties WHERE repo_hash = ? AND id = ? LIMIT 1", (bctx[1], bid))):
-                        return self._build_synthetic_bounty_detail(brows[0], _read_ledger_gate_runs_ro(bctx[2], bctx[1], bid), workspaces, global_items, audit_f)
+                if eff_home_det is not None and session_id.startswith("bounty-run-") and (rest := session_id[11:]):
+                    brows: List[Dict[str, Any]] = []
+                    if len(rest) > 9 and rest[8] == "-" and all(c in "0123456789abcdef" for c in rest[:8].lower()):
+                        rh_pref, scoped_bid = rest[:8], rest[9:]
+                        brows = _query_ledger_ro(
+                            eff_home_det,
+                            "SELECT * FROM bounties WHERE repo_hash LIKE ? AND id = ? LIMIT 1",
+                            (f"{rh_pref}%", scoped_bid),
+                        )
+                    if not brows and bctx is not None:
+                        brows = _query_ledger_ro(bctx[2], "SELECT * FROM bounties WHERE repo_hash = ? AND id = ? LIMIT 1", (bctx[1], rest))
+                    if not brows:
+                        brows = _query_ledger_ro(eff_home_det, "SELECT * FROM bounties WHERE id = ? LIMIT 2", (rest,))
+                        if len(brows) > 1:
+                            brows = []
+                    if brows:
+                        br = brows[0]
+                        brh = str(br.get("repo_hash") or (bctx[1] if bctx else "")).strip()
+                        bbid = str(br.get("id") or rest).strip()
+                        return self._build_synthetic_bounty_detail(br, _read_ledger_gate_runs_ro(eff_home_det, brh, bbid), workspaces, global_items, audit_f)
                 ext_fallback = get_external_session_detail(self.home_dir, workspaces, global_items, session_id)
                 if ext_fallback is not None:
                     return ext_fallback
@@ -3530,7 +4205,7 @@ class SessionStore:
 
         matched_ws = {ws["id"]: ws for ws in workspaces}.get(summary["workspaceId"])
         sdir = self._find_brain_dir(tid, summary["sourceApp"])
-        tp = (sdir / ".system_generated" / "logs" / "transcript.jsonl") if sdir else None
+        tp = self._safe_transcript_path(sdir)
         parsed = parse_transcript_file(tp, actor_handle="@coordinator" if summary["mode"] == "swarm" else "@agent-main", is_child=False) if tp else parse_transcript_file(pathlib.Path("/nonexistent"))
 
         rec_hints = list(dict.fromkeys([*(parsed.get("workspaceHints") or []), *(parsed.get("toolPathHints") or [])]))
@@ -3545,7 +4220,7 @@ class SessionStore:
         children = sorted(ch_by_root.get(tid, []), key=lambda c: (c["mtime"], c["agent_name"]))
         for ch in children[:MAX_CHILD_TRANSCRIPTS_TO_SCAN]:
             cid = ch["conversation_id"]
-            if (cd := self._find_brain_dir(cid, ch["source_app"])) and (ctp := cd / ".system_generated" / "logs" / "transcript.jsonl").is_file():
+            if (cd := self._find_brain_dir(cid, ch["source_app"])) and (ctp := self._safe_transcript_path(cd)) is not None:
                 cp = parse_transcript_file(ctp, actor_handle=f"@{ch['agent_name'] or cid[:8]}", is_child=True)
                 child_parsed[cid] = cp
                 model_counts.update(cp["modelCounts"])
@@ -4091,7 +4766,15 @@ class SessionStore:
         local_sk_roots = discover_local_skill_root_entries(self.home_dir, self.global_agents_dir, ws_copy, gemini_dir=self.gemini_dir, settings=cfg)
         store_prefs = _dir_prefix_variants(cfg.store_dir, self.home_dir)
         gem_prefs = _dir_prefix_variants(self.gemini_dir, self.home_dir)
-        global_manifest_eps = collect_manifest_skill_entrypoints(self.home_dir, self.gemini_dir, cfg.store_dir, global_agents_dir=self.global_agents_dir)
+        global_manifest_eps = collect_manifest_skill_entrypoints(
+            self.home_dir,
+            self.gemini_dir,
+            cfg.store_dir,
+            global_agents_dir=self.global_agents_dir,
+            include_global=True,
+        )
+        ws_prefix_cache: Dict[str, List[str]] = {}
+        ws_manifest_eps_cache: Dict[str, Set[str]] = {}
 
         classified_roots: List[Tuple[str, Dict[str, Any], str]] = []
         has_human = False
@@ -4176,12 +4859,34 @@ class SessionStore:
                     if _fast_stat_sig(ctp) != (0, 0):
                         child_objs.append(parse_transcript_file(ctp, actor_handle=f"@{ch.get('agent_name') or cid[:8]}", is_child=True))
 
-            sess_ws_prefs = [pf for w in matched_ws if w.get("fullPath") for pf in _dir_prefix_variants(pathlib.Path(str(w["fullPath"])), self.home_dir)]
-            sess_manifest_eps = (
-                global_manifest_eps | collect_manifest_skill_entrypoints(self.home_dir, self.gemini_dir, cfg.store_dir, matched_ws, global_agents_dir=self.global_agents_dir)
-                if matched_ws
-                else global_manifest_eps
-            )
+            sess_ws_prefs: List[str] = []
+            sess_manifest_eps: Set[str] = global_manifest_eps
+            if matched_ws:
+                extra_eps: Set[str] = set()
+                for w in matched_ws:
+                    fp = str(w.get("fullPath") or "")
+                    if not fp:
+                        continue
+                    prefs = ws_prefix_cache.get(fp)
+                    if prefs is None:
+                        prefs = list(_dir_prefix_variants(pathlib.Path(fp), self.home_dir))
+                        ws_prefix_cache[fp] = prefs
+                    sess_ws_prefs.extend(prefs)
+                    weps = ws_manifest_eps_cache.get(fp)
+                    if weps is None:
+                        weps = collect_manifest_skill_entrypoints(
+                            self.home_dir,
+                            self.gemini_dir,
+                            cfg.store_dir,
+                            (w,),
+                            global_agents_dir=self.global_agents_dir,
+                            include_global=False,
+                        )
+                        ws_manifest_eps_cache[fp] = weps
+                    if weps:
+                        extra_eps.update(weps)
+                if extra_eps:
+                    sess_manifest_eps = global_manifest_eps | extra_eps
             sess_edited = collect_edited_path_variants([parsed, *child_objs], self.home_dir) if local_sk_roots else set()
 
             sess_sk_calls: Counter[str] = Counter()

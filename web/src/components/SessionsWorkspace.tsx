@@ -1,6 +1,9 @@
+import { readFeed, TracePanel, type Feed } from "./ToolTrace";
+import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, ExternalLink, RefreshCw, Search, X } from "lucide-react";
+import { ChevronDown, ExternalLink, FileText, RefreshCw, Search, X } from "lucide-react";
 import type { BountyDraftIntent } from "../App";
+import { PostmortemPreviewModal } from "./PostmortemPreviewModal";
 import {
   fetchSessionDetail,
   fetchSnapshot,
@@ -38,6 +41,7 @@ export interface SessionsWorkspaceProps {
   worktreeFilter?: string | null;
   bountyFilter?: string | null;
   sessionFilter?: string | null;
+  eventFocus?: string | null;
   turnFilter?: number | null;
   refreshTick?: number;
   onClearFilter?: () => void;
@@ -131,8 +135,8 @@ function localizeRosterStatus(raw: string, isZh: boolean): string {
   const map: Record<string, string> = {
     Running: "运行中",
     Working: "运行中",
-    Idle: "完成",
-    "Idle / Done": "完成",
+    Idle: "空闲",
+    "Idle / Done": "空闲或已完成",
     Recycled: "已回收",
     Dispatched: "已派发",
   };
@@ -144,6 +148,7 @@ function formatCompactAlertVerdict(raw: string | undefined, isZh: boolean): stri
   if (!s || /^Clean run\b/i.test(s)) return "";
   if (!isZh) return s;
   return s
+    .replace(/(\d+) recorded tool failures/g, "记录到 $1 次工具报错")
     .replace(/(\d+)\s+unresolved error\(s\)/gi, "⊗ $1 错误")
     .replace(/(\d+)\s+slow\/timeout spike\(s\)/gi, "⏱ $1 慢步骤")
     .replace(/(\d+)\s+rule\/permission block\(s\)/gi, "⊘ $1 拦截")
@@ -203,6 +208,7 @@ export function SessionsWorkspace({
   worktreeFilter,
   bountyFilter,
   sessionFilter,
+  eventFocus,
   turnFilter,
   refreshTick = 0,
   onClearFilter,
@@ -228,6 +234,19 @@ export function SessionsWorkspace({
     [mockState, worktreeFilter, bountyFilter, sessionFilter],
   );
 
+  const [feed, setFeed] = useState<Feed | null>(null);
+  const [snapshotFailed, setSnapshotFailed] = useState(false);
+  const [detailFailed, setDetailFailed] = useState("");
+  const [manualRefresh, setManualRefresh] = useState(0);
+  useEffect(() => {
+    if (!sessionFilter || mockState) return;
+    const controller = new AbortController();
+    void readFeed(mockState, controller.signal).then(data => {
+      if (!controller.signal.aborted) setFeed(data);
+    }).catch(() => { if (!controller.signal.aborted) setFeed(null); });
+    return () => controller.abort();
+  }, [mockState, sessionFilter, manualRefresh]);
+  const pinned = feed?.sessions.find(row => row.id === sessionFilter);
   const [snapshot, setSnapshot] = useState<SnapshotResponse | null>(() => getCachedSnapshot(queryOpts));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
@@ -236,6 +255,8 @@ export function SessionsWorkspace({
   const [activeToolFilter, setActiveToolFilter] = useState<string | null>(null);
   const [showAllTools, setShowAllTools] = useState<boolean>(false);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
+  const [assetsDrawerOpen, setAssetsDrawerOpen] = useState<boolean>(false);
+  const [pmOpen, setPmOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [workspaceFilterId, setWorkspaceFilterId] = useState<string>("all");
   const [wsMenuOpen, setWsMenuOpen] = useState<boolean>(false);
@@ -256,6 +277,9 @@ export function SessionsWorkspace({
     Record<string, { code: string | null; label: string }>
   >({});
 
+  const [linkRevision, setLinkRevision] = useState(0);
+  const { bySession, replayLinks } = useSessionLinks(mockState, refreshTick, linkRevision);
+
   const mountedRef = useRef<boolean>(true);
   const snapshotSeqRef = useRef<number>(0);
   const detailSeqRef = useRef<number>(0);
@@ -271,13 +295,15 @@ export function SessionsWorkspace({
   const loadSnapshot = useCallback(
     async (manual = false) => {
       const seq = ++snapshotSeqRef.current;
-      if (manual) setSyncing(true);
+      if (manual) { setManualRefresh(n => n + 1); setSyncing(true); setLinkRevision(n => n + 1); }
       try {
         const res = await fetchSnapshot(undefined, queryOpts);
         if (!mountedRef.current || seq !== snapshotSeqRef.current) return;
+        setSnapshotFailed(false);
         setSnapshot(res);
       } catch {
         if (!mountedRef.current || seq !== snapshotSeqRef.current) return;
+        setSnapshotFailed(true);
       } finally {
         if (mountedRef.current && seq === snapshotSeqRef.current && manual) {
           setSyncing(false);
@@ -345,6 +371,7 @@ export function SessionsWorkspace({
       setDetail(null);
       return;
     }
+    setDetailFailed("");
     const cached = getCachedSessionDetail(effectiveSelectedId, mockState);
     if (cached) setDetail(cached);
 
@@ -359,12 +386,13 @@ export function SessionsWorkspace({
       .catch(() => {
         if (!cancelled && mountedRef.current && seq === detailSeqRef.current && !cached) {
           setDetail(null);
+          setDetailFailed(effectiveSelectedId);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [effectiveSelectedId, mockState, refreshTick]);
+  }, [effectiveSelectedId, mockState, refreshTick, manualRefresh]);
 
   const anyRunning = useMemo(
     () =>
@@ -419,7 +447,11 @@ export function SessionsWorkspace({
     setFocusedTurn({ sessionId: activeDetail.id, turnIndex: turnFilter, seq: Date.now() });
     window.requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(`[data-turn-index="${turnFilter}"]`);
-      el?.scrollIntoView({ block: "center", behavior: "smooth" });
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el?.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     });
   }, [turnFilter, activeDetail]);
 
@@ -491,6 +523,7 @@ export function SessionsWorkspace({
             setResumePoint: true,
           });
           if (mountedRef.current) {
+            setLinkRevision(n => n + 1);
             setAttachedBadges((prev) => ({
               ...prev,
               [badgeKey]: { code: attachTargetCode, label: matterChoices.find(m => m.code === attachTargetCode)?.displayTitle ?? tx("common.nav.matters") },
@@ -621,6 +654,8 @@ export function SessionsWorkspace({
   }, [activeDetail]);
 
   const rosterCount = activeDetail?.roster?.length ?? (selectedSummary ? selectedSummary.childCount + 1 : 1);
+  const matterLinks = bySession.get(effectiveSelectedId ?? "") ?? [];
+  const citations = effectiveSelectedId ? replayLinks[effectiveSelectedId] ?? [] : [];
   const linkedBountyId = activeDetail?.linkedCardId || selectedSummary?.linkedCardId || "";
   const effectiveDurationSec =
     activeDetail?.oscilloscope?.durationSec ??
@@ -727,6 +762,7 @@ export function SessionsWorkspace({
     <section
       data-slot="sessions-workspace"
       className="sw-shell tp-topology-shell"
+      data-focused={Boolean(sessionFilter && !worktreeFilter && !bountyFilter)}
       aria-label={tx("common.nav.sessions")}
     >
       <aside className="sw-rail" aria-label={tx("sessions.rail.aria")}>
@@ -847,7 +883,11 @@ export function SessionsWorkspace({
 
       <div className="sw-canvas">
         <div data-slot="session-board" className="session-board">
-          {hasDrilldown && (
+          {pinned?.activity && <div className="br-overview br-diagnose">
+            <h2>{pinned.title}</h2>
+            <TracePanel key={pinned.id + eventFocus} session={pinned} focus={eventFocus}/>
+          </div>}
+          {hasDrilldown && (!sessionFilter || worktreeFilter || bountyFilter) && (
             <div className="ws-action-bar-anchor tp-ws-action-tray">
               <div data-slot="worktree-filter" className="ws-action-bar">
                 <div className="bh-worktree-filter-meta">
@@ -895,6 +935,43 @@ export function SessionsWorkspace({
                   </div>
 
                   <div className="sw-head-actions">
+                    {activeDetail && (activeDetail.equipment?.length || activeDetail.awakened?.length) ? (
+                      <button
+                        type="button"
+                        data-action="toggle-assets-drawer"
+                        aria-expanded={assetsDrawerOpen}
+                        className="bh-keycap-quiet"
+                        onClick={() => setAssetsDrawerOpen((v) => !v)}
+                      >
+                        <span>
+                          {t(
+                            "attention.assets.pill",
+                            {
+                              active: activeDetail.equipmentCounts?.active ??
+                                (activeDetail.equipment ?? []).filter((e) => e.usedInRun || e.state === "active").length,
+                              total: (activeDetail.equipment?.length ?? activeDetail.awakened?.length ?? 0),
+                            },
+                            locale,
+                          )}
+                        </span>
+                        {activeDetail.tokenBudget && (
+                          <span>
+                            {t("attention.assets.preload", { tokens: formatTokens(activeDetail.tokenBudget.totalTokens) }, locale)}
+                          </span>
+                        )}
+                      </button>
+                    ) : null}
+                    {activeDetail && (
+                      <button
+                        type="button"
+                        data-action="open-session-postmortem"
+                        className="bh-keycap-quiet"
+                        onClick={() => setPmOpen(true)}
+                      >
+                        <FileText size={12} className="icon-shrink" aria-hidden="true" />
+                        <span>{t("attention.evidence.postmortemDraft", undefined, locale)}</span>
+                      </button>
+                    )}
                     {activeDetail && (
                       <button
                         type="button"
@@ -930,8 +1007,31 @@ export function SessionsWorkspace({
                   </div>
                 </div>
 
-                <h1 className="sw-title">{(activeDetail ?? selectedSummary).title}</h1>
+                {!pinned?.activity && <h1 className="sw-title">{(activeDetail ?? selectedSummary).title}</h1>}
 
+                {assetsDrawerOpen && activeDetail && (
+                  <div className="sw-assets-drawer" data-slot="session-assets-drawer">
+                    <EquipmentLensBay
+                      equipment={activeDetail.equipment}
+                      awakened={activeDetail.awakened}
+                      tokenBudget={activeDetail.tokenBudget}
+                      onInspectConfig={(cfg) =>
+                        inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
+                      }
+                    />
+                  </div>
+                )}
+
+                {(matterLinks.length > 0 || citations.length > 0) && (
+                  <nav className="sw-matter-links" aria-label={isZh ? "关联事项与回放引用" : "Linked matters and replay citations"}>
+                    {matterLinks.map(m => (
+                      <button key={m.code} type="button" onClick={() => onJumpToMatter?.(m.code)} title={m.displayTitle}>
+                        {isZh ? "事项" : "Matter"} · {m.displayTitle}
+                      </button>
+                    ))}
+                    <ReplayLinks citations={citations} />
+                  </nav>
+                )}
                 {alertVerdict && (
                   <div className={`sw-verdict-line${verdictSeverity}`} data-slot="diagnostic-verdict">
                     <span>{alertVerdict}</span>
@@ -1191,12 +1291,15 @@ export function SessionsWorkspace({
                               </div>
                             )}
 
+                            {Boolean(turn.errorSummaries?.length) && <details className="sw-errors" onClick={e => e.stopPropagation()}>
+                              <summary>{isZh ? `查看 ${turn.errorSummaries?.length} 条报错` : `Error details (${turn.errorSummaries?.length})`}</summary>
                             {(turn.errorSummaries ?? []).map((es, idx) => (
                               <div key={`${turn.id}:err:${idx}`} className="sw-turn-err">
                                 {`⊗ ${es}`}
                               </div>
                             ))}
 
+                            </details>}
                             {isAttaching && (
                               <form
                                 className="sw-turn-attach-bar"
@@ -1384,11 +1487,11 @@ export function SessionsWorkspace({
                   )}
                 </>
               ) : (
-                <div className="sw-empty">{tx("sessions.loadingDetail")}</div>
+                <div className="sw-empty">{detailFailed === effectiveSelectedId ? (isZh ? "未能读取详情，请刷新重试。" : "Could not load details. Refresh to retry.") : tx("sessions.loadingDetail")}</div>
               )}
             </>
           ) : (
-            <div className="sw-empty">{tx("common.status.loading")}</div>
+            <div className="sw-empty">{snapshotFailed ? <button className="mt-btn" onClick={() => void loadSnapshot(true)}>{isZh ? "读取失败，重试" : "Scan failed. Retry"}</button> : snapshot ? (isZh ? "此会话暂无诊断记录" : "No diagnostics available") : tx("common.status.loading")}</div>
           )}
         </div>
       </div>
@@ -1411,6 +1514,16 @@ export function SessionsWorkspace({
           onJumpToManage(intent);
         }}
       />
+
+      {activeDetail && (
+        <PostmortemPreviewModal
+          open={pmOpen}
+          kind="session"
+          targetId={activeDetail.id}
+          mockState={mockState}
+          onClose={() => setPmOpen(false)}
+        />
+      )}
     </section>
   );
 }

@@ -1,4 +1,4 @@
-"""Zero-Database Read-Only Local Session Observability Data Layer for Agent Lens."""
+"""Local data access for Backread."""
 
 from __future__ import annotations
 

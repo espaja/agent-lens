@@ -43,6 +43,7 @@ export interface TriggerListboxProps<T> extends BaseListboxProps<T> {
   triggerAriaLabel?: string;
   triggerAriaDescribedBy?: string;
   triggerDataSlot?: string;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   renderTriggerContent: () => ReactNode;
 }
 
@@ -55,6 +56,7 @@ export interface ComboboxListboxProps<T> extends BaseListboxProps<T> {
   triggerAriaLabel?: string;
   triggerAriaDescribedBy?: string;
   triggerDataSlot?: string;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   renderTriggerContent?: () => ReactNode;
   /** Combobox search input props */
   query: string;
@@ -105,7 +107,8 @@ export function AccessibleListbox<T>(props: AccessibleListboxProps<T>) {
   const listboxId = `${baseId}-listbox`;
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const internalTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const triggerRef = props.triggerRef ?? internalTriggerRef;
   const listboxRef = useRef<HTMLDivElement | null>(null);
   const internalInputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());

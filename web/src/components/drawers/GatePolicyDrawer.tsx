@@ -4,6 +4,7 @@ import { fetchGatePolicy, getCachedGatePolicy } from "../../api/bountyClient";
 import { t, useLocale } from "../../i18n/locale";
 import type { GatePolicyResponse } from "../../types/bounty";
 import { useClipboardCopy } from "../manage/useClipboardCopy";
+import { useDialogSurface } from "../ui/useDialogSurface";
 
 export interface GatePolicyDrawerProps { open: boolean; mockState: string | null; repo?: string | null; onClose: () => void; }
 
@@ -21,13 +22,7 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const { copiedKey, handleCopyText } = useClipboardCopy();
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const { surfaceRef, backdropProps } = useDialogSurface<HTMLElement>({ open, onClose });
 
   useEffect(() => {
     if (!open) return;
@@ -50,11 +45,11 @@ export function GatePolicyDrawer({ open, mockState, repo, onClose }: GatePolicyD
   ] as const).filter(([, , v]) => Boolean(v)).map(([id, lk, value]) => ({ id, label: t(lk), value: value as string }));
 
   return (
-    <div className="tp-sheet-backdrop bh-drawer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <aside data-slot="gate-policy-drawer" data-open="true" className="tp-sheet bh-drawer bh-policy-drawer" aria-label={t("bounty.policy.title")}>
+    <div className="tp-sheet-backdrop bh-drawer-backdrop" {...backdropProps}>
+      <aside ref={surfaceRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="bh-gate-policy-title" data-slot="gate-policy-drawer" data-open="true" className="tp-sheet bh-drawer bh-policy-drawer">
         <div className="tp-sheet-head">
           <div className="tp-sheet-head-copy">
-            <h2 className="tp-sheet-title bh-policy-head-title"><ShieldCheck size={16} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.policy.title")}</span></h2>
+            <h2 id="bh-gate-policy-title" className="tp-sheet-title bh-policy-head-title"><ShieldCheck size={16} className="icon-shrink" aria-hidden="true" /><span>{t("bounty.policy.title")}</span></h2>
             <span className="tp-sheet-sub">{t("bounty.policy.sub")}</span>
           </div>
           <div className="tp-sheet-actions">
