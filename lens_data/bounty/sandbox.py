@@ -30,7 +30,12 @@ _HOOKS_PAYLOAD: Dict[str, object] = {
         }],
     }
 }
-_GIT_LOCAL_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX")
+_GIT_LOCAL_ENV_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+    "BOUNTY_STEERING_FILE", "AGENT_LENS_NO_RESUME",
+    "BOUNTY_HANDOFF_ACK_FILE", "BOUNTY_HANDOFF_ACK_TOKEN",
+)
 _MAX_DIFF_CHARS, _MAX_UNTRACKED_FILE_BYTES, _MAX_FILE_PATCH_CHARS = 200_000, 128_000, 48_000
 _DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 
@@ -61,7 +66,7 @@ def _run_git(cwd: pathlib.Path, args: Sequence[str], *, timeout_sec: float = 30.
 
 def _git_identity_flags(cwd: pathlib.Path) -> List[str]:
     flags: List[str] = []
-    for k, default in (("user.name", "Agent Lens"), ("user.email", "agent-lens@localhost")):
+    for k, default in (("user.name", "Backread"), ("user.email", "backread@localhost")):
         p = _run_git(cwd, ["config", "--get", k])
         if p.returncode != 0 or not p.stdout.strip():
             flags.extend(["-c", f"{k}={default}"])

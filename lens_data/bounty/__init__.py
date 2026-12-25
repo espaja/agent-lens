@@ -1,4 +1,4 @@
-"""Language-agnostic Worktree Bounty Control Plane for Agent Lens."""
+"""Backread task execution and worktree management."""
 
 from __future__ import annotations
 
