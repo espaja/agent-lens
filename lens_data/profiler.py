@@ -575,7 +575,7 @@ def format_profile_report(report: Mapping[str, Any]) -> str:
     up = win.get("upstreamTransportRetries") or {}
     days_v, sess_n, turns_n = float(sc.get("days") or 0), int(win.get("matchedSessions") or 0), int(win.get("totalTurns") or 0)
     lines: List[str] = [
-        f"Agent Lens Session Profile · {sc.get('target')} ({f'last {days_v:g}d' if days_v > 0 else 'all-time'})",
+        f"Backread Session Profile · {sc.get('target')} ({f'last {days_v:g}d' if days_v > 0 else 'all-time'})",
         f"Sessions: {sess_n} (human={win.get('humanSessions', 0)}, bounty={win.get('bountySessions', 0)}) | Turns: {turns_n} | Cache Hit: {float(ts.get('cacheHitRate') or 0.0) * 100:.1f}%",
         f"Active Turn P50/P90/Max: duration {tm.get('durationSecP50', 0)}s / {tm.get('durationSecP90', 0)}s / {tm.get('durationSecMax', 0)}s | tools {tm.get('toolCallsP50', 0)} / {tm.get('toolCallsP90', 0)} / {tm.get('toolCallsMax', 0)}",
     ]

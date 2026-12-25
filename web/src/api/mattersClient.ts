@@ -3,10 +3,14 @@ import type {
   MatterDiscoverResponse,
   MatterFocusAction,
   MatterImportResponse,
+  MatterLinkDirection,
+  MatterLinkRelation,
   MatterMutationResponse,
   MatterOutcome,
+  MatterPlaybooksResponse,
   MattersListResponse,
   MatterSourceItem,
+  MatterStatusGate,
   MatterTraceKind,
 } from "../types/matters";
 import { ApiError, appendMockStateParam, createJsonHttpClient, parseErrorFields } from "./client";
@@ -73,16 +77,42 @@ export const discoverMatters = (
     cache: false,
   });
 
+export const fetchMatterPlaybooks = (mockState?: string | null, signal?: AbortSignal) =>
+  mattersHttp.get<MatterPlaybooksResponse>(appendMockStateParam(`${API_BASE}/playbooks`, mockState), signal, {
+    cache: false,
+  });
+
+export const saveMatterPlaybook = (
+  payload: { slug: string; title: string; summary?: string; prompt: string },
+  signal?: AbortSignal,
+) =>
+  mattersHttp.post<MatterPlaybooksResponse>(
+    `${API_BASE}/playbooks`,
+    { action: "save", ...payload },
+    signal,
+  );
+
+export const deleteMatterPlaybook = (slug: string, signal?: AbortSignal) =>
+  mattersHttp.post<MatterPlaybooksResponse>(
+    `${API_BASE}/playbooks`,
+    { action: "delete", slug },
+    signal,
+  );
+
 export const seedMatter = (
   payload: {
     seedText: string;
     isPinned?: boolean;
+    statusGate?: Extract<MatterStatusGate, "active" | "proposed">;
     scopeHint?: string;
-    nextAction: string;
+    nextAction?: string;
     doneWhen?: string;
     resumePoint?: string;
     category?: string;
     projectGroup?: string;
+    playbookId?: string;
+    links?: Array<{ targetCode: string; relation: MatterLinkRelation }>;
+    scheduleReview?: boolean | number;
     sources?: MatterSourceItem[];
     repos?: string[];
     localOnly?: boolean;
@@ -209,6 +239,7 @@ export const foldMatter = (
     resumePoint?: string;
     category?: string;
     projectGroup?: string;
+    playbookId?: string;
     sources?: MatterSourceItem[];
     repos?: string[];
     lockBrief?: boolean;
@@ -218,6 +249,37 @@ export const foldMatter = (
 ) =>
   mattersHttp.post<MatterMutationResponse>(
     `${API_BASE}/${encodeURIComponent(code.trim())}/fold`,
+    payload,
+    signal,
+  );
+
+export const mutateMatterLink = (
+  code: string,
+  payload: {
+    action: "add" | "remove";
+    targetCode: string;
+    relation: MatterLinkRelation;
+    direction?: MatterLinkDirection;
+  },
+  signal?: AbortSignal,
+) =>
+  mattersHttp.post<MatterMutationResponse>(
+    `${API_BASE}/${encodeURIComponent(code.trim())}/link`,
+    payload,
+    signal,
+  );
+
+export const updateMatterReview = (
+  code: string,
+  payload: {
+    action: "schedule" | "pass" | "miss" | "clear";
+    nextDays?: number;
+    note?: string;
+  },
+  signal?: AbortSignal,
+) =>
+  mattersHttp.post<MatterMutationResponse>(
+    `${API_BASE}/${encodeURIComponent(code.trim())}/review`,
     payload,
     signal,
   );

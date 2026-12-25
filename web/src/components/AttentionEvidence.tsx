@@ -1,0 +1,413 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, CircleAlert, FileText, RefreshCw, Terminal } from "lucide-react";
+import { fetchBridgeSnapshot, focusHostTerminal } from "../api/attentionClient";
+import { t, useLocale } from "../i18n/locale";
+import type { AttentionItem, BridgeCapabilitiesResponse, BridgeSnapshotResponse } from "../types/attention";
+import type { MatterProfileItem } from "../types/matters";
+import { CommandRiskStrip } from "./CommandRiskStrip";
+import { PostmortemPreviewModal } from "./PostmortemPreviewModal";
+import { TracePanel, names, when, type OverviewProps, type Session } from "./ToolTrace";
+
+export interface AttentionEvidenceProps {
+  item: AttentionItem | null;
+  mockState: string | null;
+  bridgeCaps: BridgeCapabilitiesResponse | null;
+  matters: MatterProfileItem[];
+  onMatter: OverviewProps["onMatter"];
+  onSession: OverviewProps["onSession"];
+  onOpenTask: (bountyId: string, repoPath?: string | null) => void;
+}
+
+function toTraceSession(item: AttentionItem): Session {
+  return {
+    id: item.sessionId || item.id,
+    title: item.title,
+    sourceApp: item.agent,
+    lastModifiedIso: item.updatedAt,
+    workspaceLabel: item.workspaceLabel,
+    archivedAt: item.archivedAt,
+    activity: item.activity ?? null,
+  };
+}
+
+function normalizePath(raw?: string | null): string {
+  return (raw || "").trim().replace(/\/+$/, "");
+}
+
+export function AttentionEvidence({
+  item,
+  mockState,
+  bridgeCaps,
+  matters,
+  onMatter,
+  onSession,
+  onOpenTask,
+}: AttentionEvidenceProps) {
+  const locale = useLocale();
+  const zh = locale === "zh-CN";
+  const [mirrorOpen, setMirrorOpen] = useState(false);
+  const [selectedPaneId, setSelectedPaneId] = useState("");
+  const [snapshot, setSnapshot] = useState<{ key: string; data: BridgeSnapshotResponse } | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
+  const [mirrorError, setMirrorError] = useState(false);
+  const [focusStatus, setFocusStatus] = useState<{ key: string; kind: "done" | "failed" } | null>(null);
+  const [pmOpen, setPmOpen] = useState(false);
+
+  const evidenceKey = item ? `${item.compositeKey}|${item.revision}|${item.repoPath || ""}` : "";
+
+  const mirrorAbortRef = useRef<AbortController | null>(null);
+  const focusAbortRef = useRef<AbortController | null>(null);
+  const mirrorSeqRef = useRef(0);
+  const focusSeqRef = useRef(0);
+
+  const abortInFlight = () => {
+    mirrorAbortRef.current?.abort();
+    mirrorAbortRef.current = null;
+    focusAbortRef.current?.abort();
+    focusAbortRef.current = null;
+    mirrorSeqRef.current += 1;
+    focusSeqRef.current += 1;
+  };
+
+  useEffect(() => {
+    abortInFlight();
+    setMirrorOpen(false);
+    setSelectedPaneId("");
+    setSnapshot(null);
+    setMirrorBusy(false);
+    setMirrorError(false);
+    setFocusStatus(null);
+    return () => {
+      abortInFlight();
+    };
+  }, [evidenceKey]);
+
+  const matchingPanes = useMemo(() => {
+    const panes = bridgeCaps?.panes ?? [];
+    if (!item || !panes.length) return [];
+    const normRepo = normalizePath(item.repoPath);
+    if (!normRepo) return [];
+    // Prefer exact canonical path matches before subdirectory containment; never match loose workspace substrings.
+    const exact = panes.filter((p) => normalizePath(p.cwd) === normRepo);
+    if (exact.length > 0) return exact;
+    return panes.filter((p) => normalizePath(p.cwd).startsWith(`${normRepo}/`));
+  }, [item, bridgeCaps]);
+
+  const isPaneAmbiguous = matchingPanes.length > 1;
+  const matchingPane = useMemo(() => {
+    if (matchingPanes.length === 1) return matchingPanes[0];
+    if (matchingPanes.length > 1 && selectedPaneId) {
+      return matchingPanes.find((p) => p.paneId === selectedPaneId) ?? null;
+    }
+    return null;
+  }, [matchingPanes, selectedPaneId]);
+
+  const loadSnapshot = async (overridePaneId?: string) => {
+    if (!item) return;
+    const effPaneId = overridePaneId ?? matchingPane?.paneId;
+    if (isPaneAmbiguous && !effPaneId) return;
+    mirrorAbortRef.current?.abort();
+    const controller = new AbortController();
+    mirrorAbortRef.current = controller;
+    const seq = ++mirrorSeqRef.current;
+    const targetKey = evidenceKey;
+
+    setMirrorBusy(true);
+    setMirrorError(false);
+    setSnapshot(null);
+    try {
+      const res = await fetchBridgeSnapshot({
+        paneId: effPaneId,
+        cwd: item.repoPath || undefined,
+        mockState,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted && mirrorSeqRef.current === seq) {
+        setSnapshot({ key: targetKey, data: res });
+      }
+    } catch {
+      if (!controller.signal.aborted && mirrorSeqRef.current === seq) {
+        setSnapshot(null);
+        setMirrorError(true);
+      }
+    } finally {
+      if (!controller.signal.aborted && mirrorSeqRef.current === seq) {
+        setMirrorBusy(false);
+      }
+    }
+  };
+
+  const handleToggleMirror = () => {
+    if (mirrorOpen) {
+      mirrorAbortRef.current?.abort();
+      mirrorAbortRef.current = null;
+      mirrorSeqRef.current += 1;
+      setMirrorOpen(false);
+      setSnapshot(null);
+      setMirrorError(false);
+      setMirrorBusy(false);
+      return;
+    }
+    if (isPaneAmbiguous && !matchingPane) return;
+    setMirrorOpen(true);
+    void loadSnapshot();
+  };
+
+  const handleFocusTerminal = async () => {
+    if (!item) return;
+    if (isPaneAmbiguous && !matchingPane) return;
+    focusAbortRef.current?.abort();
+    const controller = new AbortController();
+    focusAbortRef.current = controller;
+    const seq = ++focusSeqRef.current;
+    const targetKey = evidenceKey;
+
+    setFocusStatus(null);
+    try {
+      const res = await focusHostTerminal(
+        {
+          adapter: matchingPane ? "tmux" : "auto",
+          paneId: matchingPane?.paneId || undefined,
+          cwd: item.repoPath || undefined,
+        },
+        controller.signal,
+      );
+      if (!controller.signal.aborted && focusSeqRef.current === seq) {
+        setFocusStatus({ key: targetKey, kind: res.ok ? "done" : "failed" });
+      }
+    } catch {
+      if (!controller.signal.aborted && focusSeqRef.current === seq) {
+        setFocusStatus({ key: targetKey, kind: "failed" });
+      }
+    }
+  };
+
+  if (!item) {
+    return (
+      <div className="br-evidence-pane">
+        <p className="br-muted">{t("attention.evidence.empty", undefined, locale)}</p>
+      </div>
+    );
+  }
+
+  const agentLabel = item.agent === "task" ? (zh ? "执行任务" : "Task") : names[item.agent] || item.agent;
+  const linkedMatters = item.sessionId
+    ? matters.filter((m) => m.linkedSessionIds?.includes(item.sessionId || ""))
+    : [];
+  const canMirror = Boolean(
+    bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
+  );
+  const canFocus = Boolean(
+    !mockState &&
+      (bridgeCaps?.adapters.tmux.focusSupported ||
+        bridgeCaps?.adapters.ghostty.focusSupported ||
+        bridgeCaps?.adapters.iterm2.focusSupported ||
+        bridgeCaps?.adapters.terminalApp.focusSupported),
+  );
+  const canDraftPostmortem = Boolean(item.kind === "bounty" || item.kind === "session");
+  const activeSnapshot = snapshot && snapshot.key === evidenceKey ? snapshot.data : null;
+  const activeFocusStatus = focusStatus && focusStatus.key === evidenceKey ? focusStatus : null;
+
+  return (
+    <div className="br-evidence-pane" data-slot="attention-evidence">
+      <div className="br-evidence-head">
+        <div className="br-evidence-pills">
+          <span className={`br-dim-pill is-attn-${item.attention}`}>
+            {t(`attention.bucket.${item.attention}`, undefined, locale)}
+          </span>
+          <span className="br-dim-pill">
+            {t(`attention.exec.${item.execution}`, undefined, locale)}
+          </span>
+          <span className={`br-dim-pill is-fresh-${item.freshness}`}>
+            {t(`attention.fresh.${item.freshness}`, undefined, locale)}
+          </span>
+          <span className="br-dim-pill is-source">
+            {t(`attention.source.${item.signalSource}`, undefined, locale)}
+          </span>
+        </div>
+        <span className="br-muted">
+          {agentLabel} · {item.workspaceLabel} · {when(item.updatedAt, zh)}
+        </span>
+      </div>
+
+      <h3 className="br-evidence-title">{item.title}</h3>
+      {item.detail && <p className="br-evidence-detail">{item.detail}</p>}
+
+      {item.openIncidentCount > 1 && (
+        <p className="br-alert">
+          <CircleAlert size={13} aria-hidden="true" />
+          {t("attention.evidence.incidents", { count: item.openIncidentCount }, locale)}
+        </p>
+      )}
+
+      {item.freshness === "stale" && (
+        <p className="br-evidence-warn" role="status">
+          {t("attention.evidence.staleWarning", undefined, locale)}
+        </p>
+      )}
+
+      {item.commandRisk && <CommandRiskStrip risk={item.commandRisk} />}
+
+      {item.kind === "live_observation" && item.liveEvents && item.liveEvents.length > 0 && (
+        <div className="br-live-events">
+          {item.liveEvents.slice(0, 5).map((ev) => (
+            <div key={ev.observationId} className="br-live-event-row">
+              <code>{ev.eventType}</code>
+              <span>{ev.summary || ev.tool || ev.observationId}</span>
+              <time>{when(ev.occurredAt || ev.receivedAt, zh)}</time>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {item.kind === "session" && (
+        <TracePanel
+          key={item.compositeKey}
+          session={toTraceSession(item)}
+          onMatter={onMatter}
+          onSession={onSession}
+          links={linkedMatters}
+        />
+      )}
+
+      <div className="br-evidence-actions">
+        {item.kind === "bounty" && item.bountyId && (
+          <button
+            type="button"
+            className="br-primary"
+            onClick={() => onOpenTask(item.bountyId || item.id, item.repoPath)}
+          >
+            <span>{t("attention.evidence.openTask", undefined, locale)}</span>
+            <ArrowUpRight size={14} aria-hidden="true" />
+          </button>
+        )}
+
+        {item.kind !== "session" && item.sessionId && (
+          <button
+            type="button"
+            onClick={() => onSession(item.sessionId || undefined, true)}
+          >
+            <span>{t("attention.evidence.openSession", undefined, locale)}</span>
+            <ArrowUpRight size={14} aria-hidden="true" />
+          </button>
+        )}
+
+        {canDraftPostmortem && (
+          <button
+            type="button"
+            data-action="open-postmortem-draft"
+            onClick={() => setPmOpen(true)}
+          >
+            <FileText size={13} aria-hidden="true" />
+            <span>{t("attention.evidence.postmortemDraft", undefined, locale)}</span>
+          </button>
+        )}
+
+        {canMirror && (
+          <button
+            type="button"
+            data-action="toggle-tty-mirror"
+            aria-expanded={mirrorOpen}
+            disabled={isPaneAmbiguous && !matchingPane}
+            onClick={handleToggleMirror}
+          >
+            <Terminal size={13} aria-hidden="true" />
+            <span>
+              {mirrorOpen
+                ? t("attention.evidence.hideTty", undefined, locale)
+                : t("attention.evidence.mirrorTty", undefined, locale)}
+            </span>
+          </button>
+        )}
+
+        {canFocus && (
+          <button
+            type="button"
+            data-action="focus-terminal"
+            disabled={isPaneAmbiguous && !matchingPane}
+            onClick={() => void handleFocusTerminal()}
+          >
+            <span>{t("attention.evidence.focusTerminal", undefined, locale)}</span>
+            <ArrowUpRight size={13} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {isPaneAmbiguous && (
+        <div className="br-tty-picker">
+          <select
+            data-action="select-tty-pane"
+            aria-label={t("attention.evidence.ttySelectPane", { count: matchingPanes.length }, locale)}
+            value={selectedPaneId}
+            onChange={(e) => {
+              const nextPane = e.target.value;
+              setSelectedPaneId(nextPane);
+              setSnapshot(null);
+              setMirrorError(false);
+              if (mirrorOpen && nextPane) {
+                void loadSnapshot(nextPane);
+              }
+            }}
+          >
+            <option value="">
+              {t("attention.evidence.ttySelectPane", { count: matchingPanes.length }, locale)}
+            </option>
+            {matchingPanes.map((p) => (
+              <option key={p.paneId} value={p.paneId}>
+                {p.paneId} · {p.command || p.title || "shell"} · {p.cwd}
+              </option>
+            ))}
+          </select>
+          {!matchingPane && (
+            <p className="br-tty-target">{t("attention.evidence.ttyAmbiguous", undefined, locale)}</p>
+          )}
+        </div>
+      )}
+
+      {matchingPane && (
+        <p className="br-tty-target">
+          {t("attention.evidence.ttyTarget", { paneId: matchingPane.paneId, cwd: matchingPane.cwd }, locale)}
+        </p>
+      )}
+
+      {activeFocusStatus && (
+        <p role="status" className="br-muted">
+          {t(
+            activeFocusStatus.kind === "done"
+              ? "attention.evidence.focusDone"
+              : "attention.evidence.focusFailed",
+            undefined,
+            locale,
+          )}
+        </p>
+      )}
+
+      {mirrorOpen && (
+        <section className="br-tty-mirror" data-slot="tty-mirror">
+          <div className="br-tty-head">
+            <span>{t("attention.evidence.ttyReadOnlyNotice", undefined, locale)}</span>
+            <button type="button" disabled={mirrorBusy} onClick={() => void loadSnapshot()}>
+              <RefreshCw size={12} className={mirrorBusy ? "is-spinning" : ""} aria-hidden="true" />
+              <span>{t("attention.evidence.ttyRefresh", undefined, locale)}</span>
+            </button>
+          </div>
+          {mirrorError && <p className="br-muted">{t("attention.evidence.ttyUnavailable", undefined, locale)}</p>}
+          {activeSnapshot && (
+            <pre className="br-tty-buffer">{activeSnapshot.content || "—"}</pre>
+          )}
+        </section>
+      )}
+
+      {canDraftPostmortem && (
+        <PostmortemPreviewModal
+          open={pmOpen}
+          kind={item.kind === "bounty" ? "bounty" : "session"}
+          targetId={item.kind === "bounty" ? (item.bountyId || item.id) : (item.sessionId || item.id)}
+          repoPath={item.repoPath}
+          mockState={mockState}
+          onClose={() => setPmOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,3 +1,5 @@
+import "../styles/session-page.css";
+import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
 import { ApiError, createJsonHttpClient } from "../api/client";
@@ -27,7 +29,15 @@ type Message = {
   stamp: string;
 };
 type Link = Pick<MatterProfileItem, "code" | "displayTitle" | "copy"> & { turn: number | null };
-type Thread = { item: Chat; messages: Message[]; first: number; links: Link[] };
+type Thread = {
+  item: Chat;
+  messages: Message[];
+  first: number;
+  links: Link[];
+  anchor?: number;
+  malformed?: number;
+  context?: { item: string; title: Record<Locale, string>; change: Record<Locale, string> }[];
+};
 
 const ConversationText = lazy(() => import("./ConversationText"));
 const service = createJsonHttpClient({
@@ -223,10 +233,16 @@ function LinkTurn({
 }
 
 export function ConversationArchive(
-  props: SessionsWorkspaceProps & { onChooseTurn: (id: string, turn: number) => void },
+  props: SessionsWorkspaceProps & {
+    diagnose?: boolean;
+    reading?: { ref: string; revision: string };
+    onBackToReading: () => void;
+    onChooseTurn: (id: string, turn: number) => void;
+  },
 ) {
   const locale = useLocale();
-  const [diagnostics, setDiagnostics] = useState(false);
+  const [diagnostics, setDiagnostics] = useState(Boolean(props.diagnose));
+  useEffect(() => setDiagnostics(Boolean(props.diagnose)), [props.diagnose, props.sessionFilter]);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [app, setApp] = useState("");
@@ -247,7 +263,30 @@ export function ConversationArchive(
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const legacy = Boolean(unsupported || props.mockState || props.worktreeFilter || props.bountyFilter);
-  const current = selected || results?.items[0]?.id;
+  const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
+  // Searching can show a match in the list without opening a conversation.
+  // Read one matching page only, initially the first hit, then the focused row.
+  const [focusedHit, setFocusedHit] = useState("");
+  const hit =
+    !selected && !loading && search && !props.reading && !diagnostics
+      ? (results?.items.find((r) => r.id === focusedHit && r.hit) ?? results?.items.find((r) => r.hit))
+      : undefined;
+  const current = selected || hit?.id || "";
+  const zh = locale === "zh-CN";
+  const citation = props.reading;
+  const focusTitle = useRef<HTMLHeadingElement>(null);
+  const lastSelection = useRef("");
+  useEffect(() => {
+    if (thread && selected) focusTitle.current?.focus({ preventScroll: true });
+    if (!selected && lastSelection.current) {
+      const row = list.current?.querySelector<HTMLButtonElement>(
+        '[data-chat="' + CSS.escape(lastSelection.current) + '"]',
+      );
+      row?.focus({ preventScroll: true });
+      lastSelection.current = "";
+    }
+    if (selected) lastSelection.current = selected;
+  }, [selected, thread]);
   useEffect(() => {
     setSelected(props.sessionFilter ?? "");
     setTurn(props.turnFilter ?? 1);
@@ -257,7 +296,7 @@ export function ConversationArchive(
     return () => window.clearTimeout(timer);
   }, [query]);
   useEffect(() => {
-    if (legacy) return;
+    if (legacy || citation) return;
     const controller = new AbortController();
     const params = new URLSearchParams({
       q: search,
@@ -282,9 +321,9 @@ export function ConversationArchive(
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [search, app, offset, system, refresh, legacy]);
+  }, [search, app, offset, system, refresh, legacy, Boolean(citation)]);
 
-  const start = selected ? turn : results?.items[0]?.hit || 1;
+  const start = hit?.hit || turn;
   useEffect(() => {
     setThread((previous) =>
       previous && previous.item.id === current && previous.first === start ? previous : null,
@@ -294,8 +333,13 @@ export function ConversationArchive(
     if (!current || legacy) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ id: current, turn: String(start) });
+    if (citation) {
+      params.set("ref", citation.ref);
+      params.set("revision", citation.revision);
+    }
+    const readEndpoint = citation ? "/api/recent-work/session" : endpoint;
     service
-      .get<Thread>(endpoint + "?" + params, controller.signal, { cache: false })
+      .get<Thread>(readEndpoint + "?" + params, controller.signal, { cache: false })
       .then((r) => {
         if (controller.signal.aborted) return;
         if (!r.item) setMissing(true);
@@ -316,7 +360,7 @@ export function ConversationArchive(
         if (!controller.signal.aborted) setMissing(true);
       });
     return () => controller.abort();
-  }, [current, start, refresh, reloadThread, legacy]);
+  }, [current, start, refresh, reloadThread, legacy, citation?.ref, citation?.revision]);
   const related = useMemo(() => {
     const byCode = new Map<string, Link>();
     for (const link of thread?.links ?? []) {
@@ -346,6 +390,11 @@ export function ConversationArchive(
     return Array.from(grouped);
   }, [thread]);
 
+  const match =
+    hit && thread?.item.id === hit.id
+      ? thread.messages.find((m) => m.turn === hit.hit && m.body.toLowerCase().includes(search.toLowerCase()))
+      : undefined;
+  const matchAt = match ? match.body.toLowerCase().indexOf(search.toLowerCase()) : -1;
   async function sync() {
     setSyncing(true);
     try {
@@ -379,16 +428,22 @@ export function ConversationArchive(
   if (diagnostics)
     return (
       <div className="chat-diagnostics">
-        <button className="mt-btn mt-btn-quiet" onClick={() => setDiagnostics(false)}>
+        <button
+          className="mt-btn mt-btn-quiet"
+          onClick={() => {
+            setDiagnostics(false);
+            if (props.diagnose && selected) props.onChooseTurn(selected, 1);
+          }}
+        >
           <ChevronLeft size={16} />
           {t("sessions.archive.back")}
         </button>
-        <SessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={null} />
+        <SessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={props.turnFilter} />
       </div>
     );
   return (
     <section
-      className="mt-shell chat-shell"
+      className="mt-shell chat-shell chat-page"
       data-slot="sessions-workspace"
       data-mobile-detail={Boolean(selected)}
     >
@@ -421,6 +476,7 @@ export function ConversationArchive(
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
+                setFocusedHit("");
                 resetSelection();
               }}
             />
@@ -478,14 +534,48 @@ export function ConversationArchive(
             {results?.items.map((row) => (
               <button
                 key={row.id}
-                className={`mt-dot-row${row.id === current ? " is-selected" : ""}`}
-                aria-current={current === row.id}
+                data-chat={row.id}
+                className={`mt-dot-row${row.id === selected ? " is-selected" : ""}`}
+                aria-current={selected === row.id}
+                onFocus={() => {
+                  if (search && row.hit) setFocusedHit(row.id);
+                }}
                 onClick={() => open(row.id, row.hit || 1)}
               >
                 <span className="mt-dot-row-body">
                   <span className="mt-dot-row-title">{titleOf(row, locale)}</span>
+                  {hit?.id === row.id && match && (
+                    <span className="chat-message chat-hit" dir="auto">
+                      {matchAt > 44 && "…"}
+                      {match.body.slice(Math.max(0, matchAt - 44), matchAt)}
+                      <mark>{match.body.slice(matchAt, matchAt + search.length)}</mark>
+                      {match.body.slice(matchAt + search.length, matchAt + search.length + 72)}
+                      {match.body.length > matchAt + search.length + 72 && "…"}
+                    </span>
+                  )}
                   <span className="chat-row-meta">
                     {row.app} · {countOf(row)}
+                    {search && !!row.hit && (
+                      <span>
+                        {t(row.summaries ? "sessions.archive.summaryNumber" : "sessions.wake.turnLabel", {
+                          turn: row.hit,
+                        })}
+                      </span>
+                    )}
+                    {bySession.has(row.id) ? (
+                      <Link2 size={13} aria-label={t("common.nav.matters")}>
+                        <title>
+                          {bySession
+                            .get(row.id)
+                            ?.map((m) => m.displayTitle)
+                            .join(" · ")}
+                        </title>
+                      </Link2>
+                    ) : replayLinks[row.id]?.length ? (
+                      <span>
+                        {locale === "zh-CN" ? "回放引用" : "Replay"} · {replayLinks[row.id].length}
+                      </span>
+                    ) : null}
                     <time>
                       {new Date(row.updated * 1000).toLocaleDateString(locale, {
                         month: "short",
@@ -505,22 +595,46 @@ export function ConversationArchive(
           </div>
         </div>
       </aside>
-      <div className="mt-workspace" data-slot="session-board">
+      <div className="mt-workspace" data-slot="session-board" hidden={!selected}>
         <div className="mt-detail-topbar">
           <button
-            className="mt-circle-btn mt-mobile-back"
-            aria-label={t("sessions.archive.back")}
-            onClick={() => resetSelection(false)}
+            className="mt-btn mt-btn-quiet"
+            onClick={() => (citation ? props.onBackToReading() : resetSelection(false))}
           >
-            <ChevronLeft size={18} />
+            <ChevronLeft size={16} />
+            {citation ? (zh ? "返回近期工作" : "Back to recent work") : zh ? "全部会话" : "All sessions"}
           </button>
           <strong>{thread?.item.app}</strong>
           {thread && <span>{countOf(thread.item)}</span>}
+          {citation && (
+            <button className="mt-btn mt-btn-quiet" onClick={() => resetSelection(false)}>
+              {zh ? "全部会话" : "All sessions"}
+            </button>
+          )}
+          {thread && !citation && (
+            <button className="mt-btn mt-btn-quiet" onClick={() => setDiagnostics(true)}>
+              {t("sessions.archive.details")}
+            </button>
+          )}
         </div>
         <div className="mt-detail-scroll" ref={reader}>
-          {missing ? (
+          {!selected ? null : missing && citation ? (
+            <div className="mt-calm-empty" role="alert">
+              {zh
+                ? "原会话已变化或无法读取，无法确认这条引用。"
+                : "The original conversation changed or is unavailable. This citation could not be verified."}
+              <button className="mt-btn" onClick={props.onBackToReading}>
+                {zh ? "返回近期工作" : "Back to recent work"}
+              </button>
+            </div>
+          ) : missing ? (
             <div className="mt-calm-empty">
               <p>{t("sessions.archive.lost")}</p>
+              <button className="mt-btn mt-btn-primary" disabled={syncing} onClick={() => void sync()}>
+                <RefreshCw size={14} />
+                {t(syncing ? "common.action.syncing" : "sessions.archive.sync")}
+              </button>
+              {notice && <span role="status">{notice}</span>}
               <button className="mt-btn" onClick={() => setDiagnostics(true)}>
                 {t("sessions.archive.details")}
               </button>
@@ -531,30 +645,53 @@ export function ConversationArchive(
             </p>
           ) : (
             <div className="mt-detail-canvas">
-              <h1 className="mt-hero-title">{focusedTitle || titleOf(thread.item, locale)}</h1>
-              {related.length > 0 && (
-                <div className="chat-tools">
-                  {related.map((link) => (
+              <h1 tabIndex={-1} ref={focusTitle} className="mt-hero-title">
+                {(citation ? undefined : focusedTitle) || titleOf(thread.item, locale)}
+              </h1>
+              {thread.context && (
+                <div className="chat-origin">
+                  <span>{thread.context.map((c) => c.title[locale]).join(" · ")}</span>
+                  {thread.anchor !== thread.first && (
                     <button
-                      key={link.code + link.turn}
-                      className="mt-btn"
-                      onClick={() => props.onJumpToMatter?.(link.code)}
+                      className="mt-btn mt-btn-quiet"
+                      onClick={() => open(thread.item.id, thread.anchor!)}
                     >
-                      <Link2 size={14} />
-                      {focusedTitle
-                        ? t("sessions.archive.viewMatter")
-                        : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
-                      {link.turn && link.turn <= thread.item.turns
-                        ? " · " +
-                          t(
-                            thread.item.summaries
-                              ? "sessions.archive.summaryNumber"
-                              : "sessions.wake.turnLabel",
-                            { turn: link.turn },
-                          )
-                        : ""}
+                      {zh ? "回到引用的第 " + thread.anchor + " 轮" : "Return to cited turn " + thread.anchor}
                     </button>
-                  ))}
+                  )}
+                </div>
+              )}
+              {!!thread.malformed && (
+                <p role="status">
+                  {zh ? "部分原始记录无法解析。" : "Some original records could not be parsed."}
+                </p>
+              )}
+              {(related.length > 0 || replayLinks[thread.item.id]?.length > 0) && (
+                <div className="chat-tools">
+                  <div className="sw-matter-links">
+                    {related.map((link) => (
+                      <button
+                        key={link.code + link.turn}
+                        title={link.copy?.displayTitle?.[locale] ?? link.displayTitle}
+                        onClick={() => props.onJumpToMatter?.(link.code)}
+                      >
+                        <Link2 size={12} />
+                        {focusedTitle
+                          ? t("sessions.archive.viewMatter")
+                          : (link.copy?.displayTitle?.[locale] ?? link.displayTitle)}
+                        {link.turn && link.turn <= thread.item.turns
+                          ? " · " +
+                            t(
+                              thread.item.summaries
+                                ? "sessions.archive.summaryNumber"
+                                : "sessions.wake.turnLabel",
+                              { turn: link.turn },
+                            )
+                          : ""}
+                      </button>
+                    ))}
+                    <ReplayLinks citations={replayLinks[thread.item.id] ?? []} />
+                  </div>
                   {focusedTitle && thread.item.title && thread.item.title !== focusedTitle && (
                     <details className="mt-original">
                       <summary>{t("sessions.archive.sourceTitle")}</summary>
@@ -576,14 +713,33 @@ export function ConversationArchive(
                 </button>
               )}
               {turns.map(([index, messages]) => (
-                <article key={index} className="chat-turn" data-turn-index={index}>
+                <article
+                  key={thread.item.id + ":" + index}
+                  className="chat-turn"
+                  data-turn-index={index}
+                  data-cited={index === thread.anchor || undefined}
+                >
                   <div className="mt-section-head">
                     <span>
+                      {index === thread.anchor && (
+                        <b className="chat-cited">{zh ? "引用原文" : "Cited turn"}</b>
+                      )}
                       {t(
                         thread.item.summaries ? "sessions.archive.summaryNumber" : "sessions.wake.turnLabel",
                         { turn: index },
                       )}
                     </span>
+                    {Number.isFinite(Date.parse(messages[0].stamp)) && (
+                      <time dateTime={messages[0].stamp} className="chat-turn-time">
+                        {new Date(messages[0].stamp).toLocaleString(locale, {
+                          month: "short",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hourCycle: "h23",
+                        })}
+                      </time>
+                    )}
                     <button
                       className="mt-btn mt-btn-quiet"
                       aria-expanded={index === linkTurn}
@@ -607,10 +763,7 @@ export function ConversationArchive(
                     />
                   )}
                   {thread.item.system && !search ? (
-                    <details
-                      className="mt-original"
-                      open={Boolean(selected && index === start) || undefined}
-                    >
+                    <details className="mt-original" open={Boolean(selected && index === start) || undefined}>
                       <summary>{t("sessions.archive.original")}</summary>
                       {messages.map((msg, i) => (
                         <MessageText key={i} message={msg} search={search} />
