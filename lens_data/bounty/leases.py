@@ -100,13 +100,23 @@ def get_proc_start_us(pid: int) -> Optional[int]:
     return None
 
 
-def proc_matches_and_alive(pid: int, expected_start_us: int = 0, *, is_pid_alive_fn: Optional[Callable[[int], bool]] = None) -> bool:
+def proc_matches_and_alive(
+    pid: int,
+    expected_start_us: int = 0,
+    *,
+    is_pid_alive_fn: Optional[Callable[[int], bool]] = None,
+    require_start_match: bool = False,
+) -> bool:
     if not (is_pid_alive_fn or pid_is_alive)(pid):
         return False
     if expected_start_us <= 0:
-        return True
+        return not require_start_match
     actual = get_proc_start_us(pid)
-    return actual is None or abs(actual - expected_start_us) <= 2_000_000
+    if actual is None:
+        return not require_start_match
+    if require_start_match:
+        return actual == expected_start_us
+    return abs(actual - expected_start_us) <= 2_000_000
 
 
 def lease_lock_path(home_dir: pathlib.Path, repo_hash: str, bounty_id: str, lease_epoch: int) -> pathlib.Path:

@@ -235,6 +235,7 @@ __pycache__/
 EOF
 
 cp "${REPO_ROOT}/.harness/stage1_hook.sh" "${TARGET_REPO}/.harness/stage1_hook.sh"
+cp "${REPO_ROOT}/.harness/repo_checks.py" "${TARGET_REPO}/.harness/repo_checks.py"
 cp "${REPO_ROOT}/.harness/merge_gate.sh" "${TARGET_REPO}/.harness/merge_gate.sh"
 chmod +x "${TARGET_REPO}/.harness/stage1_hook.sh" "${TARGET_REPO}/.harness/merge_gate.sh"
 
@@ -244,7 +245,8 @@ cat > "${TARGET_REPO}/.harness/manifest.json" <<'EOF'
     "tests/test_app.py",
     ".harness/manifest.json",
     ".harness/stage1_hook.sh",
-    ".harness/merge_gate.sh"
+    ".harness/merge_gate.sh",
+    ".harness/repo_checks.py"
   ],
   "spike_smoke_cmd": "python3 -c 'import app; assert app.get_status()'",
   "fast_gate_cmd": "python3 -m unittest discover -s tests -p 'test_*.py'",

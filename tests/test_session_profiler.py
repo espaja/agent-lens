@@ -600,6 +600,90 @@ class TestSessionProfiler(unittest.TestCase):
             self.assertFalse(by_key["cua-driver"]["isZombie"])
         clear_settings_cache()
 
+    def test_config_usage_telemetry_scans_global_and_matched_workspace_manifests_once(self) -> None:
+        from unittest import mock
+        from lens_data import session_store as ss
+
+        clear_settings_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            home = root / "home"
+            code_root = home / "code"
+            gemini_dir = home / ".gemini"
+            agents_dir = home / ".agents"
+            ws_a = code_root / "repo-a"
+            ws_b = code_root / "repo-b"
+            ws_unused = code_root / "repo-unused"
+            for d in (ws_a / ".git", ws_b / ".git", ws_unused / ".git", gemini_dir / "antigravity" / "brain"):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Create 4 sessions across ws_a (3 sessions) and ws_b (1 session); ws_unused has 0 sessions
+            brain_root = gemini_dir / "antigravity" / "brain"
+            for idx, (sid, ws) in enumerate([
+                ("sess-a-1", ws_a),
+                ("sess-a-2", ws_a),
+                ("sess-a-3", ws_a),
+                ("sess-b-1", ws_b),
+            ]):
+                _write_transcript(
+                    brain_root,
+                    sid,
+                    [
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "created_at": f"2026-12-20T00:0{idx}:00Z",
+                            "content": f"<USER_REQUEST>\nwork in {ws}\n</USER_REQUEST>",
+                        },
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": f"2026-12-20T00:0{idx}:05Z",
+                            "model": "gemini-3.1-pro",
+                            "input_tokens": 500,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 100,
+                            "tool_calls": [
+                                {"name": "read_file", "args": {"Path": json.dumps(str(ws / "README.md"))}},
+                            ],
+                        },
+                    ],
+                )
+
+            workspaces = [
+                {"id": "ws-a", "name": "repo-a", "fullPath": str(ws_a)},
+                {"id": "ws-b", "name": "repo-b", "fullPath": str(ws_b)},
+                {"id": "ws-u", "name": "repo-unused", "fullPath": str(ws_unused)},
+            ]
+            store = ss.SessionStore(
+                home_dir=home,
+                code_root=code_root,
+                gemini_dir=gemini_dir,
+                global_agents_dir=agents_dir,
+            )
+            ss.invalidate_session_store_caches()
+
+            calls: List[Tuple[bool, Tuple[str, ...]]] = []
+            real_collect = ss.collect_manifest_skill_entrypoints
+
+            def _wrapped_collect(*args, **kwargs):
+                include_global = kwargs.get("include_global", True)
+                sws = kwargs.get("session_workspaces") if "session_workspaces" in kwargs else (args[3] if len(args) > 3 else ())
+                calls.append((bool(include_global), tuple(str(w.get("fullPath") or "") for w in sws)))
+                return real_collect(*args, **kwargs)
+
+            with mock.patch.object(ss, "collect_manifest_skill_entrypoints", side_effect=_wrapped_collect):
+                res = store.get_config_usage_telemetry(workspaces, known_skill_slugs=[])
+
+            self.assertEqual(res["totalSessions"], 4)
+            global_calls = [c for c in calls if c[0]]
+            ws_calls = [c for c in calls if not c[0]]
+            self.assertEqual(len(global_calls), 1, f"Expected exactly 1 global manifest scan, got {calls}")
+            self.assertEqual(len(ws_calls), 2, f"Expected 1 scan per matched workspace (ws_a, ws_b), got {calls}")
+            scanned_ws_paths = {p for _, paths in ws_calls for p in paths}
+            self.assertEqual(scanned_ws_paths, {str(ws_a), str(ws_b)})
+        clear_settings_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

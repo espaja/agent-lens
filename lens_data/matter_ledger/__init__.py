@@ -1,4 +1,4 @@
-"""Headless, zero-daemon Event-Sourced Matter & Trace Ledger for Agent Lens."""
+"""Backread matters, traces and source references."""
 
 from __future__ import annotations
 

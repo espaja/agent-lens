@@ -385,7 +385,9 @@ def get_mock_inspect_payload(bounty_id: str, mock_state: Optional[str] = None) -
         raise BountyNotFoundError(bounty_id)
     payload = copy.deepcopy(detail)
     payload.update({"ok": True, "id": bounty_id})
+    payload.setdefault("revision", f"mockrev-{bounty_id[:8]}")
     payload.setdefault("executionPolicy", "turbo")
+    payload.setdefault("latestCheckpoint", None)
     payload.setdefault("visualProbeAvailable", True)
     payload.setdefault("visualProbeReason", None)
     if "visualArtifacts" not in payload:
@@ -894,6 +896,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "Runtime",
+            "playbookId": "builtin:default",
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "supports",
+                    "direction": "incoming",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 110000,
+                }
+            ],
             "sources": [
                 {"kind": "branch", "label": "repo:feat/bsp-timer", "branch": "feat/bsp-timer", "baseBranch": "main", "liveStatus": "unmerged", "statusLabel": "ahead 3 · a1b2c3d", "previewable": False},
             ],
@@ -940,6 +962,38 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "IPC",
+            "playbookId": "builtin:faded-scaffold",
+            "reviewDueDate": "2026-12-01",
+            "reviewIntervalDays": 2,
+            "lastReviewedAt": t0 - 172800,
+            "reviewCount": 1,
+            "isReviewDue": True,
+            "links": [
+                {
+                    "relation": "supports",
+                    "direction": "outgoing",
+                    "targetId": "01JEC00000MOCKMATTER000003",
+                    "targetCode": "m-7c3r",
+                    "targetTitle": "Verify upstream BSP timer patch release tag",
+                    "targetBrief": "Check release tag notes and run 4-core timer regression.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 110000,
+                },
+                {
+                    "relation": "prereq",
+                    "direction": "outgoing",
+                    "targetId": "01JEC00000MOCKMATTER000005",
+                    "targetCode": "m-9d1x",
+                    "targetTitle": "Evaluate external CLI parser dependency for cold-start path",
+                    "targetBrief": "Rejected external CLI parser because import cost exceeded 50ms budget.",
+                    "targetStatusGate": "resolved",
+                    "targetOutcome": "falsified",
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 120000,
+                },
+            ],
             "sources": [
                 {"kind": "doc", "label": "ipc-backpressure-rfc.md", "path": "/mock/repo/docs/ipc-backpressure-rfc.md", "liveStatus": "present", "statusLabel": "2026-12-02", "previewable": True},
             ],
@@ -986,6 +1040,13 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Ops",
             "projectGroup": "Cleanup",
+            "playbookId": None,
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1028,6 +1089,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "Tooling",
+            "playbookId": "builtin:jit-drill",
+            "reviewDueDate": None,
+            "reviewIntervalDays": None,
+            "lastReviewedAt": None,
+            "reviewCount": 0,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "related",
+                    "direction": "symmetric",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 7000,
+                }
+            ],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1070,6 +1151,26 @@ def _build_mock_matters_catalog() -> Tuple[List[Dict[str, Any]], Dict[str, List[
             "repoLabels": ["repo"],
             "category": "Engineering",
             "projectGroup": "CLI",
+            "playbookId": "builtin:reverse-feynman",
+            "reviewDueDate": "2026-12-30",
+            "reviewIntervalDays": 4,
+            "lastReviewedAt": t0 - 86400,
+            "reviewCount": 2,
+            "isReviewDue": False,
+            "links": [
+                {
+                    "relation": "prereq",
+                    "direction": "incoming",
+                    "targetId": "01JEC00000MOCKMATTER000001",
+                    "targetCode": "m-8k2p",
+                    "targetTitle": "Stabilize IPC ring-buffer backpressure under burst load",
+                    "targetBrief": "Run 10m 4-core soak test on bounded backoff + event pulse.",
+                    "targetStatusGate": "active",
+                    "targetOutcome": None,
+                    "targetCategory": "Engineering",
+                    "createdAt": t0 - 120000,
+                }
+            ],
             "sources": [],
             "linkedSessionCount": 0,
             "linkedSessions": [],
@@ -1118,6 +1219,7 @@ def get_mock_matters_payload(mock_state: Optional[str] = None, *, include_resolv
             "categories": [],
             "summary": {
                 "needsMeCount": 0,
+                "reviewDueCount": 0,
                 "pinnedCount": 0,
                 "maxPinned": 4,
                 "activeCount": 0,
@@ -1139,6 +1241,7 @@ def get_mock_matters_payload(mock_state: Optional[str] = None, *, include_resolv
         "categories": ["Engineering", "Ops"],
         "summary": {
             "needsMeCount": 1,
+            "reviewDueCount": 1,
             "pinnedCount": 2,
             "maxPinned": 4,
             "activeCount": 2,
@@ -1192,4 +1295,900 @@ def get_mock_matters_discover_payload(query: str, mock_state: Optional[str] = No
         "sessions": [
             {"sessionId": "sess-repo-main-001", "agent": "Antigravity", "title": "Deterministic repo-hash via realpath", "workspace": "agent-lens", "updatedDate": "2026-12-02", "recommended": True},
         ],
+    }
+
+
+def _build_mock_conversations() -> List[Dict[str, Any]]:
+    base_ts = 1764669600
+    return [
+        {
+            "id": "sess-dlv-ready-001",
+            "app": "Antigravity",
+            "title": "[dlv-ready-001] Linear cherry-pick fallback when repo HEAD advances",
+            "updated": base_ts + 720,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-ready-001 inside {_WT_BASE}/dlv-ready-001",
+                    "stamp": "2026-12-02T10:10:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Implemented linear cherry-pick fallback in lens_data/bounty/sandbox.py and verified merge_gate passes with 0 violations.",
+                    "stamp": "2026-12-02T10:12:00Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-exp-triage-002",
+            "app": "Antigravity",
+            "title": "[exp-triage-002] Spike compact 420px layout density tokens",
+            "updated": base_ts + 780,
+            "turns": 1,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty exp-triage-002 inside {_WT_BASE}/exp-triage-002",
+                    "stamp": "2026-12-02T10:11:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Captured compact 420px layout density token notes in notes.md and confirmed zero horizontal overflow.",
+                    "stamp": "2026-12-02T10:13:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-dlv-blocked-001",
+            "app": "Antigravity CLI",
+            "title": "[dlv-blocked-001] Strict schema validation for webhook payload decoders",
+            "updated": base_ts + 312,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": f"Execute bounty dlv-blocked-001 inside {_WT_BASE}/dlv-blocked-001",
+                    "stamp": "2026-12-02T10:02:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Added strict payload field checks in decoder.py and ran unit_tests.",
+                    "stamp": "2026-12-02T10:03:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Inspect the failing signature KeyError in test_decoder_strict_mode.",
+                    "stamp": "2026-12-02T10:04:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "Blocked on strike 2: AssertionError 500 != 400 due to missing signature guard in decoder.py.",
+                    "stamp": "2026-12-02T10:05:12Z",
+                },
+            ],
+            "links": [
+                {
+                    "code": "m-8k2p",
+                    "displayTitle": "Keep ring-buffer producer wait-free under burst load",
+                    "turn": 1,
+                },
+            ],
+        },
+        {
+            "id": "sess-repo-main-001",
+            "app": "Antigravity",
+            "title": "[dlv-merged-003] Deterministic repo-hash via realpath",
+            "updated": base_ts - 600,
+            "turns": 2,
+            "system": 0,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Normalize repo root with realpath before hashing in lens_data/bounty/models.py.",
+                    "stamp": "2026-12-02T09:45:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Updated repo hash helper to resolve symlinks via os.path.realpath before SHA-256.",
+                    "stamp": "2026-12-02T09:47:30Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "user",
+                    "body": "Run merge_gate and verify deterministic repo-hash unit tests.",
+                    "stamp": "2026-12-02T09:48:10Z",
+                },
+                {
+                    "turn": 2,
+                    "role": "assistant",
+                    "body": "All checks passed and commit a1b2c3d4 merged cleanly into main.",
+                    "stamp": "2026-12-02T09:50:00Z",
+                },
+            ],
+            "links": [],
+        },
+        {
+            "id": "sess-auto-audit-001",
+            "app": "Antigravity CLI",
+            "title": "Automated nightly config drift verification",
+            "updated": base_ts - 1800,
+            "turns": 1,
+            "system": 1,
+            "partial": 0,
+            "summaries": 0,
+            "messages": [
+                {
+                    "turn": 1,
+                    "role": "user",
+                    "body": "Run automated read-only workspace config drift check.",
+                    "stamp": "2026-12-02T09:30:00Z",
+                },
+                {
+                    "turn": 1,
+                    "role": "assistant",
+                    "body": "Completed read-only scan with 1 informational copy check finding.",
+                    "stamp": "2026-12-02T09:30:18Z",
+                },
+            ],
+            "links": [],
+        },
+    ]
+
+
+def get_mock_conversations_payload(
+    *,
+    query: str = "",
+    app: str = "",
+    system: bool = False,
+    offset: int = 0,
+    sid: str = "",
+    turn: int = 1,
+) -> Dict[str, Any]:
+    rows = _build_mock_conversations()
+    if sid:
+        found = next((r for r in rows if r["id"] == sid), None)
+        if found is None:
+            return {"ready": True, "item": None}
+        total_turns = max(1, int(found["turns"]))
+        first = max(1, min(int(turn or 1), total_turns))
+        msgs = [
+            copy.deepcopy(m)
+            for m in found["messages"]
+            if first <= int(m["turn"]) < first + 20
+        ]
+        item = {
+            "id": found["id"],
+            "app": found["app"],
+            "title": found["title"],
+            "updated": found["updated"],
+            "turns": found["turns"],
+            "system": found["system"],
+            "partial": found["partial"],
+            "summaries": found["summaries"],
+        }
+        return {
+            "ready": True,
+            "item": item,
+            "first": first,
+            "messages": msgs,
+            "links": copy.deepcopy(found["links"]),
+        }
+
+    sys_flag = 1 if system else 0
+    scoped = [r for r in rows if r["system"] == sys_flag and r["turns"] > 0]
+    apps = sorted({r["app"] for r in scoped})
+    needle = (query or "").strip().lower()
+    matched: List[Dict[str, Any]] = []
+    for r in scoped:
+        if app and r["app"] != app:
+            continue
+        hit: Optional[int] = None
+        if needle:
+            title_hit = needle in r["title"].lower()
+            for m in r["messages"]:
+                if needle in m["body"].lower():
+                    hit = int(m["turn"])
+                    break
+            if not title_hit and hit is None:
+                continue
+        matched.append({
+            "id": r["id"],
+            "app": r["app"],
+            "title": r["title"],
+            "updated": r["updated"],
+            "turns": r["turns"],
+            "summaries": r["summaries"],
+            "hit": hit,
+        })
+    matched.sort(key=lambda item: (-int(item["updated"]), item["id"]))
+    start_idx = max(0, int(offset or 0))
+    page = matched[start_idx : start_idx + 60]
+    return {
+        "ready": True,
+        "items": page,
+        "total": len(matched),
+        "apps": apps,
+    }
+
+
+def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
+    from ..command_risk import analyze_command_risk
+
+    state_key = _validate_mock_state(state)
+    bounty_pay = get_mock_bounties_payload(state_key)
+    risk = analyze_command_risk("cd /mock/repo && rm -rf build_cache && cmake --preset debug | tee build.log")
+
+    items: List[Dict[str, Any]] = []
+    for b in bounty_pay["bounties"]:
+        st = str(b.get("status") or "")
+        if st in ("MERGED", "PURGED", "REVERTED"):
+            continue
+        bid = str(b["id"])
+        is_running = st == "RUNNING"
+        is_blocked = st == "GATE_BLOCKED"
+        is_paused = st == "PAUSED"
+        is_ready = st == "READY_TO_MERGE"
+        items.append(
+            {
+                "compositeKey": f"bounty:deadbeef0001:{bid}",
+                "kind": "bounty",
+                "id": bid,
+                "bountyId": bid,
+                "attentionId": f"mock-att-{bid}" if not is_running else f"live-{bid}",
+                "repoId": "deadbeef0001",
+                "repoPath": "/mock/repo",
+                "repoName": "agent-lens",
+                "revision": f"rev-mock-{bid}",
+                "agent": "task",
+                "workspaceId": "deadbeef0001",
+                "workspaceLabel": "agent-lens",
+                "title": str(b["title"]),
+                "detail": str(b["summaryLine"]),
+                "category": (
+                    "running" if is_running
+                    else "gate_blocked" if is_blocked
+                    else "paused" if is_paused
+                    else "ready_for_decision"
+                ),
+                "ruleId": "gate_blocked" if is_blocked else "",
+                "bountyStatus": st,
+                "mode": str(b["mode"]),
+                "attention": (
+                    "none" if is_running
+                    else "needs_input" if is_paused
+                    else "review_required"
+                ),
+                "execution": (
+                    "working" if is_running
+                    else "failed" if is_blocked
+                    else "completed" if is_ready
+                    else "paused"
+                ),
+                "freshness": "verified" if is_running else "recent",
+                "signalSource": "bounty_runner",
+                "severity": "high" if (is_blocked or is_paused) else "normal",
+                "openIncidentCount": 0 if is_running else 1,
+                "updatedAt": str(b["updatedAt"]),
+                "sessionId": f"sess-{bid}",
+                "commandRisk": None if is_running else risk,
+                "allowedActions": (
+                    ["inspect"] if is_running
+                    else ["inspect", "inspect_gate"] if is_blocked
+                    else ["inspect", "steer"] if is_paused
+                    else (["inspect", "review_merge"] if (is_ready and b["mode"] == "deliver") else ["inspect"])
+                ),
+            }
+        )
+
+    if state_key == "ready_race":
+        items.append(
+            {
+                "compositeKey": "session:sess-dlv-ready-001",
+                "kind": "session",
+                "id": "sess-dlv-ready-001",
+                "sessionId": "sess-dlv-ready-001",
+                "revision": "rev-mock-sess-1",
+                "agent": "codex",
+                "workspaceId": "deadbeef0001",
+                "workspaceLabel": "agent-lens",
+                "repoPath": "/mock/repo",
+                "title": "Cross-compile build cleanup check",
+                "detail": "run_command · error (exit 1) · ×3",
+                "attention": "loop_risk",
+                "execution": "failed",
+                "freshness": "recent",
+                "signalSource": "jsonl_poll",
+                "severity": "high",
+                "streak": 3,
+                "failures": 3,
+                "openIncidentCount": 3,
+                "updatedAt": "2026-12-24T20:41:24Z",
+                "archivedAt": 1766608800,
+                "activity": {
+                    "state": "failure",
+                    "streak": 3,
+                    "partial": False,
+                    "failures": 3,
+                    "total": 4,
+                    "latest": {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    "latestFailure": {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    "events": [
+                        {"key": "0.0", "tool": "read_file", "at": "2026-12-24T20:41:02Z", "result": "returned"},
+                        {"key": "0.1", "tool": "run_command", "at": "2026-12-24T20:41:10Z", "result": "error", "code": 1},
+                        {"key": "0.2", "tool": "run_command", "at": "2026-12-24T20:41:18Z", "result": "error", "code": 1},
+                        {"key": "0.3", "tool": "run_command", "at": "2026-12-24T20:41:24Z", "result": "error", "code": 1},
+                    ],
+                },
+                "commandRisk": risk,
+                "allowedActions": ["inspect_session"],
+            }
+        )
+
+    return {
+        "ok": True,
+        "scannedAt": "2026-12-24T20:42:00Z",
+        "counts": {
+            "needsInput": sum(1 for it in items if it["attention"] == "needs_input"),
+            "loopRisk": sum(1 for it in items if it["attention"] == "loop_risk"),
+            "reviewRequired": sum(1 for it in items if it["attention"] == "review_required"),
+            "working": sum(1 for it in items if it["attention"] == "none" and it["execution"] == "working"),
+            "totalAttention": sum(1 for it in items if it["attention"] != "none"),
+            "total": len(items),
+        },
+        "metrics": bounty_pay["metrics"],
+        "workspaces": [{"id": "deadbeef0001", "label": "agent-lens"}] if items else [],
+        "sourceStatus": {
+            "bounty": {"available": True, "error": ""},
+            "activity": {"available": True, "error": ""},
+            "liveInbox": {
+                "available": False,
+                "error": "",
+                "initialized": False,
+                "pendingCount": 0,
+                "processingCount": 0,
+                "quarantineCount": 0,
+                "storedEvents": 0,
+            },
+        },
+        "items": items,
+    }
+
+
+def get_mock_postmortem_draft_payload(kind: str, target_id: str) -> Dict[str, Any]:
+    from ..postmortem import build_bounty_postmortem_draft, build_session_postmortem_draft
+
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind == "bounty":
+        return build_bounty_postmortem_draft({
+            **get_mock_inspect_payload(target_id),
+            "repoId": "deadbeef0001",
+            "repoName": "agent-lens",
+        })
+    if clean_kind == "session":
+        detail = get_mock_session_detail_payload(target_id)
+        if detail is None:
+            raise BountyError("session_not_found", f"Mock session '{target_id}' not found.", status_code=404)
+        return build_session_postmortem_draft(detail)
+    raise BountyError("invalid_postmortem_kind", f"Unsupported postmortem kind {kind!r}; expected 'session' or 'bounty'.", status_code=400)
+
+
+def get_mock_observer_status_payload() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "agents": [
+            {
+                "agent": "pi",
+                "label": "Pi",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.pi/agent/extensions/backread-observer.ts",
+                "displayPath": "~/.pi/agent/extensions/backread-observer.ts",
+                "revision": "absent",
+                "events": ["ui_prompt_start", "ui_prompt_end", "turn_stop"],
+                "notes": "Recommended pilot: native ui_prompt_start / ui_prompt_end waiting intervals without blocking Pi.",
+            },
+            {
+                "agent": "claude",
+                "label": "Claude Code",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.claude/settings.json",
+                "displayPath": "~/.claude/settings.json",
+                "revision": "mock-rev-claude",
+                "events": ["SessionStart", "PermissionRequest", "Notification(permission_prompt)", "PostToolUseFailure", "Stop", "SessionEnd"],
+                "notes": "Async command hooks; omits high-volume PreToolUse by default and emits no tool decisions.",
+            },
+            {
+                "agent": "codex",
+                "label": "Codex",
+                "detected": True,
+                "installed": False,
+                "targetPath": "~/.codex/hooks.json",
+                "displayPath": "~/.codex/hooks.json",
+                "revision": "mock-rev-codex",
+                "events": ["PermissionRequest", "PostToolUse", "Stop"],
+                "notes": "Codex requires its own hook trust approval before non-managed hooks become active.",
+            },
+        ],
+        "liveInbox": {
+            "initialized": False,
+            "pendingCount": 0,
+            "processingCount": 0,
+            "quarantineCount": 0,
+            "storedEvents": 0,
+            "path": "~/.agent-lens/live_inbox",
+        },
+    }
+
+
+def get_mock_bridge_capabilities_payload() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "zeroPtyOwnership": True,
+        "keystrokeInjection": False,
+        "adapters": {
+            "tmux": {"installed": True, "mirrorSupported": True, "focusSupported": True, "activePaneCount": 1},
+            "terminalApp": {"installed": True, "mirrorSupported": False, "focusSupported": True},
+            "ghostty": {"installed": False, "mirrorSupported": False, "focusSupported": False},
+            "iterm2": {"installed": False, "mirrorSupported": False, "focusSupported": False},
+        },
+        "panes": [
+            {
+                "paneId": "%1",
+                "sessionName": "dev",
+                "windowIndex": "0",
+                "paneIndex": "0",
+                "pid": 12345,
+                "command": "codex",
+                "cwd": "/mock/repo",
+                "title": "codex — /mock/repo",
+            }
+        ],
+    }
+
+
+def get_mock_bridge_snapshot_payload(pane_id: str = "%1") -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "readOnlyMirror": True,
+        "transient": True,
+        "capturedAt": "2026-12-24T20:42:05Z",
+        "pane": {
+            "paneId": pane_id,
+            "sessionName": "dev",
+            "windowIndex": "0",
+            "paneIndex": "0",
+            "pid": 12345,
+            "command": "codex",
+            "cwd": "/mock/repo",
+            "title": "codex — /mock/repo",
+        },
+        "truncated": False,
+        "content": "codex /mock/repo\n• Read-only screen snapshot mirror (zero PTY ownership, no keystroke injection).\n",
+    }
+
+
+def get_mock_usage_payload(
+    mock_state: Optional[str] = None,
+    *,
+    range_key: str = "7d",
+    agent: str = "",
+) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    rk = (range_key or "7d").strip().lower()
+    if rk not in ("today", "24h", "7d", "14d", "30d", "all", "custom"):
+        rk = "7d"
+    from datetime import date, timedelta
+    today = date(2026, 12, 25)
+    heatmap = []
+    days_since_sun = (today.weekday() + 1) % 7
+    start_hm = today - timedelta(days=52 * 7 + days_since_sun)
+    cur = start_hm
+    idx = 0
+    while cur <= today:
+        ds = cur.isoformat()
+        if state_key == "empty" or (today - cur).days > 45:
+            req = 0
+            tok = 0
+            cost = 0.0
+            hr = 0.0
+        else:
+            wave = (idx * 7 + cur.day * 3) % 11
+            req = 0 if wave == 0 else 18 + wave * 9
+            tok = req * 42_000
+            cost = round(req * 0.042, 4)
+            hr = 88.4 if req else 0.0
+        heatmap.append(
+            {
+                "date": ds,
+                "requests": req,
+                "inputTokens": int(tok * 0.09),
+                "outputTokens": int(tok * 0.03),
+                "cacheReadTokens": int(tok * 0.87),
+                "cacheWriteTokens": int(tok * 0.01),
+                "totalTokens": tok,
+                "costUsd": cost,
+                "cacheHitRate": hr,
+            }
+        )
+        cur += timedelta(days=1)
+        idx += 1
+
+    if state_key == "empty":
+        return {
+            "ok": True,
+            "mockState": state_key,
+            "scannedAt": "2026-12-25T17:10:00Z",
+            "cacheStats": {"scanMs": 1.2, "filesTotal": 0, "filesReparsed": 0, "totalEvents": 0},
+            "range": rk,
+            "startDate": (today - timedelta(days=6)).isoformat(),
+            "endDate": today.isoformat(),
+            "granularity": "hour" if rk in ("today", "24h") else "day",
+            "currency": "USD",
+            "exchangeRates": {"USD": 1.0, "CNY": 7.25, "EUR": 0.92, "JPY": 152.0},
+            "pricingCatalog": [],
+            "summary": {
+                "totalCostUsd": 0.0,
+                "totalRequests": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "reasoningTokens": 0,
+                "totalTokens": 0,
+                "cacheHitRate": 0.0,
+                "activeSessions": 0,
+                "activeDays": 0,
+                "avgCostPerDayUsd": 0.0,
+                "avgTokensPerRequest": 0,
+                "todayCostUsd": 0.0,
+                "todayTokens": 0,
+                "todayRequests": 0,
+                "avgEffectiveTps": None,
+                "timedRequests": 0,
+            },
+            "liveSummary": {"runningCount": 0, "recentCount": 0, "liveEffectiveTps": None},
+            "liveSessions": [],
+            "quotas": [],
+            "activeBlock": None,
+            "blocks": [],
+            "heatmap": heatmap,
+            "trends": [],
+            "byModel": [],
+            "byAgent": [],
+            "byWorkspace": [],
+            "logs": {"total": 0, "limit": 50, "offset": 0, "items": []},
+            "filterOptions": {
+                "agents": [
+                    {"id": "antigravity", "label": "Antigravity"},
+                    {"id": "claude", "label": "Claude Code"},
+                    {"id": "codex", "label": "Codex"},
+                    {"id": "pi", "label": "Pi"},
+                ],
+                "models": [],
+                "workspaces": [],
+            },
+        }
+
+    trends = [
+        {
+            "bucket": (today - timedelta(days=6 - i)).isoformat(),
+            "label": (today - timedelta(days=6 - i)).isoformat()[5:],
+            "requests": 45 + i * 11,
+            "inputTokens": 420_000 + i * 80_000,
+            "outputTokens": 110_000 + i * 19_000,
+            "cacheReadTokens": 4_200_000 + i * 710_000,
+            "cacheWriteTokens": 42_000,
+            "totalTokens": 4_772_000 + i * 809_000,
+            "costUsd": round(3.85 + i * 0.72, 4),
+            "byAgent": {
+                "antigravity": {"tokens": 2_400_000 + i * 420_000, "costUsd": round(1.95 + i * 0.35, 4), "requests": 24 + i * 5},
+                "claude": {"tokens": 1_250_000 + i * 210_000, "costUsd": round(1.12 + i * 0.22, 4), "requests": 11 + i * 3},
+                "codex": {"tokens": 922_000 + i * 150_000, "costUsd": round(0.68 + i * 0.13, 4), "requests": 8 + i * 2},
+                "pi": {"tokens": 200_000 + i * 29_000, "costUsd": round(0.10 + i * 0.02, 4), "requests": 2 + i},
+            },
+        }
+        for i in range(7)
+    ]
+    return {
+        "ok": True,
+        "mockState": state_key,
+        "scannedAt": "2026-12-25T17:10:00Z",
+        "cacheStats": {"scanMs": 14.2, "filesTotal": 18, "filesReparsed": 0, "totalEvents": 546},
+        "range": rk,
+        "startDate": (today - timedelta(days=6)).isoformat(),
+        "endDate": today.isoformat(),
+        "granularity": "hour" if rk in ("today", "24h") else "day",
+        "currency": "USD",
+        "exchangeRates": {"USD": 1.0, "CNY": 7.25, "EUR": 0.92, "JPY": 152.0},
+        "pricingCatalog": [
+            {"model": "gemini-4-neon-high", "input": 1.25, "output": 10.0, "cacheRead": 0.3125, "cacheWrite": 0.0, "matchKind": "exact", "isCustom": False},
+            {"model": "claude-opus-5-5", "input": 5.0, "output": 25.0, "cacheRead": 0.5, "cacheWrite": 6.25, "matchKind": "exact", "isCustom": False},
+            {"model": "gpt-6.3-astra", "input": 2.5, "output": 15.0, "cacheRead": 0.25, "cacheWrite": 0.0, "matchKind": "exact", "isCustom": False},
+        ],
+        "summary": {
+            "totalCostUsd": 42.07,
+            "totalRequests": 546,
+            "inputTokens": 4_620_000,
+            "outputTokens": 1_169_000,
+            "cacheReadTokens": 44_310_000,
+            "cacheWriteTokens": 294_000,
+            "reasoningTokens": 182_000,
+            "totalTokens": 50_393_000,
+            "cacheHitRate": 90.02,
+            "activeSessions": 24,
+            "activeDays": 7,
+            "avgCostPerDayUsd": 6.01,
+            "avgTokensPerRequest": 92_295,
+            "todayCostUsd": 8.17,
+            "todayTokens": 9_626_000,
+            "todayRequests": 111,
+            "avgEffectiveTps": 61.4,
+            "timedRequests": 412,
+        },
+        "liveSummary": {"runningCount": 2, "recentCount": 2, "liveEffectiveTps": 68.2},
+        "liveSessions": [
+            {
+                "sessionId": "sess-repo-main-001",
+                "agent": "antigravity",
+                "agentLabel": "Antigravity",
+                "model": "gemini-4-neon-high",
+                "workspaceId": "agent-lens",
+                "workspaceLabel": "agent-lens",
+                "title": "Build usage dashboard and live tok/s monitor",
+                "status": "running",
+                "phase": "tool_use",
+                "lastActivityIso": "2026-12-25T17:09:56Z",
+                "ageSeconds": 4,
+                "requests": 38,
+                "totalTokens": 5_420_000,
+                "outputTokens": 42_600,
+                "costUsd": 4.28,
+                "recentTps": 76.4,
+            },
+            {
+                "sessionId": "codex:sess-mock-002",
+                "agent": "codex",
+                "agentLabel": "Codex",
+                "model": "gpt-6.3-astra",
+                "workspaceId": "api-service",
+                "workspaceLabel": "api-service",
+                "title": "Verify strict local origin checks on bounty routes",
+                "status": "running",
+                "phase": "reasoning",
+                "lastActivityIso": "2026-12-25T17:09:49Z",
+                "ageSeconds": 11,
+                "requests": 19,
+                "totalTokens": 2_180_000,
+                "outputTokens": 18_400,
+                "costUsd": 1.62,
+                "recentTps": 60.0,
+            },
+        ],
+        "quotas": [
+            {
+                "id": "codex-primary",
+                "agent": "codex",
+                "agentLabel": "Codex",
+                "windowLabel": "7d",
+                "windowMinutes": 10080,
+                "usedPercent": 41.0,
+                "remainingPercent": 59.0,
+                "resetsAtIso": "2026-12-28T07:30:00Z",
+                "resetsInSeconds": 224400,
+                "observedAtIso": "2026-12-25T17:05:00Z",
+                "stale": False,
+                "available": True,
+            }
+        ],
+        "activeBlock": {
+            "id": "block-mock-active",
+            "startIso": "2026-12-25T15:00:00Z",
+            "endIso": "2026-12-25T20:00:00Z",
+            "isActive": True,
+            "remainingMinutes": 170,
+            "progressPct": 43.3,
+            "requests": 64,
+            "inputTokens": 480_000,
+            "outputTokens": 118_000,
+            "cacheReadTokens": 5_100_000,
+            "cacheWriteTokens": 32_000,
+            "totalTokens": 5_730_000,
+            "cacheHitRate": 90.88,
+            "costUsd": 4.92,
+            "burnRateTokensPerHour": 2_644_615,
+            "burnRateCostPerHour": 2.27,
+            "models": ["gemini-4-neon-high", "claude-opus-5-5", "gpt-6.3-astra"],
+            "agents": ["antigravity", "claude", "codex"],
+        },
+        "blocks": [
+            {
+                "id": "block-mock-active",
+                "startIso": "2026-12-25T15:00:00Z",
+                "endIso": "2026-12-25T20:00:00Z",
+                "isActive": True,
+                "remainingMinutes": 170,
+                "progressPct": 43.3,
+                "requests": 64,
+                "inputTokens": 480_000,
+                "outputTokens": 118_000,
+                "cacheReadTokens": 5_100_000,
+                "cacheWriteTokens": 32_000,
+                "totalTokens": 5_730_000,
+                "cacheHitRate": 90.88,
+                "costUsd": 4.92,
+                "burnRateTokensPerHour": 2_644_615,
+                "burnRateCostPerHour": 2.27,
+                "models": ["gemini-4-neon-high", "claude-opus-5-5", "gpt-6.3-astra"],
+                "agents": ["antigravity", "claude", "codex"],
+            }
+        ],
+        "heatmap": heatmap,
+        "trends": trends,
+        "byModel": [
+            {"model": "gemini-4-neon-high", "agent": "antigravity", "agents": ["antigravity"], "requests": 273, "inputTokens": 2_310_000, "outputTokens": 590_000, "cacheReadTokens": 22_900_000, "cacheWriteTokens": 0, "reasoningTokens": 60_000, "totalTokens": 25_800_000, "cacheHitRate": 90.84, "avgEffectiveTps": 74.2, "costUsd": 21.15, "shareCost": 50.3, "shareTokens": 51.2, "pricingMatch": "exact"},
+            {"model": "claude-opus-5-5", "agent": "claude", "agents": ["claude"], "requests": 140, "inputTokens": 1_240_000, "outputTokens": 310_000, "cacheReadTokens": 11_800_000, "cacheWriteTokens": 294_000, "reasoningTokens": 82_000, "totalTokens": 13_644_000, "cacheHitRate": 88.49, "avgEffectiveTps": 48.6, "costUsd": 12.64, "shareCost": 30.0, "shareTokens": 27.1, "pricingMatch": "exact"},
+            {"model": "gpt-6.3-astra", "agent": "codex", "agents": ["codex"], "requests": 105, "inputTokens": 870_000, "outputTokens": 225_000, "cacheReadTokens": 8_210_000, "cacheWriteTokens": 0, "reasoningTokens": 40_000, "totalTokens": 9_305_000, "cacheHitRate": 90.42, "avgEffectiveTps": 56.1, "costUsd": 7.12, "shareCost": 16.9, "shareTokens": 18.5, "pricingMatch": "exact"},
+        ],
+        "byAgent": [
+            {"agent": "antigravity", "label": "Antigravity", "requests": 273, "sessions": 12, "inputTokens": 2_310_000, "outputTokens": 590_000, "cacheReadTokens": 22_900_000, "cacheWriteTokens": 0, "reasoningTokens": 60_000, "totalTokens": 25_800_000, "cacheHitRate": 90.84, "avgEffectiveTps": 74.2, "costUsd": 21.15, "shareCost": 50.3, "shareTokens": 51.2, "topModel": "gemini-4-neon-high"},
+            {"agent": "claude", "label": "Claude Code", "requests": 140, "sessions": 6, "inputTokens": 1_240_000, "outputTokens": 310_000, "cacheReadTokens": 11_800_000, "cacheWriteTokens": 294_000, "reasoningTokens": 82_000, "totalTokens": 13_644_000, "cacheHitRate": 88.49, "avgEffectiveTps": 48.6, "costUsd": 12.64, "shareCost": 30.0, "shareTokens": 27.1, "topModel": "claude-opus-5-5"},
+            {"agent": "codex", "label": "Codex", "requests": 105, "sessions": 4, "inputTokens": 870_000, "outputTokens": 225_000, "cacheReadTokens": 8_210_000, "cacheWriteTokens": 0, "reasoningTokens": 40_000, "totalTokens": 9_305_000, "cacheHitRate": 90.42, "avgEffectiveTps": 56.1, "costUsd": 7.12, "shareCost": 16.9, "shareTokens": 18.5, "topModel": "gpt-6.3-astra"},
+            {"agent": "pi", "label": "Pi", "requests": 28, "sessions": 2, "inputTokens": 200_000, "outputTokens": 44_000, "cacheReadTokens": 1_400_000, "cacheWriteTokens": 0, "reasoningTokens": 0, "totalTokens": 1_644_000, "cacheHitRate": 87.5, "avgEffectiveTps": 44.0, "costUsd": 1.16, "shareCost": 2.8, "shareTokens": 3.2, "topModel": "gemini-4-neon"},
+        ],
+        "byWorkspace": [
+            {"workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "requests": 392, "sessions": 16, "totalTokens": 36_800_000, "costUsd": 31.4, "shareCost": 74.6, "topAgent": "antigravity", "topModel": "gemini-4-neon-high"},
+            {"workspaceId": "api-service", "workspaceLabel": "api-service", "requests": 154, "sessions": 8, "totalTokens": 13_593_000, "costUsd": 10.67, "shareCost": 25.4, "topAgent": "claude", "topModel": "claude-opus-5-5"},
+        ],
+        "logs": {
+            "total": 2,
+            "limit": 50,
+            "offset": 0,
+            "items": [
+                {"id": 101, "tsIso": "2026-12-25T17:04:12Z", "tsMs": 1798218252000, "agent": "antigravity", "agentLabel": "Antigravity", "model": "gemini-4-neon-high", "sessionId": "sess-repo-main-001", "workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "inputTokens": 12_400, "outputTokens": 2_180, "cacheReadTokens": 118_500, "cacheWriteTokens": 0, "reasoningTokens": 620, "durationMs": 28400, "effectiveTps": 76.8, "totalTokens": 133_080, "cacheHitRate": 90.53, "costUsd": 0.0743, "sourceKind": "planner_response", "pricingMatch": "exact"},
+                {"id": 102, "tsIso": "2026-12-25T16:58:40Z", "tsMs": 1798217920000, "agent": "codex", "agentLabel": "Codex", "model": "gpt-6.3-astra", "sessionId": "codex:sess-mock-002", "workspaceId": "agent-lens", "workspaceLabel": "agent-lens", "inputTokens": 8_200, "outputTokens": 1_420, "cacheReadTokens": 64_000, "cacheWriteTokens": 0, "reasoningTokens": 410, "durationMs": 23600, "effectiveTps": 60.2, "totalTokens": 73_620, "cacheHitRate": 88.64, "costUsd": 0.0578, "sourceKind": "token_count", "pricingMatch": "exact"},
+            ],
+        },
+        "filterOptions": {
+            "agents": [
+                {"id": "antigravity", "label": "Antigravity"},
+                {"id": "claude", "label": "Claude Code"},
+                {"id": "codex", "label": "Codex"},
+                {"id": "pi", "label": "Pi"},
+            ],
+            "models": ["claude-opus-5-5", "gemini-4-neon-high", "gpt-6.3-astra"],
+            "workspaces": [
+                {"id": "agent-lens", "label": "agent-lens"},
+                {"id": "api-service", "label": "api-service"},
+            ],
+        },
+    }
+
+
+def get_mock_usage_day_payload(
+    start_date: str,
+    end_date: str = "",
+    mock_state: Optional[str] = None,
+) -> Dict[str, Any]:
+    state_key = _validate_mock_state(mock_state)
+    end_clean = end_date or start_date
+    single = end_clean == start_date
+    if state_key == "empty":
+        return {
+            "ok": True,
+            "startDate": start_date,
+            "endDate": end_clean,
+            "granularity": "hour" if single else "day",
+            "summary": {"totalCostUsd": 0.0, "totalRequests": 0, "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0, "totalTokens": 0, "cacheHitRate": 0.0, "activeSessions": 0, "activeDays": 0, "avgCostPerDayUsd": 0.0, "avgTokensPerRequest": 0},
+            "trends": [],
+            "topModels": [],
+            "byAgent": [],
+        }
+    trends = [
+        {
+            "bucket": f"{start_date} {h:02d}:00",
+            "label": f"{h:02d}:00",
+            "requests": 0 if h < 9 or h > 21 else 4 + (h % 5) * 3,
+            "inputTokens": 0 if h < 9 or h > 21 else 45_000 + (h % 4) * 12_000,
+            "outputTokens": 0 if h < 9 or h > 21 else 11_000 + (h % 3) * 3_000,
+            "cacheReadTokens": 0 if h < 9 or h > 21 else 420_000 + (h % 5) * 90_000,
+            "cacheWriteTokens": 0,
+            "totalTokens": 0 if h < 9 or h > 21 else 476_000 + (h % 5) * 105_000,
+            "costUsd": 0.0 if h < 9 or h > 21 else round(0.32 + (h % 5) * 0.14, 4),
+            "byAgent": {
+                "antigravity": {"tokens": 0 if h < 9 or h > 21 else 280_000, "costUsd": 0.2, "requests": 3},
+                "claude": {"tokens": 0 if h < 9 or h > 21 else 120_000, "costUsd": 0.12, "requests": 2},
+                "codex": {"tokens": 0 if h < 9 or h > 21 else 76_000, "costUsd": 0.08, "requests": 1},
+                "pi": {"tokens": 0, "costUsd": 0.0, "requests": 0},
+            },
+        }
+        for h in range(24)
+    ]
+    return {
+        "ok": True,
+        "startDate": start_date,
+        "endDate": end_clean,
+        "granularity": "hour" if single else "day",
+        "summary": {
+            "totalCostUsd": 8.17,
+            "totalRequests": 111,
+            "inputTokens": 890_000,
+            "outputTokens": 215_000,
+            "cacheReadTokens": 8_480_000,
+            "cacheWriteTokens": 41_000,
+            "reasoningTokens": 38_000,
+            "totalTokens": 9_626_000,
+            "cacheHitRate": 90.11,
+            "activeSessions": 6,
+            "activeDays": 1,
+            "avgCostPerDayUsd": 8.17,
+            "avgTokensPerRequest": 86_721,
+        },
+        "trends": trends,
+        "topModels": [
+            {"model": "gemini-4-neon-high", "agent": "antigravity", "agents": ["antigravity"], "requests": 62, "inputTokens": 480_000, "outputTokens": 120_000, "cacheReadTokens": 4_900_000, "cacheWriteTokens": 0, "reasoningTokens": 18_000, "totalTokens": 5_500_000, "cacheHitRate": 91.08, "costUsd": 4.35, "shareCost": 53.2, "shareTokens": 57.1, "pricingMatch": "exact"},
+        ],
+        "byAgent": [
+            {"agent": "antigravity", "label": "Antigravity", "requests": 62, "sessions": 3, "inputTokens": 480_000, "outputTokens": 120_000, "cacheReadTokens": 4_900_000, "cacheWriteTokens": 0, "reasoningTokens": 18_000, "totalTokens": 5_500_000, "cacheHitRate": 91.08, "costUsd": 4.35, "shareCost": 53.2, "shareTokens": 57.1, "topModel": "gemini-4-neon-high"},
+        ],
+    }
+
+
+def get_mock_usage_summary_payload(mock_state: Optional[str] = None) -> Dict[str, Any]:
+    dash = get_mock_usage_payload(mock_state, range_key="7d")
+    return {
+        "ok": True,
+        "mockState": dash.get("mockState"),
+        "scannedAt": dash["scannedAt"],
+        "cacheStats": dash["cacheStats"],
+        "currency": dash["currency"],
+        "exchangeRates": dash["exchangeRates"],
+        "today": dash["summary"],
+        "last7d": dash["summary"],
+        "last30d": dash["summary"],
+        "liveSummary": dash["liveSummary"],
+        "liveSessions": dash["liveSessions"],
+        "quotas": dash["quotas"],
+        "activeBlock": dash["activeBlock"],
+        "recentBlocksCount": len(dash["blocks"]),
+        "daily7": [
+            {"date": t["bucket"], "label": t["label"], "tokens": t["totalTokens"], "costUsd": t["costUsd"], "requests": t["requests"]}
+            for t in dash["trends"]
+        ],
+        "byAgentToday": dash["byAgent"],
+        "byAgent7d": dash["byAgent"],
+        "byAgent30d": dash["byAgent"],
+        "topModelsToday": dash["byModel"][:5],
+        "topModels7d": dash["byModel"][:5],
+        "topModels30d": dash["byModel"][:5],
     }

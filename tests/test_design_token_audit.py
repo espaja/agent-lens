@@ -209,8 +209,9 @@ class DesignTokenAuditTests(unittest.TestCase):
         self.assertEqual(missing, [], f"Missing required :root tokens in tokens.css: {missing}")
 
     def test_all_css_var_references_resolve_in_web_src(self) -> None:
+        decl_re = re.compile(r"(--[\w-]+)\s*:")
         tokens_text = _strip_css_comments(TOKENS_CSS.read_text(encoding="utf-8"))
-        defined_tokens = set(re.findall(r"(--[\w-]+)\s*:", tokens_text))
+        defined_tokens = set(decl_re.findall(tokens_text))
         var_ref_re = re.compile(r"var\(\s*(--[\w-]+)")
         violations: List[str] = []
 
@@ -218,13 +219,15 @@ class DesignTokenAuditTests(unittest.TestCase):
             if src_file.suffix not in {".css", ".ts", ".tsx"}:
                 continue
             text = src_file.read_text(encoding="utf-8")
+            allowed_tokens = defined_tokens
             if src_file.suffix == ".css":
                 text = _strip_css_comments(text)
+                allowed_tokens = defined_tokens | set(decl_re.findall(text))
             rel_path = src_file.relative_to(REPO_ROOT)
             for lineno, line in enumerate(text.splitlines(), start=1):
                 for match in var_ref_re.finditer(line):
                     token_name = match.group(1)
-                    if token_name not in defined_tokens:
+                    if token_name not in allowed_tokens:
                         violations.append(f"{rel_path}:{lineno}: undefined {token_name}")
 
         self.assertEqual(
@@ -366,6 +369,31 @@ class DesignTokenAuditTests(unittest.TestCase):
             tactile_css,
             r"\.tp-topology-shell\s+\.ws-action-bar-anchor\.tp-ws-action-tray\s+\.ws-action-bar\s*\{[^}]*background\s*:\s*var\(--tp-module\)",
         )
+
+    def test_no_undefined_css_custom_properties_in_styles_or_tsx(self) -> None:
+        decl_re = re.compile(r"(--[\w-]+)\s*:")
+        ref_re = re.compile(r"var\(\s*(--[\w-]+)\s*(?:,|\))")
+        tokens_text = _strip_css_comments(TOKENS_CSS.read_text(encoding="utf-8"))
+        global_tokens = set(decl_re.findall(tokens_text))
+
+        violations: List[str] = []
+        for css_path in self._non_token_stylesheets():
+            text = _strip_css_comments(css_path.read_text(encoding="utf-8"))
+            local_tokens = set(decl_re.findall(text))
+            allowed = global_tokens | local_tokens
+            for var_name in sorted(set(ref_re.findall(text))):
+                if var_name not in allowed:
+                    violations.append(f"{css_path.name}: undefined CSS variable {var_name}")
+
+        src_root = REPO_ROOT / "web" / "src"
+        for tsx_path in sorted(src_root.rglob("*.tsx")):
+            text = tsx_path.read_text(encoding="utf-8")
+            for var_name in sorted(set(ref_re.findall(text))):
+                if var_name not in global_tokens:
+                    rel = tsx_path.relative_to(REPO_ROOT).as_posix()
+                    violations.append(f"{rel}: undefined CSS variable {var_name}")
+
+        self.assertEqual(violations, [], "Found undefined CSS custom properties:\n" + "\n".join(violations))
 
 
 if __name__ == "__main__":

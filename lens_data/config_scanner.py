@@ -23,6 +23,7 @@ from .schema import (
     parse_skill_desc,
     read_excerpt,
     safe_load_json,
+    scrub_sensitive_text,
     slugify_id,
     to_file_url,
     uri_to_path,
@@ -31,7 +32,7 @@ from .settings import DEFAULT_SETTINGS, LensSettings, load_settings
 
 _LOG = logging.getLogger(__name__)
 ARCHIVED_DIR_NAMES = frozenset(name.lower() for name in DEFAULT_SETTINGS["workspaces"]["archivedDirNames"])
-_WORKSPACE_MARKERS = (".git", "AGENTS.md", "GEMINI.md", ".agents")
+_WORKSPACE_MARKERS = (".git", "AGENTS.md", "GEMINI.md", "CLAUDE.md", ".agents")
 DEFAULT_RULES_TOKEN_BUDGET = 20000
 DEFAULT_OTHER_TOKEN_BUDGET = 20000
 _REGEX_META_RE = re.compile(r"[.*+?^$()\[\]{}|\\]")
@@ -74,90 +75,87 @@ def _stats_still_match(expected: Tuple[Tuple[str, int, int], ...]) -> bool:
     return True
 
 
-def _extract_hook_command(entry: Any) -> str:
-    if isinstance(entry, str):
-        return entry.strip()
-    if isinstance(entry, dict):
-        if isinstance(cmd := (entry.get("command") or entry.get("cmd") or entry.get("script")), str) and cmd.strip():
-            return cmd.strip()
-        if (nested := entry.get("hooks")) is not None:
-            return _extract_hook_command(nested)
-    if isinstance(entry, list):
-        for sub in entry:
-            if (found := _extract_hook_command(sub)):
-                return found
-    return ""
+def direct_config_path(path: pathlib.Path, root: pathlib.Path) -> bool:
+    """Allow aliases above the root (e.g. macOS /var), never links inside it."""
+    try:
+        return path.resolve() == root.resolve() / path.relative_to(root)
+    except (ValueError, RuntimeError, OSError):
+        return False
 
 
-def _ascii_hook_summary(text: str, fallback: str) -> str:
-    for cand in (text, fallback, "hook"):
-        if (cleaned := re.sub(r"\s+", " ", cand.encode("ascii", "ignore").decode("ascii")).strip()[:120]):
-            return cleaned
-    return "hook"
+def hook_files(home: pathlib.Path, gemini: pathlib.Path, workspace: Optional[pathlib.Path] = None):
+    if workspace is None:
+        yield gemini / "config/config.json", "antigravity"
+        yield gemini / "settings.json", "gemini"
+    else:
+        yield workspace / ".gemini/settings.json", "gemini"
+    base = workspace or home
+    yield base / ".claude/settings.json", "claude"
+    yield base / ".claude/settings.local.json", "claude"
+    yield base / ".codex/hooks.json", "codex"
+    yield base / ".agents/hooks.json", "antigravity"
+
+
+def hook_entries(data: Dict[str, Any], native: bool):
+    """Yield each command's exact JSON path, including repeated matchers and nested lists."""
+    def walk(entry, path, event, name, matcher):
+        if isinstance(entry, list):
+            for i, value in enumerate(entry):
+                yield from walk(value, path + [i], event, name, matcher)
+        elif isinstance(entry, dict):
+            if entry.get("enabled") is False or entry.get("disabled") is True:
+                return
+            event = str(entry.get("event") or entry.get("eventName") or event)
+            name = str(entry.get("name") or name or event)
+            matcher = str(entry.get("matcher") or matcher)
+            if "hooks" in entry:
+                yield from walk(entry["hooks"], path + ["hooks"], event, name, matcher)
+            else:
+                for field in ("command", "cmd", "script"):
+                    if isinstance(entry.get(field), str) and entry[field].strip():
+                        yield path + [field], name, event, matcher, entry[field]
+                        return
+                if entry.get("type"):
+                    yield path, name, event, matcher, ""
+        elif isinstance(entry, str) and entry.strip():
+            yield path, name, event, matcher, entry
+
+    if not isinstance(data, dict):
+        return
+    if native:
+        for group, events in data.items():
+            if not isinstance(events, dict) or events.get("enabled") is False or events.get("disabled") is True:
+                continue
+            for event, entries in events.items():
+                if isinstance(entries, (list, dict)):
+                    yield from walk(entries, [group, event], event, f"{group}:{event}", "")
+    else:
+        hooks = data.get("hooks")
+        if isinstance(hooks, dict):
+            for event, entries in hooks.items():
+                yield from walk(entries, ["hooks", event], event, event, "")
+        elif isinstance(hooks, list):
+            yield from walk(hooks, ["hooks"], "", "", "")
 
 
 def scan_configured_hooks(home_dir: pathlib.Path, gemini_dir: pathlib.Path, ws_path: Optional[pathlib.Path] = None) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
-    seen: Set[Tuple[str, str]] = set()
-
-    def _add_hook(name: str, ev_str: str, scope_label: str, cfg_path: pathlib.Path, entry: Any, matcher: str = "") -> None:
-        key = (name.lower(), scope_label)
-        if key in seen:
-            return
-        seen.add(key)
-        full_cmd = _extract_hook_command(entry) or ev_str or name
-        summary_src = f"{matcher}: {full_cmd}" if (matcher and matcher not in full_cmd) else full_cmd
-        rec: Dict[str, Any] = {
-            "name": name, "eventName": ev_str or name, "scopeLabel": scope_label,
-            "filePath": str(cfg_path), "commandSummary": _ascii_hook_summary(summary_src, ev_str or name), "command": full_cmd,
-        }
-        if matcher:
-            rec["matcher"] = matcher
-        out.append(rec)
-
-    sources: List[Tuple[pathlib.Path, str]] = [(gemini_dir / "config" / "config.json", "Global"), (home_dir / ".claude" / "settings.json", "Global")]
-    if ws_path is not None:
-        sources.extend([(ws_path / ".gemini" / "settings.json", "Workspace"), (ws_path / ".claude" / "settings.json", "Workspace")])
-    for cfg_path, scope in sources:
-        if not (raw_hooks := (safe_load_json(cfg_path) or {}).get("hooks")):
-            continue
-        if isinstance(raw_hooks, dict):
-            for ev, val in sorted(raw_hooks.items(), key=lambda kv: str(kv[0])):
-                if not (ev_s := str(ev or "").strip()) or val is None:
-                    continue
-                for entry in (val if isinstance(val, list) else [val]):
-                    if entry:
-                        cname = str(entry.get("name") or "").strip() if isinstance(entry, dict) else ""
-                        matcher = str(entry.get("matcher") or "").strip() if isinstance(entry, dict) else ""
-                        _add_hook(cname or ev_s, ev_s, scope, cfg_path, entry, matcher)
-        elif isinstance(raw_hooks, list):
-            for idx, entry in enumerate(raw_hooks):
-                if not entry:
-                    continue
-                ev_s = str(entry.get("event") or entry.get("eventName") or "").strip() if isinstance(entry, dict) else ""
-                name = str(entry.get("name") or ev_s or f"hook-{idx + 1}").strip() if isinstance(entry, dict) else f"hook-{idx + 1}"
-                matcher = str(entry.get("matcher") or "").strip() if isinstance(entry, dict) else ""
-                _add_hook(name, ev_s, scope, cfg_path, entry, matcher)
-
-    g_native = home_dir / ".agents" / "hooks.json"
-    native_sources: List[Tuple[pathlib.Path, str]] = [(g_native, "Global")]
-    if ws_path is not None and os.path.realpath(str(ws_nh := ws_path / ".agents" / "hooks.json")) != os.path.realpath(str(g_native)):
-        native_sources.append((ws_nh, "Workspace"))
-    meta_keys = {"enabled", "disabled", "description", "name", "version"}
-    for cfg_path, scope in native_sources:
-        if not (data := safe_load_json(cfg_path)):
-            continue
-        for grp, gval in sorted(data.items(), key=lambda kv: str(kv[0])):
-            if not (grp_s := str(grp or "").strip()) or not isinstance(gval, dict) or gval.get("enabled") is False:
+    out = []
+    seen = set()
+    for root in ([None, ws_path] if ws_path else [None]):
+        for path, agent in hook_files(home_dir, gemini_dir, root):
+            if not path.is_file() or (real := os.path.realpath(path)) in seen:
                 continue
-            for ev, val in sorted(gval.items(), key=lambda kv: str(kv[0])):
-                if not (ev_s := str(ev or "").strip()) or ev_s.lower() in meta_keys or not isinstance(val, (list, dict)):
-                    continue
-                for entry in (val if isinstance(val, list) else [val]):
-                    if entry:
-                        cname = str(entry.get("name") or "").strip() if isinstance(entry, dict) else ""
-                        matcher = str(entry.get("matcher") or "").strip() if isinstance(entry, dict) else ""
-                        _add_hook(cname or f"{grp_s}:{ev_s}", ev_s, scope, cfg_path, entry, matcher)
+            seen.add(real)
+            data = safe_load_json(path)
+            for location, name, event, matcher, command in hook_entries(data, path.parent.name == ".agents"):
+                text = scrub_sensitive_text(command)
+                editable = bool(command and text == command and os.access(path, os.W_OK) and direct_config_path(path, root or home_dir))
+                out.append({
+                    "name": name or event, "eventName": event, "scopeLabel": "Workspace" if root else "Global",
+                    "agent": agent, "filePath": str(path), "commandSummary": " ".join(text.split())[:120],
+                    "command": text, "location": location, "readOnly": not editable,
+                    **({"matcher": matcher} if matcher else {}),
+                })
     return out
 
 
@@ -476,7 +474,7 @@ def _scan_workspace_mounts(wpath: pathlib.Path, rel_path: str, home_dir: pathlib
             "description": desc, "excerpt": read_excerpt(fp, 16), "fileUrl": to_file_url(fp), "origin": r_orig, "originLabel": r_lbl,
         })
 
-    for fn, desc in (("AGENTS.md", "Workspace engineering and collaboration rules auto-loaded on entry"), ("GEMINI.md", "Workspace Gemini instructions auto-loaded on entry")):
+    for fn, desc in (("CLAUDE.md", "Workspace Claude instructions"), ("AGENTS.md", "Workspace engineering and collaboration rules auto-loaded on entry"), ("GEMINI.md", "Workspace Gemini instructions auto-loaded on entry")):
         _add_rule(wpath / fn, fn, f"{rel_path}/{fn}" if rel_path else fn, desc)
     try:
         if (rdir := wpath / ".agents" / "rules").is_dir():
@@ -673,7 +671,7 @@ def scan_workspaces(home_dir: pathlib.Path, code_root: pathlib.Path, gemini_dir:
             watched.append(str(pathlib.Path(*pre)))
     for ws in workspaces:
         wp = pathlib.Path(ws["fullPath"])
-        watched.extend([str(wp.parent), str(wp), *(str(wp / s) for s in ("AGENTS.md", "GEMINI.md", ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".git", ".git/HEAD"))])
+        watched.extend([str(wp.parent), str(wp), *(str(wp / s) for s in ("AGENTS.md", "GEMINI.md", "CLAUDE.md", ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".git", ".git/HEAD"))])
         watched.extend(str(m["fullPath"]) for m in ws.get("mounts", []) if m.get("fullPath"))
 
     ws_sig = _stat_sig_tuple(list(dict.fromkeys(watched)))
