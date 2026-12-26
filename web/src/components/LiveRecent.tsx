@@ -17,6 +17,10 @@ export function LiveRecent({
   const [error, setError] = useState(false);
   const [reading, setReading] = useState(false);
   useEffect(() => {
+    void import("./ReadingStory");
+    void import("./ReadingSurface");
+  }, []);
+  useEffect(() => {
     setReading(true);
     onBusy(true);
     const controller = new AbortController();

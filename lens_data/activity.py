@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import re
 import sqlite3
 import threading
@@ -10,6 +11,7 @@ import time
 from collections import Counter
 from functools import lru_cache
 
+from .parse_cache import cache_get, cache_put, file_stat_sig, is_path_under_home
 from .schema import parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
 
 _RECENT_SESSIONS_TTL = 1.5
@@ -237,8 +239,19 @@ class Trace:
         }
 
 
-@lru_cache(maxsize=180)
+@lru_cache(maxsize=256)
 def _tail(path, size, mtime_ns):
+    sig = file_stat_sig(path)
+    use_disk = bool(
+        sig is not None
+        and sig[4] == size
+        and sig[3] == mtime_ns
+        and is_path_under_home(path)
+    )
+    if use_disk and sig is not None:
+        cached = cache_get(pathlib.Path.home(), "act_trace", "v1", sig[0], sig)
+        if isinstance(cached, dict) and "state" in cached and "events" in cached:
+            return cached
     trace = Trace()
     with path.open("rb") as stream:
         if size > WINDOW:
@@ -255,7 +268,10 @@ def _tail(path, size, mtime_ns):
             partial = True
         finally:
             trace.start += len(line)
-    return trace.project(partial)
+    proj = trace.project(partial)
+    if use_disk and sig is not None:
+        cache_put(pathlib.Path.home(), "act_trace", "v1", sig[0], sig, proj)
+    return proj
 
 
 def recent_trace(path):

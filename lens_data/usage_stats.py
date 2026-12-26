@@ -24,11 +24,15 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .parse_cache import cache_get, cache_put, is_path_under_home
 from .runtime_paths import resolve_agent_lens_home
 from .schema import display_path, now_scanned_at, parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
 
 _LOG = logging.getLogger(__name__)
 _USAGE_LOCK = threading.Lock()
+_USAGE_QUERY_CACHE_LOCK = threading.Lock()
+_USAGE_QUERY_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Optional[Tuple[Any, ...]], ...], Dict[str, Any]]] = {}
+_MAX_USAGE_QUERY_CACHE = 64
 
 USAGE_SCHEMA_REV = 2
 FIVE_HOURS_MS = 5 * 3600 * 1000
@@ -276,6 +280,8 @@ def save_pricing_config(
                 path.unlink()
         except OSError as exc:
             _LOG.debug("Could not delete pricing config %s: %s", path, exc)
+        with _USAGE_QUERY_CACHE_LOCK:
+            _USAGE_QUERY_CACHE.clear()
         return load_pricing_config(home_dir)
 
     current = load_pricing_config(home_dir)
@@ -347,6 +353,8 @@ def save_pricing_config(
         except OSError as exc:
             _LOG.debug("Cleanup failed for temp pricing file %s: %s", tmp_name, exc)
         raise
+    with _USAGE_QUERY_CACHE_LOCK:
+        _USAGE_QUERY_CACHE.clear()
     return out
 
 
@@ -493,40 +501,94 @@ def _open_cache_db(agent_lens_home: Optional[pathlib.Path] = None) -> sqlite3.Co
     return conn
 
 
+_PI_SKIP_DIRS = frozenset({"node_modules", ".git", "npm", "agent-browser", "web-search-cache", "bin"})
+
+
+def _scandir_jsonl(root: pathlib.Path, *, skip_dirs: frozenset[str] = frozenset()) -> List[pathlib.Path]:
+    root_str = str(root)
+    if not os.path.isdir(root_str):
+        return []
+    out: List[pathlib.Path] = []
+    stack = [root_str]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not skip_dirs or entry.name not in skip_dirs:
+                                stack.append(entry.path)
+                        elif entry.name.endswith(".jsonl") and (
+                            entry.is_file(follow_symlinks=False)
+                            or (entry.is_symlink() and entry.is_file(follow_symlinks=True))
+                        ):
+                            out.append(pathlib.Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
+def _sqlite_db_stat_sig(db_path: pathlib.Path) -> Optional[Tuple[Any, ...]]:
+    try:
+        real = os.path.realpath(str(db_path))
+        st = os.stat(real)
+    except OSError:
+        return None
+    wal_sig: Optional[Tuple[int, int, int]] = None
+    try:
+        wst = os.stat(real + "-wal")
+        wal_sig = (int(wst.st_ino), int(wst.st_mtime_ns), int(wst.st_size))
+    except OSError:
+        wal_sig = None
+    return (real, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig)
+
+
+def _optional_file_stat_sig(path: pathlib.Path) -> Optional[Tuple[str, int, int, int]]:
+    try:
+        real = os.path.realpath(str(path))
+        st = os.stat(real)
+        return (real, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _ag_summaries_stat_sigs(home_dir: pathlib.Path) -> Tuple[Optional[Tuple[Any, ...]], ...]:
+    return tuple(
+        _sqlite_db_stat_sig(home_dir / ".gemini" / sub / "conversation_summaries.db")
+        for sub in ("antigravity", "antigravity-cli", "antigravity-ide")
+    )
+
+
 def _discover_agent_log_files(home_dir: pathlib.Path) -> List[Tuple[str, pathlib.Path]]:
     found: List[Tuple[str, pathlib.Path]] = []
     claude_root = home_dir / ".claude" / "projects"
-    if claude_root.is_dir():
-        try:
-            for p in claude_root.rglob("*.jsonl"):
-                if p.is_file():
-                    found.append(("claude", p))
-        except OSError as exc:
-            _LOG.debug("Claude log discovery error: %s", exc)
+    for p in _scandir_jsonl(claude_root):
+        found.append(("claude", p))
     codex_root = home_dir / ".codex" / "sessions"
-    if codex_root.is_dir():
-        try:
-            for p in codex_root.rglob("*.jsonl"):
-                if p.is_file():
-                    found.append(("codex", p))
-        except OSError as exc:
-            _LOG.debug("Codex log discovery error: %s", exc)
+    for p in _scandir_jsonl(codex_root):
+        found.append(("codex", p))
     ag_root = home_dir / ".gemini" / "antigravity" / "brain"
-    if ag_root.is_dir():
+    ag_root_str = str(ag_root)
+    if os.path.isdir(ag_root_str):
         try:
-            for p in ag_root.glob("*/.system_generated/logs/transcript.jsonl"):
-                if p.is_file():
-                    found.append(("antigravity", p))
+            with os.scandir(ag_root_str) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    cand = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                    if os.path.isfile(cand):
+                        found.append(("antigravity", pathlib.Path(cand)))
         except OSError as exc:
             _LOG.debug("Antigravity log discovery error: %s", exc)
     pi_root = home_dir / ".pi"
-    if pi_root.is_dir():
-        try:
-            for p in pi_root.rglob("*.jsonl"):
-                if p.is_file():
-                    found.append(("pi", p))
-        except OSError as exc:
-            _LOG.debug("Pi log discovery error: %s", exc)
+    for p in _scandir_jsonl(pi_root, skip_dirs=_PI_SKIP_DIRS):
+        found.append(("pi", p))
     return found
 
 
@@ -1285,12 +1347,22 @@ def sync_usage_index(
                 "pi": _parse_pi_chunk,
             }
 
+            dir_real_cache: Dict[str, str] = {}
             for agent, path in discovered:
+                p_str = str(path)
                 try:
-                    st = path.stat()
+                    st = os.stat(p_str)
                 except OSError:
                     continue
-                fkey = os.path.realpath(str(path))
+                if os.path.islink(p_str):
+                    fkey = os.path.realpath(p_str)
+                else:
+                    parent_s, base_s = os.path.split(p_str)
+                    parent_real = dir_real_cache.get(parent_s)
+                    if parent_real is None:
+                        parent_real = os.path.realpath(parent_s)
+                        dir_real_cache[parent_s] = parent_real
+                    fkey = os.path.join(parent_real, base_s)
                 seen_keys.add(fkey)
                 prev = existing.get(fkey)
                 if prev is not None and prev["mtime_ns"] == st.st_mtime_ns and prev["size_bytes"] == st.st_size:
@@ -1966,19 +2038,33 @@ def _query_raw_events(
         {where_sql}
         ORDER BY ts_ms DESC
     """
-    pricing_memo: Dict[str, Tuple[Dict[str, float], str]] = {}
+    pricing_memo: Dict[str, Tuple[float, float, float, float, str]] = {}
     out: List[Dict[str, Any]] = []
     for row in conn.execute(sql, params).fetchall():
         mdl = str(row[3])
-        if mdl not in pricing_memo:
-            pricing_memo[mdl] = resolve_model_pricing(mdl, custom_models)
-        rates, match_kind = pricing_memo[mdl]
+        cached_rate = pricing_memo.get(mdl)
+        if cached_rate is None:
+            rates, match_kind = resolve_model_pricing(mdl, custom_models)
+            cached_rate = (
+                float(rates.get("input", 0.0)),
+                float(rates.get("output", 0.0)),
+                float(rates.get("cacheRead", 0.0)),
+                float(rates.get("cacheWrite", 0.0)),
+                match_kind,
+            )
+            pricing_memo[mdl] = cached_rate
+        r_in, r_out, r_cr, r_cw, match_kind = cached_rate
         in_t, out_t, cr_t, cw_t, reas_t, dur_ms = (
             int(row[7]), int(row[8]), int(row[9]), int(row[10]), int(row[11]), int(row[12])
         )
         tot_t = in_t + out_t + cr_t + cw_t
         prov_cost = float(row[15]) if row[15] is not None else None
-        cost = compute_cost_usd(in_t, out_t, cr_t, cw_t, rates, prov_cost)
+        if prov_cost is not None and prov_cost > 0.0:
+            cost = prov_cost
+            p_match = "provider"
+        else:
+            cost = ((in_t * r_in) + (out_t * r_out) + (cr_t * r_cr) + (cw_t * r_cw)) / 1_000_000.0
+            p_match = match_kind
         out.append(
             {
                 "id": int(row[0]),
@@ -1999,9 +2085,99 @@ def _query_raw_events(
                 "provider": str(row[13]),
                 "sourceKind": str(row[14]),
                 "costUsd": cost,
-                "pricingMatch": "provider" if (prov_cost is not None and prov_cost > 0.0) else match_kind,
+                "pricingMatch": p_match,
             }
         )
+    return out
+
+
+def _query_heatmap_53w_direct(
+    conn: sqlite3.Connection,
+    *,
+    hm_start_ms: int,
+    agent: str = "",
+    model: str = "",
+    workspace: str = "",
+    custom_models: Mapping[str, Mapping[str, float]],
+    today_date: date,
+) -> List[Dict[str, Any]]:
+    """Aggregate 53-week daily heatmap directly from SQLite rows without per-event dict allocation."""
+    days_since_sun = (today_date.weekday() + 1) % 7
+    end_day = today_date
+    start_day = end_day - timedelta(days=52 * 7 + days_since_sun)
+    by_day: Dict[str, Dict[str, Any]] = {}
+    cur = start_day
+    while cur <= end_day:
+        ds = cur.isoformat()
+        by_day[ds] = {
+            "date": ds,
+            "requests": 0,
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "totalTokens": 0,
+            "costUsd": 0.0,
+            "cacheHitRate": 0.0,
+        }
+        cur += timedelta(days=1)
+
+    clauses = ["ts_ms >= ?"]
+    params: List[Any] = [hm_start_ms]
+    if agent:
+        clauses.append("agent = ?")
+        params.append(agent)
+    if model:
+        clauses.append("model = ?")
+        params.append(model)
+    if workspace:
+        clauses.append("(workspace_id = ? OR workspace_label = ?)")
+        params.extend([workspace, workspace])
+
+    sql = f"""
+        SELECT ts_ms, model, input_tokens, output_tokens, cache_read_tokens,
+               cache_write_tokens, provider_cost_usd
+        FROM usage_events
+        WHERE {' AND '.join(clauses)}
+        ORDER BY ts_ms DESC
+    """
+    pricing_memo: Dict[str, Tuple[float, float, float, float]] = {}
+    for ts_ms, mdl_raw, in_t, out_t, cr_t, cw_t, prov_raw in conn.execute(sql, params):
+        ds, _ = _ms_to_local_day_hour(int(ts_ms))
+        cell = by_day.get(ds)
+        if cell is None:
+            continue
+        mdl = str(mdl_raw)
+        rates = pricing_memo.get(mdl)
+        if rates is None:
+            r_dict, _ = resolve_model_pricing(mdl, custom_models)
+            rates = (
+                float(r_dict.get("input", 0.0)),
+                float(r_dict.get("output", 0.0)),
+                float(r_dict.get("cacheRead", 0.0)),
+                float(r_dict.get("cacheWrite", 0.0)),
+            )
+            pricing_memo[mdl] = rates
+        i_v, o_v, cr_v, cw_v = int(in_t), int(out_t), int(cr_t), int(cw_t)
+        prov_cost = float(prov_raw) if prov_raw is not None else None
+        if prov_cost is not None and prov_cost > 0.0:
+            cost = prov_cost
+        else:
+            cost = ((i_v * rates[0]) + (o_v * rates[1]) + (cr_v * rates[2]) + (cw_v * rates[3])) / 1_000_000.0
+        cell["requests"] += 1
+        cell["inputTokens"] += i_v
+        cell["outputTokens"] += o_v
+        cell["cacheReadTokens"] += cr_v
+        cell["cacheWriteTokens"] += cw_v
+        cell["totalTokens"] += i_v + o_v + cr_v + cw_v
+        cell["costUsd"] += cost
+
+    out: List[Dict[str, Any]] = []
+    for ds in sorted(by_day.keys()):
+        c = by_day[ds]
+        c["costUsd"] = round(c["costUsd"], 6)
+        c["cacheHitRate"] = compute_cache_hit_rate(c["inputTokens"], c["cacheWriteTokens"], c["cacheReadTokens"])
+        out.append(c)
     return out
 
 
@@ -2383,8 +2559,6 @@ def get_usage_dashboard(
 ) -> Dict[str, Any]:
     home = (home_dir or pathlib.Path.home()).expanduser()
     cache_stats = sync_usage_index(home, agent_lens_home=agent_lens_home, force=force_refresh)
-    pricing_cfg = load_pricing_config(home)
-    custom_models = pricing_cfg["customModels"]
 
     now_local = datetime.now().astimezone()
     now_ms = int(now_local.timestamp() * 1000)
@@ -2396,6 +2570,58 @@ def get_usage_dashboard(
     ws_f = workspace.strip()
     lim = max(1, min(200, int(limit or 50)))
     off = max(0, int(offset or 0))
+
+    db_path = resolve_agent_lens_home(agent_lens_home) / "usage_cache_v1.sqlite"
+    db_sig = _sqlite_db_stat_sig(db_path)
+    pricing_sig = _optional_file_stat_sig(_pricing_config_path(home))
+    ag_sigs = _ag_summaries_stat_sigs(home)
+    q_cache_key: Optional[Tuple[Any, ...]] = None
+    if db_sig is not None:
+        q_cache_key = (
+            "dashboard",
+            os.path.realpath(str(home)),
+            db_sig,
+            pricing_sig,
+            rk,
+            resolved_start,
+            resolved_end,
+            granularity,
+            now_local.hour if rk == "24h" else 0,
+            agent_f,
+            model_f,
+            ws_f,
+            lim,
+            off,
+        )
+        if not force_refresh:
+            with _USAGE_QUERY_CACHE_LOCK:
+                cached_entry = _USAGE_QUERY_CACHE.get(q_cache_key)
+            if cached_entry is not None:
+                cached_ag_sigs, cached = cached_entry
+                res_copy = dict(cached)
+                if cached_ag_sigs != ag_sigs:
+                    pricing_cfg_live = load_pricing_config(home)
+                    conn_live = _open_cache_db(agent_lens_home)
+                    try:
+                        live_sessions_new, live_summary_new = _build_live_sessions(
+                            conn_live, home, now_ms, pricing_cfg_live["customModels"]
+                        )
+                    finally:
+                        conn_live.close()
+                    res_copy["liveSessions"] = live_sessions_new
+                    res_copy["liveSummary"] = live_summary_new
+                    with _USAGE_QUERY_CACHE_LOCK:
+                        _USAGE_QUERY_CACHE[q_cache_key] = (ag_sigs, res_copy)
+                res_copy["scannedAt"] = now_scanned_at()
+                res_copy["cacheStats"] = {
+                    **cached["cacheStats"],
+                    **cache_stats,
+                    "filesTotal": cached["cacheStats"]["filesTotal"],
+                }
+                return res_copy
+
+    pricing_cfg = load_pricing_config(home)
+    custom_models = pricing_cfg["customModels"]
 
     conn = _open_cache_db(agent_lens_home)
     try:
@@ -2417,12 +2643,38 @@ def get_usage_dashboard(
             tzinfo=now_local.tzinfo,
         )
         hm_start_ms = int(hm_start_dt.timestamp() * 1000)
+        today_start = datetime(now_local.year, now_local.month, now_local.day, tzinfo=now_local.tzinfo)
+        today_start_ms = int(today_start.timestamp() * 1000)
+        seven_day_ms = now_ms - 7 * DAY_MS
 
-        if start_ms is not None and start_ms >= hm_start_ms:
-            heatmap_events = _query_raw_events(
+        if start_ms is None and end_ms is None:
+            window_events = _query_raw_events(
                 conn,
-                start_ms=hm_start_ms,
+                start_ms=None,
                 end_ms=None,
+                agent=agent_f,
+                model=model_f,
+                workspace=ws_f,
+                custom_models=custom_models,
+            )
+            heatmap = _build_heatmap_53w(
+                [ev for ev in window_events if ev["tsMs"] >= hm_start_ms],
+                now_local.date(),
+            )
+            today_events = [ev for ev in window_events if ev["tsMs"] >= today_start_ms]
+            block_events = window_events
+        else:
+            need_extra_blocks = rk not in ("7d", "14d", "30d", "all", "custom")
+            query_start = start_ms
+            if query_start is not None:
+                query_start = min(query_start, today_start_ms)
+                if need_extra_blocks:
+                    query_start = min(query_start, seven_day_ms)
+            query_end = None if (end_ms is not None and end_ms < now_ms) else end_ms
+            fetched_events = _query_raw_events(
+                conn,
+                start_ms=query_start,
+                end_ms=query_end,
                 agent=agent_f,
                 model=model_f,
                 workspace=ws_f,
@@ -2430,40 +2682,40 @@ def get_usage_dashboard(
             )
             window_events = [
                 ev
-                for ev in heatmap_events
-                if ev["tsMs"] >= start_ms and (end_ms is None or ev["tsMs"] < end_ms)
+                for ev in fetched_events
+                if (start_ms is None or ev["tsMs"] >= start_ms)
+                and (end_ms is None or ev["tsMs"] < end_ms)
             ]
-        else:
-            window_events = _query_raw_events(
-                conn,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                agent=agent_f,
-                model=model_f,
-                workspace=ws_f,
-                custom_models=custom_models,
+            today_events = [ev for ev in fetched_events if ev["tsMs"] >= today_start_ms]
+            block_events = (
+                window_events
+                if not need_extra_blocks
+                else [ev for ev in fetched_events if ev["tsMs"] >= seven_day_ms]
             )
-            if start_ms is None and end_ms is None:
-                heatmap_events = [ev for ev in window_events if ev["tsMs"] >= hm_start_ms]
+            hm_disk_key = f"{os.path.realpath(str(db_path))}|{now_local.date().isoformat()}|{agent_f}|{model_f}|{ws_f}"
+            hm_stat_sig = (db_sig, pricing_sig) if db_sig is not None else None
+            use_hm_disk = bool(hm_stat_sig is not None and not force_refresh and is_path_under_home(db_path, home))
+            hm_cached = (
+                cache_get(home, "usage_hm53w", "v1", hm_disk_key, hm_stat_sig)
+                if use_hm_disk
+                else None
+            )
+            if isinstance(hm_cached, list):
+                heatmap = hm_cached
             else:
-                heatmap_events = _query_raw_events(
+                heatmap = _query_heatmap_53w_direct(
                     conn,
-                    start_ms=hm_start_ms,
-                    end_ms=None,
+                    hm_start_ms=hm_start_ms,
                     agent=agent_f,
                     model=model_f,
                     workspace=ws_f,
                     custom_models=custom_models,
+                    today_date=now_local.date(),
                 )
+                if hm_stat_sig is not None and is_path_under_home(db_path, home):
+                    cache_put(home, "usage_hm53w", "v1", hm_disk_key, hm_stat_sig, heatmap)
 
-        today_start = datetime(now_local.year, now_local.month, now_local.day, tzinfo=now_local.tzinfo)
-        today_start_ms = int(today_start.timestamp() * 1000)
-        today_events = [ev for ev in heatmap_events if ev["tsMs"] >= today_start_ms]
         today_sum = _aggregate_summary(today_events)
-
-        block_events = window_events if rk in ("7d", "14d", "30d", "all", "custom") else [
-            ev for ev in heatmap_events if ev["tsMs"] >= (now_ms - 7 * DAY_MS)
-        ]
         active_block, blocks = _build_5h_blocks(block_events, now_ms)
         quotas = _load_codex_quotas(conn, now_ms)
         live_sessions, live_summary = _build_live_sessions(conn, home, now_ms, custom_models)
@@ -2482,7 +2734,6 @@ def get_usage_dashboard(
         trend_start = max(resolved_start, earliest_day)
 
     trends = _build_trends(window_events, granularity, trend_start, resolved_end, now_local, rk)
-    heatmap = _build_heatmap_53w(heatmap_events, now_local.date())
     by_model, by_agent, by_workspace = _aggregate_breakdowns(
         window_events, summary["totalCostUsd"], summary["totalTokens"]
     )
@@ -2517,7 +2768,7 @@ def get_usage_dashboard(
             }
         )
 
-    return {
+    payload = {
         "ok": True,
         "scannedAt": now_scanned_at(),
         "cacheStats": {**cache_stats, "totalEvents": total_events_db},
@@ -2551,6 +2802,29 @@ def get_usage_dashboard(
             "workspaces": all_workspaces,
         },
     }
+    post_db_sig = _sqlite_db_stat_sig(db_path)
+    if post_db_sig is not None:
+        store_key = (
+            "dashboard",
+            os.path.realpath(str(home)),
+            post_db_sig,
+            pricing_sig,
+            rk,
+            resolved_start,
+            resolved_end,
+            granularity,
+            now_local.hour if rk == "24h" else 0,
+            agent_f,
+            model_f,
+            ws_f,
+            lim,
+            off,
+        )
+        with _USAGE_QUERY_CACHE_LOCK:
+            if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
+                _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
+            _USAGE_QUERY_CACHE[store_key] = (ag_sigs, payload)
+    return dict(payload)
 
 
 def get_usage_day_drilldown(
@@ -2618,11 +2892,46 @@ def get_usage_summary(
     """Compact high-speed summary payload powering the native macOS Menu Bar app."""
     home = (home_dir or pathlib.Path.home()).expanduser()
     cache_stats = sync_usage_index(home, agent_lens_home=agent_lens_home, force=force_refresh)
-    pricing_cfg = load_pricing_config(home)
 
     now_local = datetime.now().astimezone()
     now_ms = int(now_local.timestamp() * 1000)
     today = now_local.date()
+
+    db_path = resolve_agent_lens_home(agent_lens_home) / "usage_cache_v1.sqlite"
+    db_sig = _sqlite_db_stat_sig(db_path)
+    pricing_sig = _optional_file_stat_sig(_pricing_config_path(home))
+    ag_sigs = _ag_summaries_stat_sigs(home)
+    if db_sig is not None and not force_refresh:
+        sum_key = (
+            "summary",
+            os.path.realpath(str(home)),
+            db_sig,
+            pricing_sig,
+            today.isoformat(),
+        )
+        with _USAGE_QUERY_CACHE_LOCK:
+            cached_sum_entry = _USAGE_QUERY_CACHE.get(sum_key)
+        if cached_sum_entry is not None:
+            cached_ag_sigs, cached_sum = cached_sum_entry
+            res_copy = dict(cached_sum)
+            if cached_ag_sigs != ag_sigs:
+                pricing_cfg_live = load_pricing_config(home)
+                conn_live = _open_cache_db(agent_lens_home)
+                try:
+                    live_sessions_new, live_summary_new = _build_live_sessions(
+                        conn_live, home, now_ms, pricing_cfg_live["customModels"]
+                    )
+                finally:
+                    conn_live.close()
+                res_copy["liveSessions"] = live_sessions_new
+                res_copy["liveSummary"] = live_summary_new
+                with _USAGE_QUERY_CACHE_LOCK:
+                    _USAGE_QUERY_CACHE[sum_key] = (ag_sigs, res_copy)
+            res_copy["scannedAt"] = now_scanned_at()
+            res_copy["cacheStats"] = cache_stats
+            return res_copy
+
+    pricing_cfg = load_pricing_config(home)
     start_30d = datetime((today - timedelta(days=29)).year, (today - timedelta(days=29)).month, (today - timedelta(days=29)).day, tzinfo=now_local.tzinfo)
     start_7d = datetime((today - timedelta(days=6)).year, (today - timedelta(days=6)).month, (today - timedelta(days=6)).day, tzinfo=now_local.tzinfo)
     start_today = datetime(today.year, today.month, today.day, tzinfo=now_local.tzinfo)
@@ -2653,7 +2962,7 @@ def get_usage_summary(
     daily_7 = _build_trends(ev_7d, "day", (today - timedelta(days=6)).isoformat(), today.isoformat(), now_local, "7d")
     active_block, blocks = _build_5h_blocks(ev_7d, now_ms)
 
-    return {
+    payload = {
         "ok": True,
         "scannedAt": now_scanned_at(),
         "cacheStats": cache_stats,
@@ -2678,6 +2987,20 @@ def get_usage_summary(
         "topModels7d": models_7d[:5],
         "topModels30d": models_30d[:5],
     }
+    post_db_sig = _sqlite_db_stat_sig(db_path)
+    if post_db_sig is not None:
+        store_sum_key = (
+            "summary",
+            os.path.realpath(str(home)),
+            post_db_sig,
+            pricing_sig,
+            today.isoformat(),
+        )
+        with _USAGE_QUERY_CACHE_LOCK:
+            if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
+                _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
+            _USAGE_QUERY_CACHE[store_sum_key] = (ag_sigs, payload)
+    return dict(payload)
 
 
 def _main(argv: Optional[Sequence[str]] = None) -> int:

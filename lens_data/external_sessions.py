@@ -16,6 +16,7 @@ from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .activity import Trace, recent_trace, signals
+from .parse_cache import cache_get, cache_put, file_stat_sig, is_path_under_home
 from .schema import (
     SCHEMA_VERSION,
     GlobalItem,
@@ -144,6 +145,33 @@ def _normalize_external_query_id(raw_id: str) -> Tuple[str, str]:
     return "", s
 
 
+def _scandir_matching_files(root: pathlib.Path, suffixes: Tuple[str, ...]) -> List[pathlib.Path]:
+    """Fast recursive os.scandir() walker replacing Path.rglob()."""
+    root_str = str(root)
+    if not os.path.isdir(root_str):
+        return []
+    out: List[pathlib.Path] = []
+    stack = [root_str]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith(suffixes) and (
+                            entry.is_file(follow_symlinks=False)
+                            or (entry.is_symlink() and entry.is_file(follow_symlinks=True))
+                        ):
+                            out.append(pathlib.Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
 def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
     global _CODEX_SUMMARY_MAP_CACHE
     sum_dir = codex_dir / "memories" / "rollout_summaries"
@@ -160,8 +188,12 @@ def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pat
             return dict(_CODEX_SUMMARY_MAP_CACHE[2])
 
     mapping: Dict[str, pathlib.Path] = {}
+    entries: List[pathlib.Path] = []
     try:
-        entries = list(sum_dir.glob("*.md"))
+        with os.scandir(str(sum_dir)) as it:
+            for entry in it:
+                if entry.name.endswith(".md"):
+                    entries.append(pathlib.Path(entry.path))
     except OSError:
         entries = []
     for md_p in entries:
@@ -357,17 +389,26 @@ def _extract_claude_text(content: Any) -> str:
 
 def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     key = str(jf)
-    try:
-        st = jf.stat()
-        mtime_ns, sz = int(st.st_mtime_ns), int(st.st_size)
-        mtime_sec = float(st.st_mtime)
-    except OSError:
+    stat_sig = file_stat_sig(jf)
+    if stat_sig is None:
         return None
+    mtime_ns, sz = stat_sig[3], stat_sig[4]
+    mtime_sec = mtime_ns / 1_000_000_000.0
 
     with _EXT_LOCK:
         hit = _CLAUDE_FILE_CACHE.get(key)
     if hit is not None and hit[0] == mtime_ns and hit[1] == sz:
         return dict(hit[2]) if hit[2] is not None else None
+
+    use_disk_cache = is_path_under_home(jf)
+    if use_disk_cache:
+        disk_hit = cache_get(pathlib.Path.home(), "ext_claude", "v1", stat_sig[0], stat_sig)
+        if isinstance(disk_hit, dict):
+            with _EXT_LOCK:
+                if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
+                    _CLAUDE_FILE_CACHE.clear()
+                _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, disk_hit)
+            return dict(disk_hit)
 
     cwd = ""
     title = ""
@@ -377,15 +418,42 @@ def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     user_samples: List[str] = []
     sample_chars = 0
     try:
-        with jf.open("r", encoding="utf-8", errors="ignore") as fh:
-            for ln in fh:
-                if not ln.strip():
+        with jf.open("rb", buffering=256 * 1024) as fh:
+            for raw_ln in fh:
+                if not raw_ln or raw_ln.isspace():
                     continue
-                if '"user"' not in ln and '"custom-title"' not in ln and '"ai-title"' not in ln and '"summary"' not in ln and (cwd != ""):
-                    continue
+                if cwd != "":
+                    head = raw_ln[:512]
+                    if (
+                        b'"user"' not in head
+                        and b'"custom-title"' not in head
+                        and b'"ai-title"' not in head
+                        and b'"summary"' not in head
+                        and (len(raw_ln) <= 512 or b'"type":"' in head or b'"type": "' in head)
+                    ):
+                        continue
+                    # Skip tool_result-only lines BEFORE json.loads().
+                    # Unescaped :"tool_result" / : "tool_result" can only appear as JSON syntax
+                    # (never inside escaped user text), and _inspect_claude_jsonl_head always skips
+                    # user messages containing any tool_result block.
+                    if (
+                        b'"custom-title"' not in head
+                        and b'"ai-title"' not in head
+                        and b'"summary"' not in head
+                    ):
+                        if (
+                            b':"tool_result"' in head
+                            or b': "tool_result"' in head
+                            or (
+                                b'"tool_result"' in raw_ln
+                                and b'\\"tool_result\\"' not in raw_ln
+                                and b'"text"' not in raw_ln
+                            )
+                        ):
+                            continue
                 try:
-                    obj = json.loads(ln)
-                except (json.JSONDecodeError, ValueError):
+                    obj = json.loads(raw_ln)
+                except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -442,6 +510,8 @@ def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
         if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
             _CLAUDE_FILE_CACHE.clear()
         _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, meta)
+    if meta is not None and use_disk_cache:
+        cache_put(pathlib.Path.home(), "ext_claude", "v1", stat_sig[0], stat_sig, meta)
     return dict(meta) if meta is not None else None
 
 
@@ -455,24 +525,30 @@ def _scan_claude_summaries(
     source_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     proj_root = home_dir / ".claude" / "projects"
-    try:
-        if not proj_root.is_dir():
-            return []
-        proj_dirs = [d for d in proj_root.iterdir() if d.is_dir()]
-    except OSError:
+    proj_root_str = str(proj_root)
+    if not os.path.isdir(proj_root_str):
         return []
 
     candidates: List[Tuple[float, pathlib.Path]] = []
-    for pd in proj_dirs:
-        try:
-            for jf in pd.glob("*.jsonl"):
+    try:
+        with os.scandir(proj_root_str) as proj_it:
+            for proj_entry in proj_it:
                 try:
-                    st = jf.stat()
-                    candidates.append((float(st.st_mtime), jf))
+                    if not proj_entry.is_dir(follow_symlinks=True):
+                        continue
+                    with os.scandir(proj_entry.path) as f_it:
+                        for f_entry in f_it:
+                            if not f_entry.name.endswith(".jsonl"):
+                                continue
+                            try:
+                                st = f_entry.stat()
+                                candidates.append((float(st.st_mtime), pathlib.Path(f_entry.path)))
+                            except OSError:
+                                continue
                 except OSError:
                     continue
-        except OSError:
-            continue
+    except OSError:
+        return []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     out: List[Tuple[float, SessionSummary]] = []
@@ -541,17 +617,26 @@ def _extract_pi_sid_from_filename(jf: pathlib.Path) -> str:
 
 def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     key = str(jf)
-    try:
-        st = jf.stat()
-        mtime_ns, sz = int(st.st_mtime_ns), int(st.st_size)
-        mtime_sec = float(st.st_mtime)
-    except OSError:
+    stat_sig = file_stat_sig(jf)
+    if stat_sig is None:
         return None
+    mtime_ns, sz = stat_sig[3], stat_sig[4]
+    mtime_sec = mtime_ns / 1_000_000_000.0
 
     with _EXT_LOCK:
         hit = _PI_FILE_CACHE.get(key)
     if hit is not None and hit[0] == mtime_ns and hit[1] == sz:
         return dict(hit[2]) if hit[2] is not None else None
+
+    use_disk_cache = is_path_under_home(jf)
+    if use_disk_cache:
+        disk_hit = cache_get(pathlib.Path.home(), "ext_pi", "v1", stat_sig[0], stat_sig)
+        if isinstance(disk_hit, dict):
+            with _EXT_LOCK:
+                if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
+                    _PI_FILE_CACHE.clear()
+                _PI_FILE_CACHE[key] = (mtime_ns, sz, disk_hit)
+            return dict(disk_hit)
 
     sid = _extract_pi_sid_from_filename(jf)
     cwd = ""
@@ -563,15 +648,21 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     sample_chars = 0
 
     try:
-        with jf.open("r", encoding="utf-8", errors="ignore") as fh:
-            for ln in fh:
-                if not ln.strip():
+        with jf.open("rb", buffering=256 * 1024) as fh:
+            for raw_ln in fh:
+                if not raw_ln or raw_ln.isspace():
                     continue
-                if '"session"' not in ln and '"model_change"' not in ln and '"user"' not in ln:
+                head = raw_ln[:320]
+                if (
+                    b'"session"' not in head
+                    and b'"model_change"' not in head
+                    and b'"user"' not in head
+                    and (len(raw_ln) <= 320 or b'"type":"' in head or b'"type": "' in head)
+                ):
                     continue
                 try:
-                    obj = json.loads(ln)
-                except (json.JSONDecodeError, ValueError):
+                    obj = json.loads(raw_ln)
+                except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
                     continue
                 if not isinstance(obj, dict):
                     continue
@@ -627,6 +718,8 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
         if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
             _PI_FILE_CACHE.clear()
         _PI_FILE_CACHE[key] = (mtime_ns, sz, meta)
+    if meta is not None and use_disk_cache:
+        cache_put(pathlib.Path.home(), "ext_pi", "v1", stat_sig[0], stat_sig, meta)
     return dict(meta) if meta is not None else None
 
 
@@ -640,24 +733,30 @@ def _scan_pi_summaries(
     source_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     pi_root = home_dir / ".pi" / "agent" / "sessions"
-    try:
-        if not pi_root.is_dir():
-            return []
-        sess_dirs = [d for d in pi_root.iterdir() if d.is_dir()]
-    except OSError:
+    pi_root_str = str(pi_root)
+    if not os.path.isdir(pi_root_str):
         return []
 
     candidates: List[Tuple[float, pathlib.Path]] = []
-    for sd in sess_dirs:
-        try:
-            for jf in sd.glob("*.jsonl"):
+    try:
+        with os.scandir(pi_root_str) as sess_it:
+            for sd_entry in sess_it:
                 try:
-                    st = jf.stat()
-                    candidates.append((float(st.st_mtime), jf))
+                    if not sd_entry.is_dir(follow_symlinks=True):
+                        continue
+                    with os.scandir(sd_entry.path) as f_it:
+                        for f_entry in f_it:
+                            if not f_entry.name.endswith(".jsonl"):
+                                continue
+                            try:
+                                st = f_entry.stat()
+                                candidates.append((float(st.st_mtime), pathlib.Path(f_entry.path)))
+                            except OSError:
+                                continue
                 except OSError:
                     continue
-        except OSError:
-            continue
+    except OSError:
+        return []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     out: List[Tuple[float, SessionSummary]] = []
@@ -1134,7 +1233,7 @@ def _load_codex_detail(
             try:
                 if not sdir.is_dir():
                     continue
-                for cand in sdir.rglob("*.jsonl*"):
+                for cand in _scandir_matching_files(sdir, (".jsonl", ".jsonl.zst")):
                     if not _is_contained_path(cand, sdir):
                         continue
                     cname = cand.name

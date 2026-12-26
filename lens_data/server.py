@@ -7,6 +7,7 @@ import fnmatch
 import hmac
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import pathlib
@@ -29,6 +30,7 @@ from .session_store import SessionStore, cached_run_audit, invalidate_session_st
 from .settings import DEFAULT_SETTINGS, load_settings
 from .skill_manager import SkillManager, invalidate_manage_inventory_cache
 
+_LOGGER = logging.getLogger(__name__)
 _SERVER_CACHE_LOCK = threading.Lock()
 _STATIC_FILE_CACHE: Dict[str, Tuple[int, int, str, bytes]] = {}
 _RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[bytes]]]] = {}
@@ -1286,6 +1288,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[backread] bound repo: {repo_p}", flush=True)
     if static_p and static_p.is_dir():
         print(f"[backread] serving static UI from {static_p}", flush=True)
+
+    if not args.mock_only and not os.environ.get("AGENT_LENS_NO_WARMUP"):
+        def _startup_warmup() -> None:
+            try:
+                from . import activity, reading_context
+                try:
+                    reading_context.overview(store.home_dir)
+                except Exception as exc:
+                    _LOGGER.debug("Startup warmup reading_context.overview skipped: %s", exc)
+                try:
+                    activity.recent_sessions(store)
+                except Exception as exc:
+                    _LOGGER.debug("Startup warmup activity.recent_sessions skipped: %s", exc)
+            except Exception as exc:
+                _LOGGER.debug("Startup warmup import skipped: %s", exc)
+
+        threading.Thread(target=_startup_warmup, name="lens-startup-warmup", daemon=True).start()
 
     if args.open_chrome and actual_host == "127.0.0.1" and sys.platform == "darwin":
         import subprocess

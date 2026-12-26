@@ -23,6 +23,12 @@ from .command_risk import analyze_command_risk
 from .config_scanner import _read_git_branch, build_skill_lookup, estimate_skill_preload_tokens, estimate_tokens, iter_skills_from_manifest, scan_configured_hooks, scan_global_baseline, scan_workspaces
 from .external_sessions import get_external_session_detail, scan_external_session_summaries
 from .origin import load_official_plugins_index, resolve_skill_origin
+from .parse_cache import (
+    cache_get as parse_cache_get,
+    cache_put as parse_cache_put,
+    file_stat_sig as parse_file_stat_sig,
+    is_path_under_home,
+)
 from .schema import (
     SCHEMA_VERSION,
     ArtifactRef,
@@ -113,7 +119,7 @@ _DIAG_PRIORITY = {"none": 0, "benign": 1, "permission": 2, "timeout": 3, "error"
 
 _TRANSCRIPT_SIGNAL_CACHE: Dict[str, Tuple[int, int, str, Dict[str, Any]]] = {}
 _STORE_CACHE_LOCK = threading.Lock()
-_PARSED_TRANSCRIPT_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
+_PARSED_TRANSCRIPT_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
 _FS_BRAIN_ROW_CACHE: Dict[Tuple[str, str], Tuple[Any, Optional[Dict[str, Any]]]] = {}
 _DB_ROWS_CACHE: Dict[str, Tuple[Any, bool, Dict[str, Dict[str, Any]]]] = {}
 _LAST_GOOD_DB_ROWS_BY_PATH: Dict[str, List[Dict[str, Any]]] = {}
@@ -2201,7 +2207,14 @@ def _build_deliverables_and_tmp(parsed: Mapping[str, Any], child_parsed_map: Map
     return deliverables, tmp_files
 
 
-def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, byte_budget: int = FULL_TRANSCRIPT_BYTE_BUDGET, max_line_bytes: int = MAX_FULL_TRANSCRIPT_LINE_BYTES) -> Tuple[Dict[int, List[Dict[str, Any]]], Set[int]]:
+def _load_full_tool_calls_by_step(
+    full_path: pathlib.Path,
+    needed: Set[int],
+    *,
+    byte_budget: int = FULL_TRANSCRIPT_BYTE_BUDGET,
+    max_line_bytes: int = MAX_FULL_TRANSCRIPT_LINE_BYTES,
+    io_error_flag: Optional[List[bool]] = None,
+) -> Tuple[Dict[int, List[Dict[str, Any]]], Set[int]]:
     if not needed:
         return {}, set(needed)
     try:
@@ -2212,6 +2225,8 @@ def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, 
         if os.path.dirname(full_real) != parent_real:
             return {}, set(needed)
     except OSError:
+        if io_error_flag is not None:
+            io_error_flag.append(True)
         return {}, set(needed)
     hydrated, approx, bread = {}, set(), 0
     flags = os.O_RDONLY
@@ -2238,8 +2253,19 @@ def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, 
                     if (ms := _FULL_STEP_INDEX_BYTES_RE.search(rb[:512])) and int(ms.group(1)) in needed:
                         approx.add(int(ms.group(1)))
                     continue
-                if not (st := rb.strip()).startswith(b"{"):
+                if b'"tool_calls"' not in rb and b"\\u" not in rb:
                     continue
+                st = rb.strip()
+                if not st.startswith(b"{"):
+                    continue
+                if st.startswith(b'{"step_index":'):
+                    p_end = 14
+                    st_len = len(st)
+                    while p_end < st_len and 48 <= st[p_end] <= 57:
+                        p_end += 1
+                    if p_end > 14 and p_end < st_len and st[p_end] in (44, 125):
+                        if int(st[14:p_end]) not in needed and b'"step_index"' not in st[p_end:]:
+                            continue
                 try:
                     obj = json.loads(st.decode("utf-8", errors="replace"))
                 except (json.JSONDecodeError, ValueError):
@@ -2249,6 +2275,8 @@ def _load_full_tool_calls_by_step(full_path: pathlib.Path, needed: Set[int], *, 
                     if len(hydrated) >= len(needed):
                         break
     except OSError as exc:
+        if io_error_flag is not None:
+            io_error_flag.append(True)
         _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
     return hydrated, approx | (set(needed) - set(hydrated))
 
@@ -2547,8 +2575,8 @@ def _extract_bg_command_from_system_msg(content: str) -> str:
     return "background task"
 
 
-def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@coordinator", is_child: bool = False) -> Dict[str, Any]:
-    result: Dict[str, Any] = {
+def _empty_transcript_result() -> Dict[str, Any]:
+    return {
         "models": [], "modelCounts": Counter(), "toolCounts": Counter(), "inputTokens": 0, "cacheReadTokens": 0, "outputTokens": 0,
         "firstUserInput": "", "firstTs": None, "workspaceHints": [], "toolPathHints": [], "skillReads": [],
         "fileReads": [], "artifactsTouched": [], "repoWrites": [], "writeStats": {}, "mcpInvocations": set(),
@@ -2558,17 +2586,357 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
         "subagents": [], "boardPosts": [], "hasSwarmTool": False, "stepCount": 0, "approx": False,
         "upstreamRetries": 0,
     }
+
+
+def _resolve_transcript_cache_home(real_tp: str, cache_home: Optional[pathlib.Path] = None) -> Optional[pathlib.Path]:
+    if cache_home is not None:
+        try:
+            base = pathlib.Path(cache_home).expanduser()
+            cdir = base / ".agent-lens"
+            if not cdir.is_symlink() and cdir.is_dir():
+                return base
+        except OSError:
+            return None
+        return None
+    if is_path_under_home(pathlib.Path(real_tp)):
+        return pathlib.Path.home()
+    return None
+
+
+def _serialize_transcript_tel(res: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "workspaceHints": list(res.get("workspaceHints") or ()),
+        "toolPathHints": list(res.get("toolPathHints") or ()),
+        "skillReads": list(res.get("skillReads") or ()),
+        "promptMentions": [[str(p), ts] for p, ts in (res.get("promptMentions") or ())],
+        "mcpCallCounts": dict(res.get("mcpCallCounts") or {}),
+        "mcpInvocations": sorted(str(x) for x in (res.get("mcpInvocations") or ())),
+        "toolPrefixes": dict(res.get("toolPrefixes") or {}),
+        "repoWrites": [[str(wp), int(ti)] for wp, ti in (res.get("repoWrites") or ())],
+        "writeStats": dict(res.get("writeStats") or {}),
+        "approx": bool(res.get("approx")),
+    }
+
+
+def _deserialize_transcript_tel(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        res = _empty_transcript_result()
+        res["workspaceHints"] = [str(x) for x in (raw.get("workspaceHints") or ())]
+        res["toolPathHints"] = [str(x) for x in (raw.get("toolPathHints") or ())]
+        res["skillReads"] = [dict(x) for x in (raw.get("skillReads") or ()) if isinstance(x, dict)]
+        res["promptMentions"] = [
+            (str(x[0]), x[1])
+            for x in (raw.get("promptMentions") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 2
+        ]
+        res["mcpCallCounts"] = Counter({str(k): int(v) for k, v in (raw.get("mcpCallCounts") or {}).items()})
+        res["mcpInvocations"] = {str(x) for x in (raw.get("mcpInvocations") or ())}
+        res["toolPrefixes"] = Counter({str(k): int(v) for k, v in (raw.get("toolPrefixes") or {}).items()})
+        res["repoWrites"] = [
+            (str(x[0]), int(x[1]))
+            for x in (raw.get("repoWrites") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 2
+        ]
+        res["writeStats"] = {str(k): dict(v) for k, v in (raw.get("writeStats") or {}).items() if isinstance(v, dict)}
+        res["approx"] = bool(raw.get("approx"))
+        return res
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+
+
+def _serialize_transcript_full(res: Mapping[str, Any]) -> Dict[str, Any]:
+    out = dict(res)
+    out["modelCounts"] = dict(res.get("modelCounts") or {})
+    out["toolCounts"] = dict(res.get("toolCounts") or {})
+    out["mcpInvocations"] = sorted(str(x) for x in (res.get("mcpInvocations") or ()))
+    out["mcpCallCounts"] = dict(res.get("mcpCallCounts") or {})
+    out["toolPrefixes"] = dict(res.get("toolPrefixes") or {})
+    out["repoWrites"] = [[str(wp), int(ti)] for wp, ti in (res.get("repoWrites") or ())]
+    out["promptMentions"] = [[str(p), ts] for p, ts in (res.get("promptMentions") or ())]
+    out["connectedFolders"] = [[str(p), int(s), int(t)] for p, s, t in (res.get("connectedFolders") or ())]
+    out["cmdCwds"] = [[str(p), int(t), int(s)] for p, t, s in (res.get("cmdCwds") or ())]
+    ser_turns: List[Dict[str, Any]] = []
+    for rt in res.get("rawTurns") or ():
+        if isinstance(rt, Mapping):
+            t_copy = dict(rt)
+            t_copy["toolCounts"] = dict(rt.get("toolCounts") or {})
+            t_copy["spawnedWorkers"] = sorted(str(x) for x in (rt.get("spawnedWorkers") or ()))
+            ser_turns.append(t_copy)
+    out["rawTurns"] = ser_turns
+    return out
+
+
+def _deserialize_transcript_full(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        res = _empty_transcript_result()
+        res.update(raw)
+        res["modelCounts"] = Counter({str(k): int(v) for k, v in (raw.get("modelCounts") or {}).items()})
+        res["toolCounts"] = Counter({str(k): int(v) for k, v in (raw.get("toolCounts") or {}).items()})
+        res["mcpInvocations"] = {str(x) for x in (raw.get("mcpInvocations") or ())}
+        res["mcpCallCounts"] = Counter({str(k): int(v) for k, v in (raw.get("mcpCallCounts") or {}).items()})
+        res["toolPrefixes"] = Counter({str(k): int(v) for k, v in (raw.get("toolPrefixes") or {}).items()})
+        res["repoWrites"] = [
+            (str(x[0]), int(x[1]))
+            for x in (raw.get("repoWrites") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 2
+        ]
+        res["promptMentions"] = [
+            (str(x[0]), x[1])
+            for x in (raw.get("promptMentions") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 2
+        ]
+        res["connectedFolders"] = [
+            (str(x[0]), int(x[1]), int(x[2]))
+            for x in (raw.get("connectedFolders") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 3
+        ]
+        res["cmdCwds"] = [
+            (str(x[0]), int(x[1]), int(x[2]))
+            for x in (raw.get("cmdCwds") or ())
+            if isinstance(x, (list, tuple)) and len(x) >= 3
+        ]
+        deser_turns: List[Dict[str, Any]] = []
+        for rt in raw.get("rawTurns") or ():
+            if isinstance(rt, dict):
+                t_copy = dict(rt)
+                t_copy["toolCounts"] = Counter({str(k): int(v) for k, v in (rt.get("toolCounts") or {}).items()})
+                t_copy["spawnedWorkers"] = {str(x) for x in (rt.get("spawnedWorkers") or ())}
+                deser_turns.append(t_copy)
+        res["rawTurns"] = deser_turns
+        return res
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+
+
+def _parse_transcript_lite_events(events: Sequence[Dict[str, Any]], is_child: bool, result: Dict[str, Any]) -> None:
+    """Extract config-usage telemetry metadata through the exact JSONL state machine without step previews or scrubbing."""
+    turn_count = 0
+    cur_turn_idx = 0
+    auto_seq = 0
+    ws_hints = result["workspaceHints"]
+    ws_hints_seen: Set[str] = set()
+    tp_hints = result["toolPathHints"]
+    tp_hints_seen: Set[str] = set()
+    skill_reads = result["skillReads"]
+    prompt_mentions = result["promptMentions"]
+    mcp_invocations = result["mcpInvocations"]
+    mcp_call_counts = result["mcpCallCounts"]
+    tool_prefixes = result["toolPrefixes"]
+    repo_writes = result["repoWrites"]
+    write_stats = result["writeStats"]
+    skill_read_tools = ("read_file", "view_file", "view_file_outline", "load_file")
+
+    for ev in events:
+        si = ev.get("step_index")
+        valid_si = isinstance(si, int) and not isinstance(si, bool)
+        s_num = si if valid_si else auto_seq
+        if not valid_si:
+            auto_seq += 1
+
+        ev_ts_loaded = False
+        ev_ts_val: Optional[float] = None
+
+        def _get_ev_ts() -> Optional[float]:
+            nonlocal ev_ts_loaded, ev_ts_val
+            if not ev_ts_loaded:
+                ev_ts_val = parse_iso_timestamp(str(ev.get("created_at") or ""))
+                ev_ts_loaded = True
+            return ev_ts_val
+
+        ws_paths = ev.get("workspacePaths")
+        if isinstance(ws_paths, list):
+            for wp in ws_paths:
+                if isinstance(wp, str) and wp and wp not in ws_hints_seen:
+                    ws_hints_seen.add(wp)
+                    ws_hints.append(wp)
+        raw_cwd = ev.get("Cwd") or ev.get("cwd")
+        if raw_cwd and (tcwd := _as_str(raw_cwd)).startswith("/") and tcwd not in ws_hints_seen:
+            ws_hints_seen.add(tcwd)
+            ws_hints.append(tcwd)
+
+        ev_type = str(ev.get("type") or "")
+        raw_content = ev.get("content") or ev.get("error")
+        ev_content = str(raw_content) if raw_content else ""
+        ev_approx = bool(ev.get("_approx_tool_calls"))
+
+        if ev_content and "connected the following local folders" in ev_content:
+            for mcf in _CONNECTED_FOLDERS_RE.finditer(ev_content):
+                for rfp in mcf.group(1).split(","):
+                    if (fc := rfp.strip().strip("'\"")).startswith("/") and fc not in ws_hints_seen:
+                        ws_hints_seen.add(fc)
+                        ws_hints.append(fc)
+
+        if ev_type == "USER_INPUT":
+            has_req = "<USER_REQUEST>" in ev_content
+            if not ("<SYSTEM_MESSAGE>" in ev_content and not has_req):
+                s_u, fp_u, _ = _extract_user_request_full(ev_content)
+                if s_u:
+                    for pm in _PROMPT_SKILL_TOKEN_RE.findall(fp_u):
+                        prompt_mentions.append((pm.lower(), _get_ev_ts()))
+                    if not is_child:
+                        turn_count += 1
+                        cur_turn_idx = turn_count
+        elif isinstance(uin := (ev.get("lastUserInput") or ev.get("userMessage") or ""), str) and len(uin.strip()) >= 2:
+            s_u, fp_u, _ = _extract_user_request_full(uin)
+            if s_u:
+                for pm in _PROMPT_SKILL_TOKEN_RE.findall(fp_u):
+                    prompt_mentions.append((pm.lower(), _get_ev_ts()))
+                if not is_child and cur_turn_idx == 0:
+                    turn_count += 1
+                    cur_turn_idx = turn_count
+
+        raw_calls = ev.get("tool_calls")
+        calls = [tc for tc in raw_calls if isinstance(tc, dict)] if isinstance(raw_calls, list) else []
+        if isinstance(ltc := ev.get("toolCall"), dict) and ltc.get("name"):
+            calls.append(ltc)
+
+        if calls and not is_child and cur_turn_idx == 0:
+            turn_count += 1
+            cur_turn_idx = turn_count
+
+        if ev_content and "<" in ev_content:
+            for m_pb in _PREACTIVATED_BLOCK_RE.finditer(ev_content):
+                for m_pt in _PREACTIVATED_TOKEN_RE.finditer(m_pb.group(1)):
+                    raw_psk = (m_pt.group(1) or m_pt.group(2) or "").strip()
+                    if not raw_psk:
+                        continue
+                    p_pref = raw_psk.split(":", 1)[0].strip().lower() if ":" in raw_psk else ""
+                    c_psk = raw_psk.split(":", 1)[1].strip() if ":" in raw_psk else raw_psk
+                    if not c_psk:
+                        continue
+                    skill_reads.append({
+                        "path": f"builtin://{c_psk}/SKILL.md" if p_pref == "system" else f"{c_psk}/SKILL.md",
+                        "slug": c_psk.lower(), "prefix": p_pref, "step": s_num, "tool": "preactivated",
+                        "ts": _get_ev_ts(), "isSkillFile": True,
+                    })
+
+        for tc in calls:
+            raw_tn = str(tc.get("name") or "")
+            if ":" in raw_tn:
+                pre_tn = raw_tn.split(":", 1)[0].strip().lower()
+                if pre_tn and pre_tn not in ("client", "default_api", "system"):
+                    tool_prefixes[pre_tn] += 1
+            tname = raw_tn.split(":", 1)[1] if raw_tn.startswith(("client:", "default_api:")) else raw_tn
+            targs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+
+            if (ms := _extract_mcp_server_from_tool(tname)):
+                mcp_invocations.add(ms)
+                mcp_call_counts[ms] += 1
+            elif tname == "execute_mcp":
+                srv_m = _as_str(targs.get("ServerName") or targs.get("server_name") or targs.get("serverName")).strip().lower()
+                if srv_m:
+                    mcp_invocations.add(srv_m)
+                    mcp_call_counts[srv_m] += 1
+
+            raw_tcwd = targs.get("Cwd") or targs.get("cwd")
+            if raw_tcwd and (cv := _as_str(raw_tcwd)).startswith("/") and cv not in ws_hints_seen:
+                ws_hints_seen.add(cv)
+                ws_hints.append(cv)
+
+            if len(tp_hints) < 16:
+                for pk in ("SearchPath", "SearchDirectory", "DirectoryPath", "AbsolutePath", "TargetFile", "Path", "path"):
+                    if pk in targs and (tpv := _as_str(targs.get(pk)).strip()).startswith("/"):
+                        tpl = tpv.replace("\\", "/").lower()
+                        if not any(ig in tpl for ig in ("/.gemini/antigravity/brain/", "/.gemini/tasks/", "/.agents/", "/.claude/", "/.codex/")) and not tpl.endswith(("/skill.md", "/gemini.md")) and tpv not in tp_hints_seen:
+                            tp_hints_seen.add(tpv)
+                            tp_hints.append(tpv)
+
+            if tname in _WRITE_TOOL_NAMES and (wp := _as_str(targs.get("Path") or targs.get("TargetFile") or targs.get("AbsolutePath") or targs.get("path"))):
+                wl = wp.replace("\\", "/").lower()
+                is_scratch = "/brain/" in wl and "/scratch/" in wl
+                if ("/brain/" not in wl and "/.gemini/antigravity/brain/" not in wl) or is_scratch:
+                    wt_i = cur_turn_idx if cur_turn_idx > 0 else max(1, turn_count)
+                    if not is_scratch:
+                        repo_writes.append((wp, wt_i))
+                    if wp not in write_stats:
+                        write_stats[wp] = {"addLines": 0, "delLines": 0, "editCount": 1, "lastTurn": wt_i, "approx": ev_approx}
+                    else:
+                        we = write_stats[wp]
+                        we["editCount"] += 1
+                        we["lastTurn"] = max(we["lastTurn"], wt_i)
+                        we["approx"] = bool(we["approx"] or ev_approx)
+
+            if tname in skill_read_tools and (fp := _as_str(targs.get("Path") or targs.get("AbsolutePath") or targs.get("File") or targs.get("file_path") or targs.get("path"))):
+                is_skill_flag = bool(unquote_arg(targs.get("IsSkillFile")))
+                if fp.endswith(("/SKILL.md", "\\SKILL.md")) or is_skill_flag:
+                    sk_slug = pathlib.Path(fp.replace("\\", "/")).parent.name or pathlib.Path(fp).stem
+                    skill_reads.append({
+                        "path": fp, "slug": sk_slug.lower() if sk_slug else "", "step": si,
+                        "tool": tname, "ts": _get_ev_ts(), "isSkillFile": is_skill_flag,
+                    })
+            elif tname in ("lookup_skills", "get_skill_resources"):
+                raw_sk_list = unquote_arg(targs.get("skill_names") or targs.get("skillNames")) if tname == "lookup_skills" else [_as_str(targs.get("name") or targs.get("skill_name"))]
+                sk_items = raw_sk_list if isinstance(raw_sk_list, list) else ([raw_sk_list] if isinstance(raw_sk_list, str) else [])
+                for r_sk in sk_items:
+                    s_sk = str(r_sk or "").strip()
+                    if not s_sk:
+                        continue
+                    sk_pref = s_sk.split(":", 1)[0].strip().lower() if ":" in s_sk else ""
+                    clean_sk = s_sk.split(":", 1)[1].strip() if ":" in s_sk else s_sk
+                    if not clean_sk:
+                        continue
+                    sr_path = f"builtin://{clean_sk}/SKILL.md" if sk_pref == "system" else f"{clean_sk}/SKILL.md"
+                    skill_reads.append({
+                        "path": sr_path, "slug": clean_sk.lower(), "prefix": sk_pref,
+                        "step": si, "tool": tname, "ts": _get_ev_ts(),
+                    })
+
+
+def parse_transcript_file(
+    transcript_path: pathlib.Path,
+    actor_handle: str = "@coordinator",
+    is_child: bool = False,
+    *,
+    lite_telemetry: bool = False,
+    cache_home: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    result = _empty_transcript_result()
     try:
         if not transcript_path.is_file():
             return result
-        tst = os.stat(str(transcript_path))
-        t_sig = (int(tst.st_mtime_ns), int(tst.st_size), *_fast_stat_sig(transcript_path.parent / "transcript_full.jsonl"))
-        t_key = (os.path.realpath(str(transcript_path)), actor_handle, bool(is_child), "v10")
-        with _STORE_CACHE_LOCK:
-            if (hit := _PARSED_TRANSCRIPT_CACHE.get(t_key)) is not None and hit[0] == t_sig:
-                return hit[1]
     except OSError:
         return result
+
+    tp_sig = parse_file_stat_sig(transcript_path)
+    if tp_sig is None:
+        return result
+    real_tp = tp_sig[0]
+    full_tp = transcript_path.parent / "transcript_full.jsonl"
+    full_sig = parse_file_stat_sig(full_tp)
+    disk_stat_sig = (tp_sig, full_sig)
+    t_sig = (tp_sig[1], tp_sig[2], tp_sig[3], tp_sig[4], full_sig[3] if full_sig else 0, full_sig[4] if full_sig else 0)
+    t_key = (
+        (real_tp, bool(is_child), "v10-tel")
+        if lite_telemetry
+        else (real_tp, actor_handle, bool(is_child), "v10")
+    )
+    with _STORE_CACHE_LOCK:
+        if (hit := _PARSED_TRANSCRIPT_CACHE.get(t_key)) is not None and hit[0] == t_sig:
+            return hit[1]
+
+    eff_cache_home = _resolve_transcript_cache_home(real_tp, cache_home=cache_home)
+    disk_ns = "transcript_tel" if lite_telemetry else "transcript_full"
+    disk_ver = "v10"
+    disk_key = (
+        f"{real_tp}|child={int(bool(is_child))}"
+        if lite_telemetry
+        else f"{real_tp}|{actor_handle}|child={int(bool(is_child))}"
+    )
+    if eff_cache_home is not None:
+        cached_raw = parse_cache_get(eff_cache_home, disk_ns, disk_ver, disk_key, disk_stat_sig)
+        if cached_raw is not None:
+            restored = _deserialize_transcript_tel(cached_raw) if lite_telemetry else _deserialize_transcript_full(cached_raw)
+            if restored is not None:
+                with _STORE_CACHE_LOCK:
+                    if len(_PARSED_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
+                        for ok in list(_PARSED_TRANSCRIPT_CACHE)[: _MAX_TRANSCRIPT_CACHE // 4]:
+                            _PARSED_TRANSCRIPT_CACHE.pop(ok, None)
+                    _PARSED_TRANSCRIPT_CACHE[t_key] = (t_sig, restored)
+                return restored
 
     events, trunc_steps = [], set()
     try:
@@ -2587,8 +2955,9 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
     except OSError:
         return result
 
+    full_io_err: List[bool] = []
     if trunc_steps:
-        hydrated, approx_s = _load_full_tool_calls_by_step(transcript_path.parent / "transcript_full.jsonl", trunc_steps)
+        hydrated, approx_s = _load_full_tool_calls_by_step(full_tp, trunc_steps, io_error_flag=full_io_err)
         if approx_s:
             result["approx"] = True
         for ev in events:
@@ -2597,6 +2966,18 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
                     ev["tool_calls"] = hydrated[si]
                 elif si in approx_s:
                     ev["_approx_tool_calls"] = True
+
+    if lite_telemetry:
+        _parse_transcript_lite_events(events, is_child, result)
+        if not full_io_err:
+            with _STORE_CACHE_LOCK:
+                if len(_PARSED_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
+                    for ok in list(_PARSED_TRANSCRIPT_CACHE)[: _MAX_TRANSCRIPT_CACHE // 4]:
+                        _PARSED_TRANSCRIPT_CACHE.pop(ok, None)
+                _PARSED_TRANSCRIPT_CACHE[t_key] = (t_sig, result)
+            if eff_cache_home is not None:
+                parse_cache_put(eff_cache_home, disk_ns, disk_ver, disk_key, disk_stat_sig, _serialize_transcript_tel(result))
+        return result
 
     post_seq, last_model, cur_turn, pending_cmds, last_tc, step_map, prev_ts_by_turn, auto_seq = 0, "", None, deque(), None, {}, {}, 0
 
@@ -3079,11 +3460,14 @@ def parse_transcript_file(transcript_path: pathlib.Path, actor_handle: str = "@c
                     cur_turn["errorSummaries"].append(esum)
 
     result["stepSamples"] = [step_map[k] for k in sorted(step_map)]
-    with _STORE_CACHE_LOCK:
-        if len(_PARSED_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
-            for ok in list(_PARSED_TRANSCRIPT_CACHE)[: _MAX_TRANSCRIPT_CACHE // 4]:
-                _PARSED_TRANSCRIPT_CACHE.pop(ok, None)
-        _PARSED_TRANSCRIPT_CACHE[t_key] = (t_sig, result)
+    if not full_io_err:
+        with _STORE_CACHE_LOCK:
+            if len(_PARSED_TRANSCRIPT_CACHE) >= _MAX_TRANSCRIPT_CACHE:
+                for ok in list(_PARSED_TRANSCRIPT_CACHE)[: _MAX_TRANSCRIPT_CACHE // 4]:
+                    _PARSED_TRANSCRIPT_CACHE.pop(ok, None)
+            _PARSED_TRANSCRIPT_CACHE[t_key] = (t_sig, result)
+        if eff_cache_home is not None:
+            parse_cache_put(eff_cache_home, disk_ns, disk_ver, disk_key, disk_stat_sig, _serialize_transcript_full(result))
     return result
 
 
@@ -3313,7 +3697,7 @@ class SessionStore:
                             _FS_BRAIN_ROW_CACHE.clear()
                         _FS_BRAIN_ROW_CACHE[rkey] = (rsig, None)
                     continue
-                p = parse_transcript_file(tp) if tsig != (0, 0) else None
+                p = parse_transcript_file(tp, cache_home=self.home_dir) if tsig != (0, 0) else None
                 title = h1 or ((p["swarmTitle"] or p["firstUserInput"]) if p else "")
                 fin = p["firstUserInput"] if p else ""
                 built = {
@@ -3413,7 +3797,7 @@ class SessionStore:
                             if _find_duplicate_skill_slugs(rws, global_items) or _find_workspace_scoped_findings(rws, audit_findings):
                                 metrics = None
             if metrics is None:
-                parsed = parse_transcript_file(tp, is_child=False)
+                parsed = parse_transcript_file(tp, is_child=False, cache_home=self.home_dir)
                 eff_ws = matched_ws
                 if eff_ws is None and workspaces:
                     p_hints = list(dict.fromkeys([*(parsed.get("workspaceHints") or []), *(parsed.get("toolPathHints") or [])]))
@@ -3424,7 +3808,7 @@ class SessionStore:
                             rec_ws_tuple = (rws, rwid, rwlbl)
                 chw, chc = [], []
                 for cn, ctp in ch_tps:
-                    cp = parse_transcript_file(ctp, actor_handle=f"@{cn}", is_child=True)
+                    cp = parse_transcript_file(ctp, actor_handle=f"@{cn}", is_child=True, cache_home=self.home_dir)
                     chw.extend(cp.get("repoWrites") or [])
                     chc.extend(cp.get("cmdEvents") or [])
                 dist = _distill_session_signals(parsed, eff_ws, self.home_dir, extra_repo_writes=chw, extra_cmd_events=chc, global_items=global_items, audit_findings=audit_findings)
@@ -3591,7 +3975,7 @@ class SessionStore:
         matched_ws = {ws["id"]: ws for ws in workspaces}.get(summary["workspaceId"])
         sdir = self._find_brain_dir(tid, summary["sourceApp"])
         tp = self._safe_transcript_path(sdir)
-        parsed = parse_transcript_file(tp, actor_handle="@coordinator" if summary["mode"] == "swarm" else "@agent-main", is_child=False) if tp else parse_transcript_file(pathlib.Path("/nonexistent"))
+        parsed = parse_transcript_file(tp, actor_handle="@coordinator" if summary["mode"] == "swarm" else "@agent-main", is_child=False, cache_home=self.home_dir) if tp else parse_transcript_file(pathlib.Path("/nonexistent"))
 
         rec_hints = list(dict.fromkeys([*(parsed.get("workspaceHints") or []), *(parsed.get("toolPathHints") or [])]))
         if matched_ws is None and rec_hints:
@@ -3606,7 +3990,7 @@ class SessionStore:
         for ch in children[:MAX_CHILD_TRANSCRIPTS_TO_SCAN]:
             cid = ch["conversation_id"]
             if (cd := self._find_brain_dir(cid, ch["source_app"])) and (ctp := self._safe_transcript_path(cd)) is not None:
-                cp = parse_transcript_file(ctp, actor_handle=f"@{ch['agent_name'] or cid[:8]}", is_child=True)
+                cp = parse_transcript_file(ctp, actor_handle=f"@{ch['agent_name'] or cid[:8]}", is_child=True, cache_home=self.home_dir)
                 child_parsed[cid] = cp
                 model_counts.update(cp["modelCounts"])
                 tool_counts.update(cp.get("toolCounts") or {})
@@ -4215,7 +4599,7 @@ class SessionStore:
 
             sdir = self._find_brain_dir(rid, str(row.get("source_app") or ""))
             tp = (sdir / ".system_generated" / "logs" / "transcript.jsonl") if sdir else None
-            parsed = parse_transcript_file(tp, is_child=False) if (tp is not None and _fast_stat_sig(tp) != (0, 0)) else None
+            parsed = parse_transcript_file(tp, is_child=False, lite_telemetry=True, cache_home=self.home_dir) if (tp is not None and _fast_stat_sig(tp) != (0, 0)) else None
 
             matched_ws, _, _ = _match_all_workspaces(row.get("workspace_uris") or [], ws_copy, _ws_entries=ws_entries)
             if not matched_ws and parsed is not None:
@@ -4240,7 +4624,7 @@ class SessionStore:
                 if cid and (cdir := self._find_brain_dir(cid, str(ch.get("source_app") or ""))):
                     ctp = cdir / ".system_generated" / "logs" / "transcript.jsonl"
                     if _fast_stat_sig(ctp) != (0, 0):
-                        child_objs.append(parse_transcript_file(ctp, actor_handle=f"@{ch.get('agent_name') or cid[:8]}", is_child=True))
+                        child_objs.append(parse_transcript_file(ctp, actor_handle=f"@{ch.get('agent_name') or cid[:8]}", is_child=True, lite_telemetry=True, cache_home=self.home_dir))
 
             sess_ws_prefs: List[str] = []
             sess_manifest_eps: Set[str] = global_manifest_eps
