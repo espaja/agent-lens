@@ -321,6 +321,7 @@ def read_bounty_attention_multi(
                 "repoName": repo_name,
                 "bountyId": bid,
                 "bountyTitle": str(b_row.get("title") or bid),
+                "matterCode": str(b_row.get("matter_code") or "") or None,
                 "bountyStatus": status,
                 "mode": str(b_row.get("mode") or "deliver"),
                 "attentionId": attention_id,

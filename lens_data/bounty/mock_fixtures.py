@@ -224,6 +224,7 @@ def _strip_forbidden(items: List[Dict[str, Any]], *, repo_path: str = "/mock/rep
         row = {k: copy.deepcopy(v) for k, v in item.items() if k not in FORBIDDEN_CARD_FIELDS}
         row.setdefault("parentId", None)
         row.setdefault("dagId", None)
+        row.setdefault("matterCode", None)
         row.setdefault("dependsOn", [])
         row.setdefault("blockedBy", None)
         row.setdefault("stopReason", "")
@@ -385,6 +386,7 @@ def get_mock_inspect_payload(bounty_id: str, mock_state: Optional[str] = None) -
         raise BountyNotFoundError(bounty_id)
     payload = copy.deepcopy(detail)
     payload.update({"ok": True, "id": bounty_id})
+    payload.setdefault("matterCode", None)
     payload.setdefault("revision", f"mockrev-{bounty_id[:8]}")
     payload.setdefault("executionPolicy", "turbo")
     payload.setdefault("latestCheckpoint", None)

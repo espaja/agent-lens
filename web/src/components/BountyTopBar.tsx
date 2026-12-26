@@ -23,7 +23,6 @@ const PRIMARY_NAV_ITEMS: ReadonlyArray<{ route: TopNavRoute; labelKey: string; h
   { route: "matters", labelKey: "common.nav.matters", href: "/matters" },
   { route: "sessions", labelKey: "common.nav.sessions", href: "/sessions" },
   { route: "manage", labelKey: "common.nav.manage", href: "/manage" },
-  { route: "tasks", labelKey: "common.nav.tasks", href: "/tasks" },
 ];
 
 export function BountyTopBar({
@@ -64,7 +63,7 @@ export function BountyTopBar({
             aria-label={t("bounty.topbar.metricsAria", undefined, locale)}
             title={t("bounty.metric.lockedTip", undefined, locale)}
           >
-            <span className="bh-lock-indicator">
+            <a href="/tasks" className="bh-lock-indicator" onClick={handleNavClick("tasks")}>
               <Lock size={11} className="icon-shrink" aria-hidden="true" />
               <span className="bh-lock-text">
                 {t(
@@ -73,7 +72,7 @@ export function BountyTopBar({
                   locale,
                 )}
               </span>
-            </span>
+            </a>
           </div>
         )}
       </div>

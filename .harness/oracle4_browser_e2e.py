@@ -926,7 +926,7 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     assert_clean("J1:clear-worktree-filter")
 
                     # Return to Tasks and Purge exp-1
-                    page.locator('[data-nav-tab="tasks"]').click(timeout=5000)
+                    page.goto(f"{base_url}/tasks", wait_until="domcontentloaded", timeout=15000)
                     page.locator('[data-slot="bounty-hall"]').wait_for(state="visible", timeout=10000)
                     exp_card_back = _wait_card_status(page, "exp-1", "AWAITING_TRIAGE", timeout_ms=10000)
                     time.sleep(0.05)
@@ -1138,7 +1138,7 @@ def run_oracle4_e2e(repo_root: Path, work_dir: Optional[Path] = None, skip_build
                     # ================================================================
                     # JOURNEY 6: Revert `del-1` -> 100.0% Revert Rate Entry Lock
                     # ================================================================
-                    page.locator('[data-nav-tab="tasks"]').click(timeout=5000)
+                    page.goto(f"{base_url}/tasks", wait_until="domcontentloaded", timeout=15000)
                     page.locator('[data-slot="bounty-hall"]').wait_for(state="visible", timeout=10000)
                     del_merged_card = _wait_card_status(page, "del-1", "MERGED", timeout_ms=10000)
                     with page.expect_response(lambda r: "/api/bounties/del-1/revert" in r.url, timeout=30000):

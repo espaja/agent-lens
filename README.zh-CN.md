@@ -13,13 +13,13 @@ npm --prefix web ci
 
 | 页面 | 可以做什么 |
 | --- | --- |
-| 概览 `/` | 先看近期做了什么、进展和未确认的部分，点会话数核对原文。切换到「活动记录」检查调用，或切换到「用量统计」（`/?view=usage`）查看本机 Token、成本、热力图与配额进度。 |
+| 概览 `/` | 默认打开「近期工作」，查看进展并点击会话数核对原文；切换到「活动记录」（`/?view=activity`）可每 15 秒轮询并查看注意力分诊与工具调用；切换到「用量统计」（`/?view=usage`）查看本机 Token、成本、热力图与配额进度。 |
 | 事项 `/matters` | 核对下一步、历史决定和来源，复制交接内容。自动回放的引用与正式事项分开。 |
 | 会话 `/sessions` | 同步、搜索本机对话，把某一轮关联到事项，或查看诊断。 |
 | 配置 `/manage` | 找到规则、技能、Hook、插件和 MCP 服务，核对作用范围后再修改。 |
-| 任务 `/tasks` | 在隔离的 Git 工作树里执行任务，合并前查看检查结果、日志和改动。 |
+| 任务 `/tasks` | 在隔离的 Git 工作树里执行任务，合并前查看检查结果、日志和改动。通过概览、使用指南（顶部 `?` → `/guide`）、CLI 或直接访问 URL 进入，不占用顶部 4 个主标签。 |
 
-[近期工作](human/zh/recent-work.md)支持本机整理和离线 HTML 导出。概览打开时会读取最近事件。可搜索的对话归档在点击同步时更新。浏览和同步都不会调用模型。[数据来源与回放](human/zh/architecture.md)
+[近期工作](human/zh/recent-work.md)在打开或手动刷新时读取本地会话，支持本机整理和离线 HTML 导出。概览中的「活动记录」在页面可见时每 15 秒读取最近事件。可搜索的对话归档在点击同步时更新。浏览和同步都不会调用模型。[数据来源与回放](human/zh/architecture.md)
 
 项目原名 Agent Lens。保留已有的配置、数据库、`AGENT_LENS_*` 环境变量、`scripts/lens` 和安装版 `agent-lens` 命令，无需迁移数据。
 
@@ -27,4 +27,4 @@ npm --prefix web ci
 
 - [配置](human/zh/config-guide.md) · [清理与恢复](human/zh/health-guide.md) · [常见问题](human/zh/faq.md)
 - [界面设计](DESIGN.md) · [仓库规则](AGENTS.md)
-- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（或双击 `Backread Menu Bar.command`）启动原生 macOS 顶部菜单栏监控。
+- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（需 macOS 14+ 与 Xcode 命令行工具；源码目录也可双击 `Backread Menu Bar.command`）启动原生 macOS 顶部菜单栏监控。

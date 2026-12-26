@@ -43,7 +43,7 @@ from .models import (
     MAX_ALLOWED_TIMEOUT_SEC, MAX_BOUNTY_STRIKES, RevertRateLockedError, VALID_DEPENDENCY_POLICIES,
     VALID_EXECUTION_BACKENDS, VALID_EXECUTION_POLICIES, VALID_ISOLATION_MODES, VALID_MODES,
     compute_repo_hash, generate_bounty_id, load_manifest, merge_protected_paths, parse_bounty_file,
-    parse_iso_ts, resolve_agent_lens_home, resolve_repo_root, sanitize_bounty_id, utc_now_iso, write_bounty_file,
+    parse_iso_ts, resolve_agent_lens_home, resolve_repo_root, sanitize_bounty_id, sanitize_matter_code, utc_now_iso, write_bounty_file,
 )
 from .os_sandbox import SandboxPolicy, can_apply_seatbelt, is_seatbelt_available, verify_no_escaping_symlinks, wrap_command_with_seatbelt
 from .runner import (
@@ -1363,6 +1363,7 @@ def run_bounty_file(
                 hard_invariants=spec.hard_invariants, strikes=0, summary_line=f"Running attempt 1/{spec.max_strikes}",
                 owner_pid=os.getpid(), idle_timeout_sec=idle_t_int, max_timeout_sec=max_t_int, phase="worktree_prep",
                 run_started_at=run_started_iso, heartbeat_at=run_started_iso, heartbeat_source="spawn", execution_backend=resolved_backend,
+                matter_code=spec.matter_code,
             )
             active_run = _active_run if _active_run is not None else _register_active_run(repo_hash, spec.id)
     else:
@@ -1945,6 +1946,7 @@ def create_and_run_bounty(
     parent_id: str = "", dag_id: str = "", depends_on: Optional[Sequence[str]] = None,
     dependency_policy: str = "merged", auto_merge: bool = False,
     allowed_sensitive_paths: Optional[Sequence[str]] = None, isolation_mode: str = "best_effort",
+    matter_code: Any = "",
     run_sync: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
     runner_cmd: Optional[str] = None, proc_runner: Optional[ProcessGroupRunner] = None,
     desktop_poll_interval_sec: float = 1.0, desktop_startup_grace_sec: Optional[float] = None,
@@ -1996,6 +1998,7 @@ def create_and_run_bounty(
         if clean_iso == "os_enforced" and resolved_backend == "desktop_native":
             raise BountyError("os_sandbox_requires_headless_cli", "OS-enforced sandbox isolation requires headless_cli execution backend.", status_code=409)
         clean_asp = tuple(str(p).strip() for p in (allowed_sensitive_paths or ()) if isinstance(p, str) and p.strip())
+        clean_matter_code = sanitize_matter_code(matter_code)
         spec = BountySpec(
             id=eff_id, mode=clean_mode, max_strikes=max_strikes, objective=clean_obj, hard_invariants=clean_inv,
             oracle_cmd=eff_oracle, protected_paths=eff_prot, idle_timeout_sec=eff_idle, max_timeout_sec=eff_max,
@@ -2004,6 +2007,7 @@ def create_and_run_bounty(
             dag_id=sanitize_bounty_id(dag_id) if str(dag_id or "").strip() else "",
             depends_on=clean_deps, dependency_policy=clean_dp, auto_merge=bool(auto_merge),
             allowed_sensitive_paths=clean_asp, isolation_mode=clean_iso,
+            matter_code=clean_matter_code,
         )
         now_c = utc_now_iso()
         initial_row = ledger.create_bounty(
@@ -2020,6 +2024,7 @@ def create_and_run_bounty(
             heartbeat_source="" if clean_deps else "spawn", execution_backend=resolved_backend,
             execution_policy=clean_pol, parent_id=spec.parent_id, dag_id=spec.dag_id,
             depends_on=clean_deps, auto_merge=bool(auto_merge), allowed_sensitive_paths=clean_asp, isolation_mode=clean_iso,
+            matter_code=clean_matter_code,
         )
         if clean_deps:
             try:
@@ -2254,7 +2259,7 @@ def resume_bounty(
                     inv_t = tuple(str(x).strip() for x in json.loads(ri) if isinstance(x, str) and x.strip())
                 except (json.JSONDecodeError, ValueError, TypeError):
                     inv_t = ()
-            parsed_spec = BountySpec(id=clean_id, mode=str(row.get("mode") or "deliver"), max_strikes=max(1, min(MAX_BOUNTY_STRIKES, int(row.get("max_strikes") or 2))), objective=str(row.get("objective") or row.get("title") or clean_id), hard_invariants=inv_t, execution_backend=resolved_backend)
+            parsed_spec = BountySpec(id=clean_id, mode=str(row.get("mode") or "deliver"), max_strikes=max(1, min(MAX_BOUNTY_STRIKES, int(row.get("max_strikes") or 2))), objective=str(row.get("objective") or row.get("title") or clean_id), hard_invariants=inv_t, execution_backend=resolved_backend, matter_code=str(row.get("matter_code") or ""))
             bounty_path = write_bounty_file(resolved_repo, parsed_spec)
 
         eff_idle = eff_idle_ov if eff_idle_ov is not None else parsed_spec.idle_timeout_sec
@@ -3132,7 +3137,7 @@ def inspect_bounty(repo_root: pathlib.Path, bounty_id: str, *, agent_lens_home: 
     vis_avail, vis_reason = _cached_visual_probe_availability(resolved_repo)
     eff_pol = str(row.get("execution_policy") or DEFAULT_EXECUTION_POLICY).strip()
     payload = {
-        "ok": True, "id": clean_id, "status": status, "mode": mode, "revision": compute_bounty_row_revision(repo_hash, row), "executionBackend": _normalize_concrete_backend(row.get("execution_backend")),
+        "ok": True, "id": clean_id, "status": status, "mode": mode, "matterCode": str(row.get("matter_code") or "") or None, "revision": compute_bounty_row_revision(repo_hash, row), "executionBackend": _normalize_concrete_backend(row.get("execution_backend")),
         "executionPolicy": eff_pol if eff_pol in VALID_EXECUTION_POLICIES else DEFAULT_EXECUTION_POLICY,
         "strikes": strikes, "maxStrikes": max_s, "stopReason": stop_r, "bountyFile": str(row.get("bounty_file") or ""),
         "objective": str(row.get("objective") or ""), "hardInvariants": invs, "full_worktree_path": wt_s,
@@ -3431,6 +3436,7 @@ def create_dag_bounties(repo_root: pathlib.Path, *, dag_id: Optional[str] = None
                 f"Field 'autoMerge' must be a JSON boolean (true or false) for DAG node '{nid}'.",
                 status_code=400,
             )
+        clean_mc = sanitize_matter_code(pick(n, "matterCode", "matter_code", ""))
         spec = BountySpec(
             id=nid, mode=cm, max_strikes=rms, objective=co, hard_invariants=slist("hardInvariants", "hard_invariants"),
             oracle_cmd=ro.strip() if isinstance(ro, str) and ro.strip() else None,
@@ -3439,6 +3445,7 @@ def create_dag_bounties(repo_root: pathlib.Path, *, dag_id: Optional[str] = None
             dag_id=eff_dag_id, depends_on=tuple(cdeps), dependency_policy=dp, auto_merge=raw_am,
             allowed_sensitive_paths=slist("allowedSensitivePaths", "allowed_sensitive_paths"), isolation_mode=iso,
             repo=str(n.get("repo") or "").strip(), touch_scope=slist("touchScope", "touch_scope"), sensitive_paths=slist("sensitivePaths", "sensitive_paths"),
+            matter_code=clean_mc,
         )
         node_ids.append(nid)
         deps_by_node[nid] = cdeps
@@ -3485,7 +3492,7 @@ def create_dag_bounties(repo_root: pathlib.Path, *, dag_id: Optional[str] = None
                 spec, etitle, be, iso, dp, asp = prepared[nid]
                 is_def, is_root = spec.id in deferred_set, (not spec.depends_on and spec.id not in deferred_set)
                 ist, iph, isum = (("PAUSED", "awaiting_manual_approval", def_reasons.get(spec.id) or "Deferred in preflight (awaiting manual trigger)") if is_def else (("RUNNING", "queued", "Queued for execution") if is_root else ("PENDING", "awaiting_dependencies", f"Waiting on {', '.join(spec.depends_on[:3])}")))
-                ledger.create_bounty(repo_hash=repo_hash, repo_path=str(resolved_repo), bounty_id=spec.id, bounty_file=str(bp_by_id[nid]), title=etitle, mode=spec.mode, status=ist, max_strikes=spec.max_strikes, objective=spec.objective, hard_invariants=spec.hard_invariants, strikes=0, summary_line=isum, owner_pid=os.getpid() if is_root else None, phase=iph, run_started_at=now_dag if is_root else None, heartbeat_at=now_dag if is_root else None, heartbeat_source="spawn" if is_root else "", execution_backend=be, parent_id=spec.parent_id, dag_id=eff_dag_id, depends_on=spec.depends_on, auto_merge=spec.auto_merge, allowed_sensitive_paths=asp, isolation_mode=iso, execution_policy=spec.execution_policy, touch_scope=spec.touch_scope, sensitive_paths=spec.sensitive_paths)
+                ledger.create_bounty(repo_hash=repo_hash, repo_path=str(resolved_repo), bounty_id=spec.id, bounty_file=str(bp_by_id[nid]), title=etitle, mode=spec.mode, status=ist, max_strikes=spec.max_strikes, objective=spec.objective, hard_invariants=spec.hard_invariants, strikes=0, summary_line=isum, owner_pid=os.getpid() if is_root else None, phase=iph, run_started_at=now_dag if is_root else None, heartbeat_at=now_dag if is_root else None, heartbeat_source="spawn" if is_root else "", execution_backend=be, parent_id=spec.parent_id, dag_id=eff_dag_id, depends_on=spec.depends_on, auto_merge=spec.auto_merge, allowed_sensitive_paths=asp, isolation_mode=iso, execution_policy=spec.execution_policy, touch_scope=spec.touch_scope, sensitive_paths=spec.sensitive_paths, matter_code=spec.matter_code)
                 if spec.depends_on:
                     with ledger._tx_immediate() as conn:
                         validate_and_insert_dependencies(conn, repo_hash, spec.id, spec.depends_on, dependency_policy=dp)
@@ -3670,7 +3677,7 @@ def resolve_attention_inbox_batch(
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: recent, sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
+    parser = argparse.ArgumentParser(prog="backread", description="Backread local workbench and tasks.", epilog="Also available: recent, usage, menubar, sync-sessions, matters, write-card, replay, release:host. Run a command with --help for details.")
     sub = parser.add_subparsers(dest="command")
 
     def _add(name: str, *, need_id: bool = False, with_json: bool = True) -> argparse.ArgumentParser:

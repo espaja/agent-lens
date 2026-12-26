@@ -438,7 +438,7 @@ export function BountyHall({
         void runCardMutation(id, repoPath, () => pauseBounty(id, undefined, undefined, repoPath));
       }
     },
-    [openInspect, runCardMutation, tx],
+    [bounties, openInspect, runCardMutation, tx],
   );
 
   const renderCardConfirm = (item: BountyListItem, key: string) => {

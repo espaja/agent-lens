@@ -288,6 +288,7 @@ export interface BountyListItem {
   heartbeat: BountyHeartbeat | null;
   parentId: string | null;
   dagId: string | null;
+  matterCode?: string | null;
   dependsOn: string[];
   blockedBy: string | null;
   stopReason: string;
@@ -364,6 +365,7 @@ export interface BountyLinkageResponse {
 export interface AttentionInboxItem {
   attentionId: string;
   bountyId: string;
+  matterCode?: string | null;
   repoId?: string;
   repoPath?: string;
   repoName?: string;
@@ -469,6 +471,7 @@ export interface BountyInspectResponse {
   id: string;
   status: BountyStatus;
   mode: BountyMode;
+  matterCode?: string | null;
   revision?: string;
   executionBackend: ConcreteExecutionBackend;
   executionPolicy?: BountyExecutionPolicy;
@@ -513,6 +516,7 @@ export interface BountyCreatePayload {
   maxTimeoutSec?: number;
   parentId?: string;
   dagId?: string;
+  matterCode?: string;
   dependsOn?: string[];
   dependencyPolicy?: "merged" | "gate_passed";
   autoMerge?: boolean;
@@ -557,6 +561,7 @@ export interface BundlePreflightTask {
   title: string;
   mode: BountyMode;
   repo: string;
+  matterCode?: string | null;
   repoPath: string;
   repoName: string;
   dependsOn: string[];

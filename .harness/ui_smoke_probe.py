@@ -387,7 +387,7 @@ DOM_AUDIT_JS = r"""
       errors.push('Topbar still contains forbidden "闭环" menu copy');
     }
 
-    const expectedTabs = ['bounties', 'matters', 'sessions', 'manage', 'tasks'];
+    const expectedTabs = ['bounties', 'matters', 'sessions', 'manage'];
     for (const tabName of expectedTabs) {
       const tabEl = topbar.querySelector(`[data-nav-tab="${tabName}"]`);
       if (!tabEl || !isVisible(tabEl)) {

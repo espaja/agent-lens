@@ -16,18 +16,22 @@ def stage_host(root: Path, host: Path) -> None:
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", "mock_fixtures.py")
     shutil.copytree(root / "lens_data", host / "lens_data", ignore=ignore)
     shutil.copytree(root / "web/dist", host / "web/dist", ignore=ignore)
+    if not (root / "macos/BackreadMenuBar.swift").is_file():
+        raise ValueError("Missing macos/BackreadMenuBar.swift")
+    shutil.copytree(root / "macos", host / "macos", ignore=ignore)
     (host / "scripts").mkdir()
     (host / "bin").mkdir()
-    for name in ("lens", "dev.sh", "release_host.sh", "bounty_runner.sh"):
+    for name in ("lens", "dev.sh", "release_host.sh", "bounty_runner.sh", "menubar.sh"):
         target = host / "scripts" / name
         shutil.copy2(root / "scripts" / name, target)
         target.chmod(0o755)
     for command in ("backread", "agent-lens"):
         shutil.copy2(host / "scripts/lens", host / "bin" / command)
     (host / "scripts/backread").symlink_to("lens")
-    subprocess.run([str(host / "bin/backread"), "replay", "--help"], cwd=host,
-                   env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
-                   stdout=subprocess.DEVNULL, check=True)
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    for probe_args in (["replay", "--help"], ["menubar", "--help"]):
+        subprocess.run([str(host / "bin/backread"), *probe_args], cwd=host,
+                       env=clean_env, stdout=subprocess.DEVNULL, check=True)
 
 
 def install(root: Path, home: Path) -> None:
@@ -40,6 +44,8 @@ def install(root: Path, home: Path) -> None:
         stage_host(root, staged)
         # Preflight every managed path before touching the installed runtime.
         entries = [Path("lens_data"), Path("web/dist")]
+        if (staged / "macos").is_dir():
+            entries.append(Path("macos"))
         for folder in ("bin", "scripts"):
             entries.extend(child.relative_to(staged) for child in (staged / folder).iterdir())
         for name in entries:

@@ -134,7 +134,8 @@ CREATE TABLE IF NOT EXISTS bounties (
     blocker_json TEXT NOT NULL DEFAULT '{}', allowed_sensitive_paths_json TEXT NOT NULL DEFAULT '[]',
     isolation_mode TEXT NOT NULL DEFAULT 'best_effort', execution_policy TEXT NOT NULL DEFAULT 'turbo',
     risk_ack_json TEXT NOT NULL DEFAULT '{}', touch_scope_json TEXT NOT NULL DEFAULT '[]',
-    sensitive_paths_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (repo_hash, id)
+    sensitive_paths_json TEXT NOT NULL DEFAULT '[]', matter_code TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (repo_hash, id)
 );
 CREATE TABLE IF NOT EXISTS gate_runs (
     run_id INTEGER PRIMARY KEY AUTOINCREMENT, repo_hash TEXT NOT NULL, bounty_id TEXT NOT NULL,
@@ -232,6 +233,7 @@ _UPDATABLE_COLUMNS = frozenset({
     "lease_epoch", "active_lease_token", "lease_boot_id", "run_started_mono", "heartbeat_mono", "lease_expires_mono",
     "parent_id", "dag_id", "depends_on_json", "auto_merge", "blocker_json", "allowed_sensitive_paths_json",
     "isolation_mode", "execution_policy", "risk_ack_json", "touch_scope_json", "sensitive_paths_json",
+    "matter_code",
 })
 
 _BOUNTIES_MIGRATIONS = (
@@ -247,6 +249,7 @@ _BOUNTIES_MIGRATIONS = (
     ("allowed_sensitive_paths_json", "TEXT DEFAULT '[]'"), ("isolation_mode", "TEXT DEFAULT 'best_effort'"),
     ("execution_policy", "TEXT DEFAULT 'turbo'"), ("risk_ack_json", "TEXT DEFAULT '{}'"),
     ("touch_scope_json", "TEXT DEFAULT '[]'"), ("sensitive_paths_json", "TEXT DEFAULT '[]'"),
+    ("matter_code", "TEXT DEFAULT ''"),
 )
 _GATE_RUNS_MIGRATIONS = (
     ("started_at", "TEXT DEFAULT ''"), ("runner_exit_code", "INTEGER DEFAULT 0"), ("runner_duration_ms", "INTEGER DEFAULT 0"),
@@ -440,6 +443,7 @@ class BountyLedger:
         depends_on: Sequence[str] = (), auto_merge: bool = False, allowed_sensitive_paths: Sequence[str] = (),
         isolation_mode: str = "best_effort", execution_policy: str = "turbo",
         touch_scope: Sequence[str] = (), sensitive_paths: Sequence[str] = (),
+        matter_code: str = "",
     ) -> Dict[str, Any]:
         if not isinstance(status, str) or status not in VALID_STATUSES:
             raise InvalidStateError("invalid_bounty_status", f"Unknown bounty status: {status!r}.", extra={"status": status})
@@ -460,8 +464,8 @@ class BountyLedger:
                         hard_invariants_json, impossible_archived, owner_pid, phase, heartbeat_at, heartbeat_source,
                         idle_timeout_sec, max_timeout_sec, run_started_at, execution_backend, parent_id, dag_id,
                         depends_on_json, auto_merge, allowed_sensitive_paths_json, isolation_mode, execution_policy,
-                        touch_scope_json, sensitive_paths_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        touch_scope_json, sensitive_paths_json, matter_code, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         bounty_id, repo_hash, repo_path, bounty_file, title, mode, status, int(strikes), int(max_strikes),
                         branch_name, worktree_path, base_commit, head_commit, safe_summary, objective, jd(hard_invariants),
@@ -471,7 +475,7 @@ class BountyLedger:
                         run_started_at if run_started_at is not None else (now if status == "RUNNING" else None),
                         eff_backend, str(parent_id or ""), str(dag_id or ""), jd(depends_on), 1 if auto_merge else 0,
                         jd(allowed_sensitive_paths), str(isolation_mode or "best_effort"), str(execution_policy or "turbo"),
-                        jd(touch_scope), jd(sensitive_paths), now, now,
+                        jd(touch_scope), jd(sensitive_paths), str(matter_code or ""), now, now,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -693,6 +697,7 @@ class BountyLedger:
             "mergeCommitSha": row.get("merge_commit_sha") or None, "impossibleArchived": bool(row.get("impossible_archived")),
             "createdAt": str(row["created_at"]), "updatedAt": str(row["updated_at"]), "heartbeat": build_heartbeat_from_row(row),
             "parentId": str(row.get("parent_id") or "") or None, "dagId": str(row.get("dag_id") or "") or None,
+            "matterCode": str(row.get("matter_code") or "") or None,
             "dependsOn": depends_on, "blockedBy": blocked_by, "stopReason": str(row.get("stop_reason") or ""),
             "openAnnotationsCount": max(0, int(row.get("open_annotations_count") or 0)),
             "attentionCategory": str(row["attention_category"]) if row.get("attention_category") else None,

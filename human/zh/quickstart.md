@@ -17,11 +17,11 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 ## 第一次使用
 
-在概览中选中会话，用左右箭头或拖动时间线查看调用。进入会话页，点同步建立可搜索的归档。把有用的那一轮关联到事项。修改配置前先看清所选项目。
+概览默认打开「近期工作」。切换到「概览 → 活动记录」（`/?view=activity`）查看注意力分诊、选中最近会话，再用左右箭头或拖动时间线检查调用。进入会话页，点同步建立可搜索的归档，把有用的那一轮关联到事项。修改配置前先看清所选项目。点击顶部右侧 `?` 可随时打开内置使用指南（`/guide`）。
 
 ## 执行任务
 
-用 `./scripts/backread doctor --repo /path/to/repo` 检查执行环境，并核对目标仓库的验证命令和保护路径。用 `./scripts/backread preflight plan.md` 检查计划，不会启动任务。用 `import plan.md --dry-run` 预览导入。[计划示例](../../.agents/skills/bounty-author/SKILL.md)
+可通过概览、使用指南或直接访问 `/tasks` 打开任务页。用 `./scripts/backread doctor --repo /path/to/repo` 检查执行环境，并核对目标仓库的验证命令和保护路径。用 `./scripts/backread preflight plan.md` 检查计划，不会启动任务。用 `./scripts/backread import plan.md --dry-run` 预览导入。[计划示例](../../.agents/skills/bounty-author/SKILL.md)
 
 ## Git 检查
 
@@ -40,3 +40,9 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 ## 独立安装
 
 `./scripts/backread release:host` 会先执行完整验收，通过后才替换 `${AGENT_LENS_HOME:-~/.agent-lens}/host` 下的程序。可以传入 `--home /path/to/installation` 单独试装。在对应目录下运行 `host/bin/backread serve --repo /path/to/repo`。安装版不含示例数据。旧参数 `--skip-build` 也不能跳过验收。
+
+| 能力 | 源码目录（`./scripts/backread`） | 独立安装（`host/bin/backread`） | 说明 |
+| --- | --- | --- | --- |
+| 工作台（`serve`）、`recent`、`usage`、`matters`、`sync-sessions`、`replay` 与任务 CLI | 支持 | 支持 | 独立安装直接使用预构建的 `web/dist`，无需 Node.js。 |
+| 原生菜单栏监控（`menubar`） | 支持 | 支持 | 需 macOS 14+ 及 `swiftc`（`xcode-select --install`）；`Backread Menu Bar.command` 仅在源码目录提供。 |
+| `--mock-only`、`release:host`、`./.harness/merge_gate.sh` | 支持 | 不支持 | 仅限源码目录（示例数据与验收工具不打入发布包）。 |

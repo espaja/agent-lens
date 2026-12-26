@@ -206,6 +206,7 @@ def _project_bounty_item(item: Dict[str, Any]) -> Dict[str, Any]:
         "kind": "bounty",
         "id": item["bountyId"],
         "bountyId": item["bountyId"],
+        "matterCode": item.get("matterCode"),
         "attentionId": item["attentionId"],
         "repoId": item["repoId"],
         "repoPath": item["repoPath"],

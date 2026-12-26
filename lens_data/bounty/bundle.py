@@ -35,6 +35,7 @@ from .models import (
     resolve_agent_lens_home,
     resolve_repo_root,
     sanitize_bounty_id,
+    sanitize_matter_code,
 )
 
 BUNDLE_PROTOCOL_VERSION = 1
@@ -269,6 +270,7 @@ def _parse_json_task(raw_task: Mapping[str, Any], *, default_repo: str = "", idx
             f"Bundle task '{bounty_id}': 'autoMerge' must be a JSON boolean (true or false).",
             status_code=400,
         )
+    matter_code = sanitize_matter_code(_pick(raw_task, "matterCode", "matter_code", ""))
     return BountySpec(
         id=bounty_id, mode=raw_mode, max_strikes=raw_ms, objective=objective, hard_invariants=hard_invariants,
         oracle_cmd=raw_oracle.strip() if isinstance(raw_oracle, str) and raw_oracle.strip() else None,
@@ -283,6 +285,7 @@ def _parse_json_task(raw_task: Mapping[str, Any], *, default_repo: str = "", idx
         repo=raw_repo,
         touch_scope=_clean_rel_list(_pick(raw_task, "touchScope", "touch_scope"), field_name="touch_scope"),
         sensitive_paths=_clean_rel_list(_pick(raw_task, "sensitivePaths", "sensitive_paths"), field_name="sensitive_paths"),
+        matter_code=matter_code,
     )
 
 
@@ -660,6 +663,7 @@ def preflight_bounty_bundle(
         )
         task_reports.append({
             "id": sp.id, "title": sp.title, "mode": sp.mode, "repo": sp.repo,
+            "matterCode": sp.matter_code or None,
             "repoPath": rp_str or "", "repoName": rname or sp.repo or "",
             "dependsOn": list(sp.depends_on), "touchScope": list(sp.touch_scope),
             "sensitivePaths": list(sp.sensitive_paths), "allowedSensitivePaths": list(sp.allowed_sensitive_paths),
@@ -799,6 +803,8 @@ def import_bounty_bundle(
         }
         if sp.oracle_cmd:
             node["oracleCmd"] = sp.oracle_cmd
+        if sp.matter_code:
+            node["matterCode"] = sp.matter_code
         if sp.protected_paths is not None:
             node["protectedPaths"] = list(sp.protected_paths)
         if tid in eff_deferred:

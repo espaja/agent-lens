@@ -76,6 +76,7 @@ export interface AttentionItem {
   repoPath?: string;
   repoName?: string;
   bountyId?: string;
+  matterCode?: string | null;
   attentionId?: string;
   bountyStatus?: BountyStatus;
   mode?: BountyMode;

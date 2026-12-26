@@ -252,9 +252,14 @@ class TestContractParityAndInvariants(unittest.TestCase):
                 self.assertEqual(json.loads(body.decode("utf-8"))["error"], "mock_mode_disabled")
 
             # Exercise the real packaging step without recursively starting the release gate.
-            from scripts._package_host import stage_host
+            from scripts._package_host import install, stage_host
             stage_host(REPO_ROOT, home / "host")
             self.assertFalse((home / "host" / "lens_data" / "bounty" / "mock_fixtures.py").exists())
+            self.assertTrue((home / "host" / "scripts" / "menubar.sh").is_file())
+            self.assertTrue((home / "host" / "macos" / "BackreadMenuBar.swift").is_file())
+            install(REPO_ROOT, home / "installed")
+            self.assertTrue((home / "installed" / "host" / "scripts" / "menubar.sh").is_file())
+            self.assertTrue((home / "installed" / "host" / "macos" / "BackreadMenuBar.swift").is_file())
 
     def test_bounded_liveness_stale_running_reconciled_and_failure_empty_diff_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:

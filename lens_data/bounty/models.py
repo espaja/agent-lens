@@ -187,6 +187,19 @@ def sanitize_bounty_id(raw_id: str) -> str:
     return cleaned
 
 
+def sanitize_matter_code(raw: Any) -> str:
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise BountyParseError("Field 'matter_code' must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned or "\x00" in cleaned or not _BOUNTY_ID_RE.match(cleaned):
+        raise BountyParseError(f"Invalid matter_code {raw!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$")
+    return cleaned.lower() if cleaned.lower().startswith("m-") else cleaned
+
+
 def generate_bounty_id(mode: str, objective: str = "") -> str:
     prefix = "exp" if mode == "explore" else "dlv"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -287,6 +300,7 @@ class BountySpec:
     repo: str = ""
     touch_scope: Tuple[str, ...] = ()
     sensitive_paths: Tuple[str, ...] = ()
+    matter_code: str = ""
 
     def __post_init__(self) -> None:
         if not self.title:
@@ -484,6 +498,9 @@ def parse_bounty_markdown(text: str, file_path: Optional[pathlib.Path] = None) -
     if not isinstance(raw_am, bool):
         raise BountyError("invalid_boolean_field", f"Frontmatter 'auto_merge' must be a boolean (true or false), got {raw_am!r}.", status_code=400)
 
+    raw_matter_code = fm["matter_code"] if "matter_code" in fm else fm.get("matterCode")
+    matter_code = sanitize_matter_code(raw_matter_code)
+
     return BountySpec(
         id=bounty_id, mode=mode, max_strikes=max_strikes, objective=objective, hard_invariants=hard_invariants,
         oracle_cmd=oracle_cmd, protected_paths=_fm_rel_paths(fm, "protected_paths", optional=True),
@@ -500,6 +517,7 @@ def parse_bounty_markdown(text: str, file_path: Optional[pathlib.Path] = None) -
         isolation_mode=_fm_enum(fm, "isolation_mode", VALID_ISOLATION_MODES, "best_effort", require_str=False),
         repo=repo, touch_scope=_fm_rel_paths(fm, "touch_scope", strip_dot_slash=True) or (),
         sensitive_paths=_fm_rel_paths(fm, "sensitive_paths", strip_dot_slash=True) or (),
+        matter_code=matter_code,
     )
 
 
@@ -527,6 +545,7 @@ def render_bounty_markdown(spec: BountySpec) -> str:
         (bool(spec.dependency_policy and spec.dependency_policy != "merged"), f"dependency_policy: {spec.dependency_policy}"),
         (bool(spec.auto_merge), "auto_merge: true"),
         (bool(spec.repo), f"repo: {q(spec.repo)}"),
+        (bool(spec.matter_code), f"matter_code: {spec.matter_code}"),
         (bool(spec.isolation_mode and spec.isolation_mode != "best_effort"), f"isolation_mode: {spec.isolation_mode}"),
     ):
         if cond:

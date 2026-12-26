@@ -150,8 +150,10 @@ class LayeredGates(unittest.TestCase):
         other = home / "host/other"
         other.parent.mkdir(parents=True)
         other.write_text("local")
-        for name in ("_package_host.py", "dev.sh", "bounty_runner.sh"):
+        for name in ("_package_host.py", "dev.sh", "bounty_runner.sh", "menubar.sh"):
             shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
+        shutil.copytree(ROOT / "macos", self.root / "macos",
+                        ignore=shutil.ignore_patterns(".DS_Store"))
         shutil.copytree(ROOT / "lens_data", self.root / "lens_data",
                         ignore=shutil.ignore_patterns("__pycache__"))
         self.write(".harness/merge_gate.sh",
@@ -161,6 +163,8 @@ class LayeredGates(unittest.TestCase):
         self.assertEqual((home / "host/web/dist/index.html").read_text().strip(), "verified")
         self.assertEqual(other.read_text(), "local")
         self.assertFalse((home / "host/lens_data/bounty/mock_fixtures.py").exists())
+        self.assertTrue((home / "host/scripts/menubar.sh").is_file())
+        self.assertTrue((home / "host/macos/BackreadMenuBar.swift").is_file())
         self.assertTrue(os.access(home / "host/bin/backread", os.X_OK))
 
 

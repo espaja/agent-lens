@@ -654,6 +654,7 @@ def _handle_bounty_post(
                 auto_merge=auto_merge,
                 allowed_sensitive_paths=_str_list(payload.get("allowedSensitivePaths")),
                 isolation_mode=str(payload.get("isolationMode") or "best_effort"),
+                matter_code=payload["matterCode"] if "matterCode" in payload else payload.get("matter_code"),
                 run_sync=run_sync, agent_lens_home=agent_lens_home,
             )
             return _json_response_no_cors(HTTPStatus.OK if (run_sync or launch_mode == "open_app") else HTTPStatus.ACCEPTED, res)

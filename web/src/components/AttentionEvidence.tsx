@@ -182,6 +182,25 @@ export function AttentionEvidence({
     }
   };
 
+  const normalizedMatterCode = (item?.matterCode || "").trim().toLowerCase();
+  const linkedMatters = useMemo(() => {
+    if (!item) return [];
+    const out: MatterProfileItem[] = [];
+    const seen = new Set<string>();
+    for (const m of matters) {
+      const matchCode =
+        Boolean(normalizedMatterCode) &&
+        (m.code.trim().toLowerCase() === normalizedMatterCode ||
+          m.id.trim().toLowerCase() === normalizedMatterCode);
+      const matchSession = Boolean(item.sessionId) && Boolean(m.linkedSessionIds?.includes(item.sessionId || ""));
+      if ((matchCode || matchSession) && !seen.has(m.id)) {
+        seen.add(m.id);
+        out.push(m);
+      }
+    }
+    return out;
+  }, [item, matters, normalizedMatterCode]);
+
   if (!item) {
     return (
       <div className="br-evidence-pane">
@@ -191,9 +210,7 @@ export function AttentionEvidence({
   }
 
   const agentLabel = item.agent === "task" ? (zh ? "执行任务" : "Task") : names[item.agent] || item.agent;
-  const linkedMatters = item.sessionId
-    ? matters.filter((m) => m.linkedSessionIds?.includes(item.sessionId || ""))
-    : [];
+  const fallbackMatterCode = linkedMatters.length === 0 && item.matterCode ? item.matterCode : null;
   const canMirror = Boolean(
     bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
   );
@@ -278,6 +295,30 @@ export function AttentionEvidence({
             onClick={() => onOpenTask(item.bountyId || item.id, item.repoPath)}
           >
             <span>{t("attention.evidence.openTask", undefined, locale)}</span>
+            <ArrowUpRight size={14} aria-hidden="true" />
+          </button>
+        )}
+
+        {item.kind !== "session" &&
+          linkedMatters.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              data-action="open-linked-matter"
+              onClick={() => onMatter(m.code)}
+            >
+              <span>{m.displayTitle}</span>
+              <ArrowUpRight size={14} aria-hidden="true" />
+            </button>
+          ))}
+
+        {item.kind !== "session" && fallbackMatterCode && (
+          <button
+            type="button"
+            data-action="open-linked-matter"
+            onClick={() => onMatter(fallbackMatterCode)}
+          >
+            <span>{zh ? `事项 · ${fallbackMatterCode}` : `Matter · ${fallbackMatterCode}`}</span>
             <ArrowUpRight size={14} aria-hidden="true" />
           </button>
         )}

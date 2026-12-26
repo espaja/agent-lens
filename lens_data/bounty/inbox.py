@@ -166,6 +166,7 @@ def list_attention_inbox(ledger: Any, repo_hash: str) -> Dict[str, Any]:
         rid = str(att.get("rule_id") or "")
         items.append({
             "attentionId": aid, "repoId": repo_hash, "bountyId": bid, "bountyTitle": str(b_row["title"]),
+            "matterCode": str(b_row.get("matter_code") or "") or None,
             "bountyStatus": b_st, "mode": mode, "category": cat, "severity": str(att["severity"]),
             "ruleId": rid, "revision": compute_attention_revision(repo_hash, b_row, attention_id=aid, rule_id=rid, evidence_json=str(att.get("evidence_json") or "")),
             "title": str(att["title"]), "detail": str(att.get("detail") or ""),
@@ -187,6 +188,7 @@ def list_attention_inbox(ledger: Any, repo_hash: str) -> Dict[str, Any]:
         aid = f"live-{bid}"
         items.append({
             "attentionId": aid, "repoId": repo_hash, "bountyId": bid, "bountyTitle": str(b_row["title"]),
+            "matterCode": str(b_row.get("matter_code") or "") or None,
             "bountyStatus": b_st, "mode": mode, "category": cat, "severity": sev, "ruleId": stop_reason,
             "revision": compute_attention_revision(repo_hash, b_row, attention_id=aid, rule_id=stop_reason),
             "title": f"{prefix}: {b_row['title']}"[:180], "detail": str(b_row.get("summary_line") or "")[:240],

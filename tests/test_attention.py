@@ -786,6 +786,112 @@ class TestAttentionProjection(unittest.TestCase):
                 for wc in writer_conn_holder:
                     wc.close()
 
+    def test_optional_matter_code_linkage_roundtrip_api_bundle_and_attention(self) -> None:
+        from lens_data.bounty.bundle import import_bounty_bundle, preflight_bounty_bundle
+        from lens_data.bounty.models import BountyParseError, parse_bounty_markdown, render_bounty_markdown
+
+        # 1. Markdown frontmatter parse/render round-trip + normalization + invalid rejection
+        md = "---\nid: mc-md-1\nmode: deliver\nmatter_code: M-A1B2\n---\n\n## Objective\nLink task to matter.\n"
+        spec = parse_bounty_markdown(md)
+        self.assertEqual(spec.matter_code, "m-a1b2")
+        rendered = render_bounty_markdown(spec)
+        self.assertIn("matter_code: m-a1b2", rendered)
+        self.assertEqual(parse_bounty_markdown(rendered).matter_code, "m-a1b2")
+        with self.assertRaises(BountyParseError):
+            parse_bounty_markdown("---\nid: mc-bad\nmode: deliver\nmatter_code: ../escape\n---\n## Objective\nBad\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "repo"
+            home = root / "lens-home"
+            _init_repo(repo)
+            store = SessionStore(home_dir=root, code_root=root, global_agents_dir=root / ".agents", gemini_dir=root / ".gemini")
+
+            # 2. Legacy DB without matter_code column migrates cleanly
+            home.mkdir(parents=True, exist_ok=True)
+            legacy_db = home / "ledger.db"
+            con = sqlite3.connect(str(legacy_db))
+            con.execute(
+                """CREATE TABLE bounties (
+                    id TEXT NOT NULL, repo_hash TEXT NOT NULL, repo_path TEXT NOT NULL, bounty_file TEXT NOT NULL,
+                    title TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+                    strikes INTEGER NOT NULL DEFAULT 0, max_strikes INTEGER NOT NULL DEFAULT 2,
+                    branch_name TEXT NOT NULL DEFAULT '', worktree_path TEXT NOT NULL DEFAULT '',
+                    base_commit TEXT NOT NULL DEFAULT '', head_commit TEXT NOT NULL DEFAULT '', merge_commit_sha TEXT,
+                    summary_line TEXT NOT NULL DEFAULT '', objective TEXT NOT NULL DEFAULT '',
+                    hard_invariants_json TEXT NOT NULL DEFAULT '[]', last_gate_report_json TEXT,
+                    impossible_archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (repo_hash, id)
+                )"""
+            )
+            con.commit()
+            con.close()
+            ledger = BountyLedger(home)
+            with ledger._connect() as conn:
+                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(bounties)").fetchall()}
+            self.assertIn("matter_code", cols)
+
+            # 3. POST /api/bounties rejects invalid matterCode (400) and persists valid matterCode
+            for bad_val in (123, True, "../bad", "bad/slash"):
+                st_bad, _h, body_bad = dispatch_request(
+                    "POST", "/api/bounties", store=store, repo_path=repo, agent_lens_home=home,
+                    body=json.dumps({
+                        "mode": "deliver", "objective": "Bad matterCode", "matterCode": bad_val,
+                        "launchMode": "open_app",
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400, f"Expected 400 for matterCode={bad_val!r}: {body_bad!r}")
+
+            st_ok, _h, body_ok = dispatch_request(
+                "POST", "/api/bounties", store=store, repo_path=repo, agent_lens_home=home,
+                body=json.dumps({
+                    "id": "mc-api-1", "mode": "deliver", "objective": "Track matter work",
+                    "matterCode": "M-F00D", "launchMode": "open_app",
+                }).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200, body_ok.decode("utf-8"))
+            created_card = json.loads(body_ok.decode("utf-8"))["bounty"]
+            self.assertEqual(created_card["matterCode"], "m-f00d")
+
+            # Verify GET /api/bounties, /inspect, /inbox, and /api/attention all surface matterCode
+            st_ls, _h, body_ls = dispatch_request("GET", "/api/bounties", store=store, repo_path=repo, agent_lens_home=home)
+            self.assertEqual(st_ls, 200)
+            by_id = {b["id"]: b for b in json.loads(body_ls.decode("utf-8"))["bounties"]}
+            self.assertEqual(by_id["mc-api-1"]["matterCode"], "m-f00d")
+
+            st_in, _h, body_in = dispatch_request("GET", "/api/bounties/mc-api-1/inspect", store=store, repo_path=repo, agent_lens_home=home)
+            self.assertEqual(st_in, 200)
+            self.assertEqual(json.loads(body_in.decode("utf-8"))["matterCode"], "m-f00d")
+
+            st_ib, _h, body_ib = dispatch_request("GET", "/api/bounties/inbox", store=store, repo_path=repo, agent_lens_home=home)
+            self.assertEqual(st_ib, 200)
+            ib_items = {it["bountyId"]: it for it in json.loads(body_ib.decode("utf-8"))["items"]}
+            self.assertEqual(ib_items["mc-api-1"]["matterCode"], "m-f00d")
+
+            st_att, _h, body_att = dispatch_request(
+                "GET", "/api/attention", store=store,
+                host="127.0.0.1:4318", origin="http://127.0.0.1:4318",
+                repo_path=repo, agent_lens_home=home,
+            )
+            self.assertEqual(st_att, 200)
+            att_bounties = {it["bountyId"]: it for it in json.loads(body_att.decode("utf-8"))["items"] if it.get("kind") == "bounty"}
+            self.assertEqual(att_bounties["mc-api-1"]["matterCode"], "m-f00d")
+
+            # 4. Bundle preflight + paused import + DAG preserve matterCode
+            bundle_json = json.dumps({
+                "version": 1,
+                "tasks": [
+                    {"id": "mc-bundle-1", "mode": "deliver", "objective": "Bundle task", "matterCode": "M-BEEF"},
+                ],
+            })
+            pf = preflight_bounty_bundle(bundle_json, default_repo=repo, allowed_repos=[repo], agent_lens_home=home)
+            self.assertEqual(pf["tasks"][0]["matterCode"], "m-beef")
+            imp = import_bounty_bundle(
+                bundle_json, default_repo=repo, allowed_repos=[repo], agent_lens_home=home, paused_only=True,
+            )
+            self.assertTrue(imp["ok"])
+            self.assertEqual(imp["bounties"][0]["matterCode"], "m-beef")
+
 
 if __name__ == "__main__":
     unittest.main()
