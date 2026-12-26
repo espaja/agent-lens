@@ -194,8 +194,35 @@ _STRICT_OPTION2_EXACT_PATHS = frozenset({
 })
 
 
+_MATTER_GOAL_ACTION_SUFFIXES = (
+    "/goal",
+    "/goal-enable",
+    "/goal-bind",
+    "/goal-save",
+    "/goal-unbind",
+    "/side-effects",
+    "/side-effects-decide",
+)
+
+
+def _parse_matter_goal_route(path: str) -> Optional[Tuple[str, str]]:
+    if not path.startswith("/api/matters/"):
+        return None
+    rest = path[len("/api/matters/") :]
+    if "/" not in rest:
+        return None
+    parts = rest.split("/")
+    if len(parts) != 2:
+        return None
+    code = unquote(parts[0]).strip()
+    action = parts[1].strip()
+    if not code or f"/{action}" not in _MATTER_GOAL_ACTION_SUFFIXES:
+        return None
+    return code, action
+
+
 def _is_strict_option2_path(path: str) -> bool:
-    return path in _STRICT_OPTION2_EXACT_PATHS
+    return path in _STRICT_OPTION2_EXACT_PATHS or _parse_matter_goal_route(path) is not None
 
 
 def _is_sensitive_matter_path(path: str, verb: str = "") -> bool:
@@ -617,6 +644,94 @@ def dispatch_request(
             )
             return _json_response_no_cors(st, res_obj)
         if path == "/api/matters" or path.startswith("/api/matters/"):
+            goal_route = _parse_matter_goal_route(path)
+            if goal_route is not None:
+                code_g, action_g = goal_route
+                try:
+                    if action_g == "goal-enable":
+                        from .goals.contract import enable_managed_goal
+                        allow_lo = _strict_bool(payload, "allowLocalOnly", False)
+                        raw_repos = payload.get("allowedRepos")
+                        if raw_repos is not None and not isinstance(raw_repos, list):
+                            raise LensApiError("invalid_allowed_repos", "allowedRepos must be a list of paths.", status_code=400)
+                        res_g = enable_managed_goal(
+                            code_g,
+                            allow_local_only=allow_lo,
+                            allowed_repos=_str_list(raw_repos) if raw_repos is not None else None,
+                            soft_budget_usd=payload.get("softBudgetUsd"),
+                            home_dir=store.home_dir,
+                            code_root=store.code_root,
+                            gemini_dir=store.gemini_dir,
+                            default_repo=repo_path,
+                            agent_lens_home=agent_lens_home,
+                        )
+                        return _json_response_no_cors(HTTPStatus.OK, res_g)
+                    if action_g == "goal-bind":
+                        from .goals.contract import bind_readonly_goal
+                        allow_lo = _strict_bool(payload, "allowLocalOnly", False)
+                        raw_p = payload.get("path")
+                        if not isinstance(raw_p, str) or not raw_p.strip():
+                            raise LensApiError("invalid_goal_path", "Field 'path' must be a non-empty string.", status_code=400)
+                        raw_repos = payload.get("allowedRepos")
+                        if raw_repos is not None and not isinstance(raw_repos, list):
+                            raise LensApiError("invalid_allowed_repos", "allowedRepos must be a list of paths.", status_code=400)
+                        res_g = bind_readonly_goal(
+                            code_g,
+                            raw_p,
+                            allow_local_only=allow_lo,
+                            allowed_repos=_str_list(raw_repos) if raw_repos is not None else None,
+                            soft_budget_usd=payload.get("softBudgetUsd"),
+                            home_dir=store.home_dir,
+                            code_root=store.code_root,
+                            gemini_dir=store.gemini_dir,
+                            default_repo=repo_path,
+                            agent_lens_home=agent_lens_home,
+                        )
+                        return _json_response_no_cors(HTTPStatus.OK, res_g)
+                    if action_g == "goal-save":
+                        from .goals.contract import save_goal_contract
+                        raw_content = payload.get("content") if "content" in payload else None
+                        if raw_content is not None and not isinstance(raw_content, str):
+                            raise LensApiError("invalid_goal_content", "Field 'content' must be a string.", status_code=400)
+                        raw_repos = payload.get("allowedRepos")
+                        if raw_repos is not None and not isinstance(raw_repos, list):
+                            raise LensApiError("invalid_allowed_repos", "allowedRepos must be a list of paths.", status_code=400)
+                        res_g = save_goal_contract(
+                            code_g,
+                            content=raw_content,
+                            has_soft_budget=("softBudgetUsd" in payload),
+                            soft_budget_usd=payload.get("softBudgetUsd"),
+                            allowed_repos=_str_list(raw_repos) if raw_repos is not None else None,
+                            status=_opt_str(payload.get("status")),
+                            preferred_agent=_opt_str(payload.get("preferredAgent")),
+                            preferred_tier=_opt_str(payload.get("preferredTier")),
+                            home_dir=store.home_dir,
+                            code_root=store.code_root,
+                            gemini_dir=store.gemini_dir,
+                            default_repo=repo_path,
+                            agent_lens_home=agent_lens_home,
+                        )
+                        return _json_response_no_cors(HTTPStatus.OK, res_g)
+                    if action_g == "goal-unbind":
+                        from .goals.contract import unbind_goal
+                        res_g = unbind_goal(code_g, home_dir=store.home_dir, agent_lens_home=agent_lens_home)
+                        return _json_response_no_cors(HTTPStatus.OK, res_g)
+                    if action_g == "side-effects-decide":
+                        from .goals.attribution import decide_side_effect
+                        res_g = decide_side_effect(
+                            code_g,
+                            attribution_id=_opt_str(payload.get("attributionId")),
+                            obs_id=_opt_str(payload.get("obsId")),
+                            decision=_opt_str(payload.get("decision")),
+                            alert_id=_opt_str(payload.get("alertId")),
+                            alert_action=_opt_str(payload.get("alertAction")),
+                            home_dir=store.home_dir,
+                            agent_lens_home=agent_lens_home,
+                        )
+                        return _json_response_no_cors(HTTPStatus.OK, res_g)
+                    return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
+                except LensApiError as exc:
+                    return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
             from .matter_ledger.http_api import handle_matters_post_api
             st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
             return _json_response_no_cors(st, res_obj)
@@ -753,6 +868,50 @@ def dispatch_request(
                     return _api_error_response(exc, origin=origin)
             from .matter_ledger.http_api import discover_matters_api_payload
             return _json_response(HTTPStatus.OK, discover_matters_api_payload(q_str, matter_code=code_str, home_dir=store.home_dir), origin=origin)
+        goal_route = _parse_matter_goal_route(path)
+        if goal_route is not None:
+            code_g, action_g = goal_route
+            if action_g == "goal":
+                if mock_only:
+                    from .mock_fixtures import get_mock_matter_goal_payload
+                    try:
+                        st_g, body_g = get_mock_matter_goal_payload(code_g, req_mock_state or None)
+                        return _json_response_no_cors(st_g, body_g)
+                    except LensApiError as exc:
+                        return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+                from .goals.contract import get_matter_goal_payload
+                try:
+                    res_g = get_matter_goal_payload(
+                        code_g,
+                        home_dir=store.home_dir,
+                        agent_lens_home=agent_lens_home,
+                        agent=_q1(query, "agent").strip() or None,
+                        tier=_q1(query, "tier").strip() or None,
+                        inline=_q1(query, "inline", "0").strip().lower() in ("1", "true", "yes"),
+                        allow_local_only=_q1(query, "allowLocalOnly", "0").strip().lower() in ("1", "true", "yes"),
+                    )
+                    return _json_response_no_cors(HTTPStatus.OK, res_g)
+                except LensApiError as exc:
+                    return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+            if action_g == "side-effects":
+                if mock_only:
+                    from .mock_fixtures import get_mock_matter_side_effects_payload
+                    try:
+                        st_s, body_s = get_mock_matter_side_effects_payload(code_g, req_mock_state or None)
+                        return _json_response_no_cors(st_s, body_s)
+                    except LensApiError as exc:
+                        return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+                from .goals.attribution import build_goal_effects_projection
+                try:
+                    res_s = build_goal_effects_projection(
+                        code_g,
+                        home_dir=store.home_dir,
+                        agent_lens_home=agent_lens_home,
+                    )
+                    return _json_response_no_cors(HTTPStatus.OK, res_s)
+                except LensApiError as exc:
+                    return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
+            return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
         code_seg = _sub_id(path, "/api/matters/")
         if not code_seg or "/" in code_seg:
             return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)

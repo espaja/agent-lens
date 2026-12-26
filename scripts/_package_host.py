@@ -29,7 +29,7 @@ def stage_host(root: Path, host: Path) -> None:
         shutil.copy2(host / "scripts/lens", host / "bin" / command)
     (host / "scripts/backread").symlink_to("lens")
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    for probe_args in (["replay", "--help"], ["menubar", "--help"], ["serve", "--help"], ["profile", "--help"]):
+    for probe_args in (["replay", "--help"], ["menubar", "--help"], ["serve", "--help"], ["profile", "--help"], ["goal", "--help"]):
         subprocess.run([str(host / "bin/backread"), *probe_args], cwd=host,
                        env=clean_env, stdout=subprocess.DEVNULL, check=True)
 

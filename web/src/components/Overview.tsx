@@ -178,6 +178,7 @@ export function Overview({ mockState, onMatter, onSession }: OverviewProps) {
     const st = attention?.sourceStatus;
     if (st?.activity?.error) out.push(zh ? "活动日志" : "activity");
     if (st?.liveInbox?.error) out.push(zh ? "实时观测队列" : "live inbox");
+    if (st?.goals?.error) out.push(zh ? "目标观测" : "goals");
     return out;
   }, [attention, zh]);
   const hasAnyError = activityError || attentionError || ledgerError;

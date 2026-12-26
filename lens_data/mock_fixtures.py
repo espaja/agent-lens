@@ -1290,6 +1290,10 @@ def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
                 "quarantineCount": 0,
                 "storedEvents": 1 if live_available else 0,
             },
+            "goals": {
+                "available": state_key != "empty",
+                "error": "",
+            },
         },
         "items": items,
     }
@@ -1800,4 +1804,278 @@ def get_mock_usage_summary_payload(mock_state: Optional[str] = None) -> Dict[str
         "topModelsToday": dash["byModel"][:5],
         "topModels7d": dash["byModel"][:5],
         "topModels30d": dash["byModel"][:5],
+    }
+
+
+def get_mock_matter_goal_payload(
+    code_or_id: str,
+    mock_state: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    from .goals.adapters import build_adapters_for_goal
+    from .goals.contract import parse_goal_markdown
+
+    state_key = _validate_mock_state(mock_state)
+    if state_key == "empty":
+        return 404, {"ok": False, "error": "matter_not_found", "message": f"Matter not found: {code_or_id}"}
+
+    matters, _traces, _unassigned = _build_mock_matters_catalog()
+    needle = (code_or_id or "").strip().lower()
+    found = next(
+        (m for m in matters if m["code"].lower() == needle or m["id"].lower() == needle),
+        None,
+    )
+    if found is None:
+        return 404, {"ok": False, "error": "matter_not_found", "message": f"Matter not found: {code_or_id}"}
+
+    code = str(found["code"])
+    if code != "m-8k2p":
+        return 200, {
+            "ok": True,
+            "bound": False,
+            "matterCode": code,
+            "matterId": found["id"],
+            "visibility": found["visibility"],
+            "goal": None,
+            "adapters": None,
+            "preferredAgent": "antigravity",
+            "preferredTier": "minimal",
+            "mockState": state_key,
+        }
+
+    md_content = (
+        "# Stabilize IPC ring-buffer backpressure under burst load\n\n"
+        "## Goal\n"
+        "Run 10m 4-core soak test on bounded backoff + event pulse and confirm p99 latency stays below 2ms.\n\n"
+        "## Done When\n"
+        "- p99 latency < 2ms under burst load\n"
+        "- Zero lower-priority reader starvation across 10m soak test\n\n"
+        "## Guardrails\n"
+        "- Keep producer path wait-free\n"
+        "- Do not modify unrelated scheduler locking\n\n"
+        "## Verify\n"
+        "```bash\n"
+        "python3 -B -m unittest tests/test_matter_trace_ledger.py\n"
+        "```\n"
+    )
+    parsed = parse_goal_markdown(md_content, expected_matter_code=code)
+    goal_dto: Dict[str, Any] = {
+        "bindingId": "gb-mock-8k2p",
+        "matterId": found["id"],
+        "matterCode": code,
+        "mdPath": "/mock/.local/share/agent-lens/goals/m-8k2p.md",
+        "mode": "managed",
+        "status": "active",
+        "allowedRepos": ["/mock/repo"],
+        "softBudgetUsd": 15.0,
+        "revisionId": "rev-8c3f21a0b1c2-mock01",
+        "revisionShort": "8c3f21",
+        "content": md_content,
+        "parsed": parsed,
+        "updatedAt": _MOCK_SCANNED_AT,
+    }
+    matter_stub = {
+        "matterCode": code,
+        "visibility": found["visibility"],
+        "deadEnds": [
+            "Pure busy-spin CAS without yield starved lower-priority reader thread on 4-core target."
+        ],
+    }
+    adapters = build_adapters_for_goal(
+        matter=matter_stub,
+        goal_dto=goal_dto,
+        agent="antigravity",
+        tier="minimal",
+        inline=False,
+        allow_local_only=False,
+    )
+    return 200, {
+        "ok": True,
+        "bound": True,
+        "matterCode": code,
+        "matterId": found["id"],
+        "visibility": found["visibility"],
+        "goal": goal_dto,
+        "adapters": adapters,
+        "preferredAgent": "antigravity",
+        "preferredTier": "minimal",
+        "mockState": state_key,
+    }
+
+
+def get_mock_matter_side_effects_payload(
+    code_or_id: str,
+    mock_state: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    from .command_risk import analyze_command_risk
+
+    st_g, goal_resp = get_mock_matter_goal_payload(code_or_id, mock_state)
+    if st_g != 200:
+        return st_g, goal_resp
+
+    code = str(goal_resp["matterCode"])
+    provider_cov = [
+        {"provider": "antigravity", "label": "Antigravity", "status": "complete", "note": "Local brain transcripts and usage available."},
+        {"provider": "claude", "label": "Claude Code", "status": "complete", "note": "Claude Code JSONL transcripts available."},
+        {"provider": "codex", "label": "Codex", "status": "partial", "note": "Active JSONL available; archived .jsonl.zst has partial usage coverage."},
+        {"provider": "pi", "label": "Pi", "status": "unavailable", "note": "No local Pi session store detected."},
+    ]
+    if not goal_resp["bound"] or goal_resp["goal"] is None:
+        return 200, {
+            "ok": True,
+            "asOf": _MOCK_SCANNED_AT,
+            "partial": False,
+            "sourceErrors": {},
+            "matterCode": code,
+            "binding": None,
+            "revision": None,
+            "git": {"worktrees": [], "totalFilesChanged": 0, "totalAdditions": 0, "totalDeletions": 0},
+            "sessions": [],
+            "usage": {
+                "attributedTokens": 0,
+                "knownCostUsd": 0.0,
+                "unpricedTokens": 0,
+                "candidateSessionCount": 0,
+                "byAgent": [],
+                "coverage": "unavailable",
+            },
+            "verification": {"suggestedVerifyCmd": None, "commandRisk": None, "observedRuns": []},
+            "alerts": [],
+            "candidates": [],
+            "providerCoverage": provider_cov,
+        }
+
+    goal_dto = goal_resp["goal"]
+    verify_cmd = goal_dto["parsed"]["suggestedVerifyCmd"]
+    verify_risk = analyze_command_risk(verify_cmd) if verify_cmd else None
+    sess_risk = analyze_command_risk("python3 -B -m unittest tests/test_matter_trace_ledger.py")
+    return 200, {
+        "ok": True,
+        "asOf": _MOCK_SCANNED_AT,
+        "partial": False,
+        "sourceErrors": {},
+        "matterCode": code,
+        "binding": goal_dto,
+        "revision": {
+            "revisionId": goal_dto["revisionId"],
+            "revisionShort": goal_dto["revisionShort"],
+            "sha256": "8c3f21a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8",
+            "observedAt": _MOCK_SCANNED_AT,
+        },
+        "git": {
+            "worktrees": [
+                {
+                    "windowId": "ow-mock-main",
+                    "repoCommonDir": "/mock/repo/.git",
+                    "repoName": "agent-lens",
+                    "worktreePath": "/mock/repo",
+                    "branch": "feat/ipc-ring-v2",
+                    "baseBranch": "main",
+                    "headSha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                    "baseHeadSha": "11223344556677889900aabbccddeeff00112233",
+                    "detached": False,
+                    "bare": False,
+                    "locked": False,
+                    "prunable": False,
+                    "state": "present",
+                    "error": "",
+                    "commitsSinceBase": 2,
+                    "stagedFiles": ["src/ipc/ring_buffer.c"],
+                    "unstagedFiles": ["tests/test_ipc_soak.py"],
+                    "untrackedCount": 0,
+                    "baselineDirtyCount": 0,
+                    "baselineDirtyFiles": [],
+                    "additions": 84,
+                    "deletions": 19,
+                    "changedFiles": ["src/ipc/ring_buffer.c", "tests/test_ipc_soak.py"],
+                    "worktreeChangedFiles": ["src/ipc/ring_buffer.c", "tests/test_ipc_soak.py"],
+                    "sessionMatchedFiles": ["src/ipc/ring_buffer.c"],
+                    "startedAt": "2026-12-02T09:30:00Z",
+                    "lastSeenAt": _MOCK_SCANNED_AT,
+                }
+            ],
+            "totalFilesChanged": 2,
+            "totalAdditions": 84,
+            "totalDeletions": 19,
+        },
+        "sessions": [
+            {
+                "attributionId": "attr-mock-8k2p-1",
+                "obsId": "obs-mock-8k2p-1",
+                "provider": "claude",
+                "agent": "claude",
+                "sessionId": "sess-dlv-ready-001",
+                "title": "Bounded backoff + event pulse soak verification",
+                "workspaceLabel": "agent-lens",
+                "turnStart": 1,
+                "turnEnd": 4,
+                "revisionId": goal_dto["revisionId"],
+                "level": "linked",
+                "decision": "auto",
+                "reason": "Trusted [goal:m-8k2p] anchor in turn 1",
+                "status": "completed",
+                "observedAt": "2026-12-02T09:40:00Z",
+                "updatedAt": "2026-12-02T10:12:00Z",
+                "workspacePath": "/mock/repo",
+                "editedFiles": ["src/ipc/ring_buffer.c"],
+                "filesEdited": ["src/ipc/ring_buffer.c"],
+                "failureCount": 0,
+                "failureStreak": 0,
+                "anomalyCount": 0,
+                "hasFailure": False,
+                "failureSummary": None,
+                "commandRisk": sess_risk,
+                "highRiskCommands": [],
+            }
+        ],
+        "usage": {
+            "attributedTokens": 1_250_000,
+            "knownCostUsd": 3.42,
+            "unpricedTokens": 180_000,
+            "candidateSessionCount": 1,
+            "byAgent": [
+                {"agent": "claude", "tokens": 1_250_000, "knownCostUsd": 3.42, "unpricedTokens": 180_000}
+            ],
+            "coverage": "partial",
+        },
+        "verification": {
+            "suggestedVerifyCmd": verify_cmd,
+            "commandRisk": verify_risk,
+            "observedRuns": [
+                {
+                    "obsId": "obs-mock-8k2p-1",
+                    "provider": "claude",
+                    "sessionId": "sess-dlv-ready-001",
+                    "command": verify_cmd or "python3 -B -m unittest tests/test_matter_trace_ledger.py",
+                    "exitCode": 0,
+                    "passed": True,
+                    "observedAt": "2026-12-02T10:11:30Z",
+                    "matchesSuggested": True,
+                    "summary": "Ran 18 tests in 0.42s — OK",
+                    "commandRisk": verify_risk,
+                }
+            ],
+        },
+        "alerts": [],
+        "candidates": [
+            {
+                "attributionId": "attr-mock-cand-1",
+                "obsId": "obs-mock-cand-1",
+                "provider": "antigravity",
+                "agent": "antigravity",
+                "sessionId": "sess-repo-main-001",
+                "title": "Deterministic repo-hash via realpath",
+                "workspaceLabel": "agent-lens",
+                "turnStart": 1,
+                "turnEnd": 2,
+                "level": "candidate",
+                "decision": "auto",
+                "reason": "Active in bound repository during Goal window (unanchored)",
+                "observedAt": "2026-12-02T09:50:00Z",
+                "updatedAt": "2026-12-02T09:50:00Z",
+                "workspacePath": "/mock/repo",
+                "tokens": 240_000,
+                "knownCostUsd": None,
+            }
+        ],
+        "providerCoverage": provider_cov,
     }

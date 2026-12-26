@@ -252,9 +252,9 @@ def _check_api_contracts(base_url: str) -> List[str]:
         if "metrics" in data:
             errors.append(f"mockState={state} /api/attention must NOT include legacy 'metrics'")
         src_status = data.get("sourceStatus") or {}
-        if set(src_status.keys()) != {"activity", "liveInbox"}:
+        if set(src_status.keys()) != {"activity", "liveInbox", "goals"}:
             errors.append(
-                f"mockState={state} /api/attention sourceStatus keys={sorted(src_status.keys())} (expected ['activity', 'liveInbox'])"
+                f"mockState={state} /api/attention sourceStatus keys={sorted(src_status.keys())} (expected ['activity', 'goals', 'liveInbox'])"
             )
         items = data.get("items") or []
         if state == "empty" and len(items) != 0:
@@ -262,7 +262,7 @@ def _check_api_contracts(base_url: str) -> List[str]:
         if state != "empty" and len(items) == 0:
             errors.append(f"mockState={state} returned 0 attention items (expected >= 1)")
         for item in items:
-            if item.get("kind") not in ("session", "live_observation"):
+            if item.get("kind") not in ("session", "live_observation", "goal_alert"):
                 errors.append(f"mockState={state} attention item {item.get('id')} has invalid kind={item.get('kind')!r}")
             for field in FORBIDDEN_RAW_FIELDS:
                 if field in item:
@@ -882,7 +882,7 @@ def _probe_live_workbench_stack(repo_root: Path, all_errors: List[str]) -> None:
                     all_errors.append("[live] GET /api/attention did not return ok=True")
                 if "metrics" in att_payload:
                     all_errors.append("[live] GET /api/attention must NOT include 'metrics'")
-                if set((att_payload.get("sourceStatus") or {}).keys()) != {"activity", "liveInbox"}:
+                if set((att_payload.get("sourceStatus") or {}).keys()) != {"activity", "liveInbox", "goals"}:
                     all_errors.append(
                         f"[live] Unexpected sourceStatus keys: {sorted((att_payload.get('sourceStatus') or {}).keys())}"
                     )

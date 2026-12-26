@@ -180,18 +180,24 @@ export function AttentionEvidence({
     }
   };
 
+  const normalizedMatterCode = (item?.matterCode || "").trim().toLowerCase();
   const linkedMatters = useMemo(() => {
-    if (!item || !item.sessionId) return [];
+    if (!item) return [];
     const out: MatterProfileItem[] = [];
     const seen = new Set<string>();
     for (const m of matters) {
-      if (m.linkedSessionIds?.includes(item.sessionId) && !seen.has(m.id)) {
+      const matchCode =
+        Boolean(normalizedMatterCode) &&
+        (m.code.trim().toLowerCase() === normalizedMatterCode ||
+          m.id.trim().toLowerCase() === normalizedMatterCode);
+      const matchSession = Boolean(item.sessionId) && Boolean(m.linkedSessionIds?.includes(item.sessionId || ""));
+      if ((matchCode || matchSession) && !seen.has(m.id)) {
         seen.add(m.id);
         out.push(m);
       }
     }
     return out;
-  }, [item, matters]);
+  }, [item, matters, normalizedMatterCode]);
 
   if (!item) {
     return (
@@ -201,7 +207,17 @@ export function AttentionEvidence({
     );
   }
 
-  const agentLabel = names[item.agent] || item.agent;
+  const agentLabel =
+    item.agent === "goal" || item.agent === "goal_observer"
+      ? t("attention.agent.goal", undefined, locale)
+      : names[item.agent] || item.agent;
+  const fallbackMatterCode = linkedMatters.length === 0 && item.matterCode ? item.matterCode : null;
+  const knownGoalRules = new Set(["soft_budget", "error_streak", "stalled", "worktree_unclean"]);
+  const alertRuleLabel = item.alertRule
+    ? knownGoalRules.has(item.alertRule)
+      ? t(`attention.goalRule.${item.alertRule}`, undefined, locale)
+      : item.alertRule
+    : null;
   const canMirror = Boolean(
     bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
   );
@@ -232,6 +248,11 @@ export function AttentionEvidence({
           <span className="br-dim-pill is-source">
             {t(`attention.source.${item.signalSource}`, undefined, locale)}
           </span>
+          {alertRuleLabel && (
+            <span className="br-dim-pill">
+              {alertRuleLabel}
+            </span>
+          )}
         </div>
         <span className="br-muted">
           {agentLabel} · {item.workspaceLabel} · {when(item.updatedAt, zh)}
@@ -280,17 +301,30 @@ export function AttentionEvidence({
 
       <div className="br-evidence-actions">
         {item.kind !== "session" &&
-          linkedMatters.map((m) => (
+          linkedMatters.map((m, idx) => (
             <button
               key={m.id}
               type="button"
+              className={item.kind === "goal_alert" && idx === 0 ? "br-primary" : undefined}
               data-action="open-linked-matter"
               onClick={() => onMatter(m.code)}
             >
-              <span>{m.displayTitle}</span>
+              <span>{item.kind === "goal_alert" ? `${t("attention.evidence.openMatter", undefined, locale)} · ${m.displayTitle}` : m.displayTitle}</span>
               <ArrowUpRight size={14} aria-hidden="true" />
             </button>
           ))}
+
+        {item.kind !== "session" && fallbackMatterCode && (
+          <button
+            type="button"
+            className={item.kind === "goal_alert" ? "br-primary" : undefined}
+            data-action="open-linked-matter"
+            onClick={() => onMatter(fallbackMatterCode)}
+          >
+            <span>{`${t("attention.evidence.openMatter", undefined, locale)} · ${fallbackMatterCode}`}</span>
+            <ArrowUpRight size={14} aria-hidden="true" />
+          </button>
+        )}
 
         {item.kind !== "session" && item.sessionId && (
           <button

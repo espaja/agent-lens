@@ -1,5 +1,6 @@
 import { MatterBrief, HistoryFilter } from "./MatterBrief";
 import { MatterRelationsMap } from "./MatterRelationsMap";
+import { MatterGoalPanel } from "./goals/MatterGoalPanel";
 import {
   useCallback,
   useEffect,
@@ -2881,6 +2882,13 @@ export function MattersView({
                     </p>
                   )
                 ) : renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
+
+                <MatterGoalPanel
+                  key={activeMatter.code}
+                  matter={activeMatter}
+                  mockState={mockState}
+                  onJumpToSessionTurn={onJumpToSessionTurn}
+                />
 
                 <div className="mt-dot-tabs" role="tablist">
                   <button

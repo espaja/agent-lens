@@ -101,15 +101,15 @@ class TestContractParityAndInvariants(unittest.TestCase):
             store = SessionStore(home_dir=root / "home", code_root=root / "code")
             live_att = build_attention_projection(store, agent_lens_home=root / "fresh-home")
             self.assertEqual(set(live_att.keys()), ts_attention_resp_fields)
-            self.assertEqual(set(live_att["sourceStatus"].keys()), {"activity", "liveInbox"})
+            self.assertEqual(set(live_att["sourceStatus"].keys()), {"activity", "liveInbox", "goals"})
 
-        # Verify all mock Attention states match TS contract and emit only session|live_observation items
+        # Verify all mock Attention states match TS contract and emit only session|live_observation|goal_alert items
         for state_name in VALID_MOCK_STATES:
             mock_att = get_mock_attention_payload(state_name)
             self.assertEqual(set(mock_att.keys()), ts_attention_resp_fields, f"Mock attention keys mismatch in {state_name}")
-            self.assertEqual(set(mock_att["sourceStatus"].keys()), {"activity", "liveInbox"})
+            self.assertEqual(set(mock_att["sourceStatus"].keys()), {"activity", "liveInbox", "goals"})
             for item in mock_att["items"]:
-                self.assertIn(item["kind"], ("session", "live_observation"))
+                self.assertIn(item["kind"], ("session", "live_observation", "goal_alert"))
                 self.assertIn(item["attention"], ts_buckets)
                 self.assertIn(item["execution"], ts_exec_states)
                 self.assertIn(item["freshness"], ts_freshness)
@@ -219,7 +219,7 @@ class TestContractParityAndInvariants(unittest.TestCase):
             clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
             outside_cwd = root / "outside"
             outside_cwd.mkdir(parents=True, exist_ok=True)
-            for subcmd in ("serve", "profile", "replay", "menubar"):
+            for subcmd in ("serve", "goal", "profile", "replay", "menubar"):
                 proc = subprocess.run(
                     [str(backread_bin), subcmd, "--help"],
                     cwd=str(outside_cwd),

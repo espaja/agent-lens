@@ -23,6 +23,7 @@ export type ExecutionState = "working" | "paused" | "completed" | "failed" | "un
 export type EvidenceFreshness = "verified" | "recent" | "stale" | "unavailable";
 export type SignalSource =
   | "bounty_runner"
+  | "goal_observer"
   | "pi_extension"
   | "claude_hook"
   | "codex_hook"
@@ -64,7 +65,7 @@ export interface LiveObservationItem {
 
 export interface AttentionItem {
   compositeKey: string;
-  kind: "session" | "live_observation";
+  kind: "session" | "live_observation" | "goal_alert";
   id: string;
   revision: string;
   agent: string;
@@ -73,6 +74,9 @@ export interface AttentionItem {
   repoId?: string;
   repoPath?: string;
   repoName?: string;
+  matterCode?: string | null;
+  alertId?: string;
+  alertRule?: string;
   attentionId?: string;
   category?: string;
   ruleId?: string;
@@ -120,6 +124,7 @@ export interface AttentionProjectionResponse {
       storedEvents?: number;
       path?: string;
     };
+    goals?: { available: boolean; error: string };
   };
   items: AttentionItem[];
 }

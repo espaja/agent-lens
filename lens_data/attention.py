@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .activity import recent_sessions
 from .command_risk import analyze_command_risk
 from .config_scanner import scan_workspaces
+from .goals.attribution import read_open_goal_alerts
 from .live_inbox import read_live_observations
 from .observation import canonical_session_key
 from .schema import parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
@@ -199,6 +200,42 @@ def _project_live_item(
     }
 
 
+def _project_goal_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
+    aid = str(alert["alertId"])
+    mcode = str(alert["matterCode"])
+    rule = str(alert["rule"])
+    sev = str(alert.get("severity") or "high")
+    if sev not in ("critical", "high", "normal"):
+        sev = "high"
+    is_streak = rule == "error_streak"
+    return {
+        "compositeKey": f"goal_alert:{aid}",
+        "kind": "goal_alert",
+        "id": aid,
+        "alertId": aid,
+        "alertRule": rule,
+        "matterCode": mcode,
+        "revision": aid[:16],
+        "agent": "goal",
+        "workspaceId": f"matter:{mcode}",
+        "workspaceLabel": mcode,
+        "repoPath": "",
+        "title": str(alert.get("title") or f"{mcode} ({rule})"),
+        "detail": str(alert.get("detail") or ""),
+        "attention": "loop_risk" if is_streak else "review_required",
+        "execution": "failed" if is_streak else "unknown",
+        "freshness": "recent",
+        "signalSource": "goal_observer",
+        "severity": sev,
+        "streak": 0,
+        "failures": 1 if is_streak else 0,
+        "openIncidentCount": 1,
+        "updatedAt": str(alert.get("triggeredAt") or ""),
+        "commandRisk": None,
+        "allowedActions": ["inspect_matter"],
+    }
+
+
 def build_attention_projection(
     store: SessionStore,
     *,
@@ -211,6 +248,13 @@ def build_attention_projection(
     workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir)
     source_errors: Dict[str, str] = {}
     items: List[Dict[str, Any]] = []
+
+    # 0. Passive Goal Alerts projection (strictly read-only; zero files created when goals.db absent)
+    goals_res = read_open_goal_alerts(agent_lens_home=agent_lens_home)
+    if not goals_res["ok"] and goals_res.get("error"):
+        source_errors["goals"] = str(goals_res["error"])
+    for ga in goals_res.get("items") or ():
+        items.append(_project_goal_alert(ga))
 
     # 1. Opt-in Live Inbox projection (strictly read-only; no-op when uninitialized)
     live_res = read_live_observations(agent_lens_home=agent_lens_home)
@@ -305,6 +349,10 @@ def build_attention_projection(
                 "available": bool(live_res.get("available")),
                 "error": source_errors.get("liveInbox", ""),
                 **(live_res.get("status") or {}),
+            },
+            "goals": {
+                "available": bool(goals_res.get("available")),
+                "error": source_errors.get("goals", ""),
             },
         },
         "items": items,

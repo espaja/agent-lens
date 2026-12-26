@@ -17,7 +17,20 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 ## 第一次使用
 
-概览默认打开「近期工作」。切换到「概览 → 活动记录」（`/?view=activity`）查看注意力分诊、选中最近会话，再用左右箭头或拖动时间线检查调用。进入会话页，点同步建立可搜索的归档，把有用的那一轮关联到事项。修改配置前先看清所选项目。点击顶部右侧 `?` 可随时打开内置使用指南（`/guide`）。
+概览默认打开「近期工作」。切换到「概览 → 活动记录」（`/?view=activity`）查看注意力分诊、选中最近会话，再用左右箭头或拖动时间线检查调用。进入会话页，点同步建立可搜索的归档，把有用的那一轮关联到事项。在事项页可按需启用目标契约（或只读绑定仓库内已有 `.md`），预览并复制给外部 Agent 的交接提示，被动观测工作树、会话、用量和验证证据。修改配置前先看清所选项目。点击顶部右侧 `?` 可随时打开内置使用指南（`/guide`）。
+
+## 目标交接 CLI
+
+使用 `backread goal <m-xxxx>` 为 Antigravity、Claude Code、Codex、Pi 或通用 Agent 查看或生成只读交接提示。Backread 不会主动启动任务，也不会执行建议的验收命令。
+
+```sh
+./scripts/backread goal m-a1b2 --init
+./scripts/backread goal m-a1b2 --agent claude --tier minimal
+./scripts/backread goal m-a1b2 --path
+./scripts/backread goal m-a1b2 --copy --agent codex --tier guarded
+```
+
+默认直接输出提示词而不修改文件；`--init` 幂等创建 `${XDG_DATA_HOME:-~/.local/share}/agent-lens/goals/<matter_code>.md`；`--inline` 内联目标正文供沙箱或远端 Agent 使用；`--allow-local-only` 用于显式放行 `local_only` 事项导出。
 
 ## Git 检查
 
@@ -39,6 +52,6 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 | 能力 | 源码目录（`./scripts/backread`） | 独立安装（`host/bin/backread`） | 说明 |
 | --- | --- | --- | --- |
-| 工作台（`serve`）、`profile`、`recent`、`usage`、`matters`、`sync-sessions`、`replay` | 支持 | 支持 | 独立安装直接使用预构建的 `web/dist`，无需 Node.js。 |
+| 工作台（`serve`）、`goal`、`profile`、`recent`、`usage`、`matters`、`sync-sessions`、`replay` | 支持 | 支持 | 独立安装直接使用预构建的 `web/dist`，无需 Node.js。 |
 | 原生菜单栏监控（`menubar`） | 支持 | 支持 | 需 macOS 14+ 及 `swiftc`（`xcode-select --install`）；`Backread Menu Bar.command` 仅在源码目录提供。 |
 | `--mock-only`、`release:host`、`./.harness/merge_gate.sh` | 支持 | 不支持 | 仅限源码目录（示例数据与验收工具不打入发布包）。 |

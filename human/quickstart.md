@@ -17,7 +17,20 @@ Default API and development ports are 4318 and 5173. The launcher can select fre
 
 ## First visit
 
-Overview opens **Recent work** by default. Switch to **Overview → Activity** (`/?view=activity`) to inspect attention triage, select a recent session, and use the arrow buttons or drag the trace to check a call. Open Sessions and choose Sync to populate the searchable archive. Link a useful turn to a matter. In Config, check the selected project before editing. Click `?` in the top bar for the in-app Guide (`/guide`).
+Overview opens **Recent work** by default. Switch to **Overview → Activity** (`/?view=activity`) to inspect attention triage, select a recent session, and use the arrow buttons or drag the trace to check a call. Open Sessions and choose Sync to populate the searchable archive. Link a useful turn to a matter. In Matters, optionally enable a Goal Contract (or bind an existing repo `.md` read-only) to copy a structured prompt for your external agent and passively observe worktree, session, usage and verification side-effects. In Config, check the selected project before editing. Click `?` in the top bar for the in-app Guide (`/guide`).
+
+## Goal handoff CLI
+
+Use `backread goal <m-xxxx>` to inspect or generate read-only handoff prompts for Antigravity, Claude Code, Codex, Pi or Generic agents. Backread never launches runs or executes suggested verification commands.
+
+```sh
+./scripts/backread goal m-a1b2 --init
+./scripts/backread goal m-a1b2 --agent claude --tier minimal
+./scripts/backread goal m-a1b2 --path
+./scripts/backread goal m-a1b2 --copy --agent codex --tier guarded
+```
+
+Default invocation prints the prompt without modifying files; `--init` idempotently creates `${XDG_DATA_HOME:-~/.local/share}/agent-lens/goals/<matter_code>.md`; `--inline` embeds the Markdown body for sandboxed agents; `--allow-local-only` explicitly overrides the `local_only` matter guard.
 
 ## Git checks
 
@@ -39,6 +52,6 @@ For a merge commit, the hooks check the proposed result. A manual retry with `ME
 
 | Capability | Source checkout (`./scripts/backread`) | Installed host (`host/bin/backread`) | Notes |
 | --- | --- | --- | --- |
-| Workbench (`serve`), `profile`, `recent`, `usage`, `matters`, `sync-sessions`, `replay` | Yes | Yes | Installed host serves prebuilt `web/dist` without Node.js. |
+| Workbench (`serve`), `goal`, `profile`, `recent`, `usage`, `matters`, `sync-sessions`, `replay` | Yes | Yes | Installed host serves prebuilt `web/dist` without Node.js. |
 | Native menu bar (`menubar`) | Yes | Yes | Requires macOS 14+ and `swiftc` (`xcode-select --install`). `Backread Menu Bar.command` is checkout-only. |
 | `--mock-only`, `release:host`, `./.harness/merge_gate.sh` | Yes | No | Source-checkout only (mock fixtures and acceptance harness are excluded from releases). |

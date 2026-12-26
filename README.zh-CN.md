@@ -14,7 +14,7 @@ npm --prefix web ci
 | 页面 | 可以做什么 |
 | --- | --- |
 | 概览 `/` | 默认打开「近期工作」，查看进展并点击会话数核对原文；切换到「活动记录」（`/?view=activity`）可每 15 秒轮询并查看注意力分诊与工具调用；切换到「用量统计」（`/?view=usage`）查看本机 Token、成本、热力图与配额进度。 |
-| 事项 `/matters` | 核对下一步、历史决定和来源，复制交接内容。自动回放的引用与正式事项分开。 |
+| 事项 `/matters` | 核对下一步、历史决定和来源，可选绑定目标契约（`goals/<matter_code>.md`）并查看四维被动副作用证据，复制给外部 Agent 的交接提示。回放引用与副作用归因均与正式事项分开。 |
 | 会话 `/sessions` | 同步、搜索本机对话，把某一轮关联到事项，或查看诊断。 |
 | 配置 `/manage` | 找到规则、技能、Hook、插件和 MCP 服务，核对作用范围后再修改。 |
 
@@ -26,4 +26,4 @@ npm --prefix web ci
 
 - [配置](human/zh/config-guide.md) · [清理与恢复](human/zh/health-guide.md) · [常见问题](human/zh/faq.md)
 - [界面设计](DESIGN.md) · [仓库规则](AGENTS.md)
-- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（需 macOS 14+ 与 Xcode 命令行工具；源码目录也可双击 `Backread Menu Bar.command`）启动原生 macOS 顶部菜单栏监控。
+- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread goal <m-xxxx>` 生成目标交接提示，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（需 macOS 14+ 与 Xcode 命令行工具；源码目录也可双击 `Backread Menu Bar.command`）启动原生 macOS 顶部菜单栏监控。

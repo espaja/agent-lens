@@ -1,5 +1,5 @@
-import { CircleAlert, Clock3, Radio } from "lucide-react";
-import { t, useLocale } from "../i18n/locale";
+import { CircleAlert, Clock3, Radio, Target } from "lucide-react";
+import { t, useLocale, type Locale } from "../i18n/locale";
 import type { AttentionItem } from "../types/attention";
 import { names, when } from "./ToolTrace";
 
@@ -15,7 +15,10 @@ export interface AttentionQueueProps {
   agentOptions: string[];
 }
 
-function agentDisplay(raw: string): string {
+function agentDisplay(raw: string, locale: Locale): string {
+  if (raw === "goal" || raw === "goal_observer") {
+    return t("attention.agent.goal", undefined, locale);
+  }
   return names[raw] || raw;
 }
 
@@ -80,7 +83,7 @@ export function AttentionQueue({
           <option value="">{t("attention.queue.allAgents", undefined, locale)}</option>
           {agentOptions.map((ag) => (
             <option key={ag} value={ag}>
-              {agentDisplay(ag)}
+              {agentDisplay(ag, locale)}
             </option>
           ))}
         </select>
@@ -120,6 +123,8 @@ export function AttentionQueue({
                         <span className="br-triage-status">
                           {it.attention !== "none" ? (
                             <CircleAlert size={13} aria-hidden="true" />
+                          ) : it.kind === "goal_alert" ? (
+                            <Target size={13} aria-hidden="true" />
                           ) : it.kind === "live_observation" ? (
                             <Radio size={13} aria-hidden="true" />
                           ) : (
@@ -135,7 +140,7 @@ export function AttentionQueue({
                       </div>
                       <strong className="br-triage-title">{it.title}</strong>
                       <div className="br-triage-sub">
-                        <span>{agentDisplay(it.agent)}</span>
+                        <span>{agentDisplay(it.agent, locale)}</span>
                         <span>·</span>
                         <span>{it.workspaceLabel}</span>
                         <span>·</span>

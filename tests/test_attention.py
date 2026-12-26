@@ -73,10 +73,10 @@ class TestAttentionProjection(unittest.TestCase):
             live_payload = json.loads(raw_live.decode("utf-8"))
             self.assertTrue(live_payload["ok"])
             self.assertNotIn("metrics", live_payload)
-            self.assertEqual(set(live_payload["sourceStatus"].keys()), {"activity", "liveInbox"})
+            self.assertEqual(set(live_payload["sourceStatus"].keys()), {"activity", "liveInbox", "goals"})
             self.assertNotIn("bounty", live_payload["sourceStatus"])
             for it in live_payload["items"]:
-                self.assertIn(it["kind"], ("session", "live_observation"))
+                self.assertIn(it["kind"], ("session", "live_observation", "goal_alert"))
             self.assertFalse(lens_home.exists(), "Read-only /api/attention must never create AGENT_LENS_HOME")
 
             # Mock-only gating when mock_only=False
@@ -104,10 +104,10 @@ class TestAttentionProjection(unittest.TestCase):
                 m_data = json.loads(raw_m.decode("utf-8"))
                 self.assertTrue(m_data["ok"])
                 self.assertNotIn("metrics", m_data)
-                self.assertEqual(set(m_data["sourceStatus"].keys()), {"activity", "liveInbox"})
+                self.assertEqual(set(m_data["sourceStatus"].keys()), {"activity", "liveInbox", "goals"})
                 self.assertNotIn("bounty", m_data["sourceStatus"])
                 for it in m_data["items"]:
-                    self.assertIn(it["kind"], ("session", "live_observation"))
+                    self.assertIn(it["kind"], ("session", "live_observation", "goal_alert"))
             self.assertFalse(lens_home.exists(), "Mock /api/attention must never touch AGENT_LENS_HOME")
 
             # Mock contract: invalid mockState returns 400 (no unhandled exception)
@@ -213,9 +213,10 @@ class TestAttentionProjection(unittest.TestCase):
 
             self.assertTrue(proj["ok"])
             self.assertNotIn("metrics", proj)
-            self.assertEqual(set(proj["sourceStatus"].keys()), {"activity", "liveInbox"})
+            self.assertEqual(set(proj["sourceStatus"].keys()), {"activity", "liveInbox", "goals"})
             self.assertTrue(proj["sourceStatus"]["activity"]["available"])
             self.assertTrue(proj["sourceStatus"]["liveInbox"]["available"])
+            self.assertFalse(proj["sourceStatus"]["goals"]["available"])
             self.assertEqual(proj["counts"]["needsInput"], 1)
             self.assertEqual(proj["counts"]["loopRisk"], 1)
             self.assertEqual(proj["counts"]["totalAttention"], 2)

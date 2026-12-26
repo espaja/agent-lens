@@ -1230,7 +1230,8 @@ def sync_usage_index(
     now_mono = time.monotonic()
 
     with _USAGE_LOCK:
-        if not force and (now_mono - _LAST_SYNC_TS.get(cache_key, 0.0)) < _SYNC_MIN_INTERVAL_SEC:
+        last_ts = _LAST_SYNC_TS.get(cache_key)
+        if not force and last_ts is not None and (now_mono - last_ts) < _SYNC_MIN_INTERVAL_SEC:
             return {"scanMs": 0.0, "filesTotal": 0, "filesReparsed": 0, "skippedThrottle": True}
 
         t0 = time.perf_counter()
