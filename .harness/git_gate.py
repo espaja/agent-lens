@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 QUICK = ("settings", "design_token_audit", "session_profiler")
 REGRESSION = ("runtime_drift_audit", "skill_manager", "tactile_instrument_data",
-              "goal06_config_cleanup", "matter_trace_ledger", "lens_data")
+              "goal06_config_cleanup", "matter_trace_ledger", "lens_data",
+              "intake_adjudicator")
 
 
 def run(*args, **kwargs):
