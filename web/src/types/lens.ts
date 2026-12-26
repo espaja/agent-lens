@@ -17,8 +17,6 @@ export type EquipmentState = "active" | "anomaly" | "idle" | string;
 export type TpTheme = "paper" | "dark-film";
 export type AppliedMountEntry = string | ManagedSkillMount;
 export type ActiveView = "spatial" | "session" | "manage";
-export type StageSubject = { kind: "review"; cardId: string } | { kind: "session"; sessionId: string; returnReviewCardId?: string } | { kind: "bounty" } | { kind: "manage" };
-export type BountyMode = "deliver" | "explore";
 
 export interface TokenBudget { rulesTokens: number; skillsTokens: number; mcpTokens: number; otherTokens: number; totalTokens: number; rulesBudget: number; otherBudget: number; totalBudget: number; rulesPct: number; otherPct: number; totalPct: number; }
 export interface ProjectSummary { id: string; name: string; folders: string[]; folderLabels: string[]; }
@@ -35,16 +33,15 @@ export interface WorkspaceNodeData { id: string; label: string; relPath: string;
 export interface ModifiedFileItem { relPath: string; fullPath: string; editCount: number; turnIndices: number[]; }
 export interface DiagnosticIssueCounts { error: number; timeout: number; permission: number; benign: number; }
 export interface SessionAnomaly { id: string; severity: SessionAnomalySeverity; kind: SessionAnomalyKind; category?: DiagnosticCategory; title: string; detail?: string; turnIndex?: number | null; stepIndex?: number | null; targetSkillSlug?: string; targetFindingId?: string; }
-export interface SessionOutcome { kind: SessionOutcomeKind; label: string; stage?: string; bountyId?: string; strike?: number; maxStrikes?: number; parentStatus?: string; parentLabel?: string; }
-export interface SessionWorktreeDiff { bountyId?: string; filesChanged: number; totalAdditions: number; totalDeletions: number; truncated?: boolean; sessionDirectEdits?: number; subagentEdits?: number; attributionKind?: "current_session" | "subagents" | "other_attempt_or_shell" | "none"; }
+export interface SessionOutcome { kind: SessionOutcomeKind; label: string; stage?: string; }
 export interface SessionSummary {
   id: string; workspaceId: string; workspaceLabel: string; workspaceIds?: string[]; workspaceLabels?: string[];
   projectName?: string; mountedFolders?: string[]; swarmStandingBy?: number; title: string; mode: string; modeLabel: string;
   status: string; statusLabel: string; timeAgo: string; lastModifiedIso: string; stepCount: number; childCount: number; sourceApp: string;
-  sessionKind?: "human" | "bounty_exec" | "probe" | string; linkedCardId?: string; bountyObjective?: string;
-  attemptStrike?: number; attemptMaxStrikes?: number; durationSec?: number; modifiedFileCount?: number; anomalyCount?: number;
+  sessionKind?: "human" | "bounty_exec" | "probe" | string;
+  durationSec?: number; modifiedFileCount?: number; anomalyCount?: number;
   anomalySeverity?: "none" | "warn" | "danger" | string; issueCategory?: DiagnosticCategory; issueCounts?: DiagnosticIssueCounts;
-  outcome?: SessionOutcome; worktreeDiffSummary?: SessionWorktreeDiff | null; approx?: boolean;
+  outcome?: SessionOutcome; approx?: boolean;
 }
 export interface AuditFinding { id: string; severity: string; category: AuditCategory; title: string; detail: string; path: string; line?: number; suggestedAction: string; fixable?: boolean; fixAction?: string; fixLabel?: string; fixPayload?: Record<string, unknown>; }
 export interface HealthFixResponse { ok: boolean; action: string; message: string; backupPath: string; error?: string; }
@@ -125,8 +122,6 @@ export interface SkillMountsResponse { ok: boolean; appliedMounts: AppliedMountE
 export interface SkillSyncCopiesResponse { ok: boolean; slug: string; syncedCopies: string[]; skippedNotes: string[]; backupDir?: string; error?: string; }
 export interface SkillUninstallResponse { ok: boolean; removedMounts: string[]; backupDir: string; error?: string; }
 export interface RuleSaveResponse { ok: boolean; path: string; lines: number; backupPath: string; error?: string; }
-export interface BountyIntent { mode?: BountyMode; draftPrompt?: string; targetId?: string; workspaceLabel?: string; cardId?: string; }
-export interface BountySummary { actionableCount: number; readyCount: number; running: boolean; }
 export interface ManageIntent { tab?: ManageTab; workspaceId?: string; search?: string; targetPath?: string; targetSlug?: string; targetFindingId?: string; openInstall?: boolean; openBundle?: boolean; }
 export interface InspectorRelatedItem { id: string; title: string; subtitle: string; origin?: OriginKind; originLabel?: string; payload: InspectorPayload; }
 export interface InspectorRelatedSession { id: string; workspaceId: string; title: string; subtitle: string; running: boolean; }

@@ -66,7 +66,7 @@ export const fetchAttention = (mockState?: string | null, signal?: AbortSignal) 
   fetchUncachedJson<AttentionProjectionResponse>(withMock("/api/attention", mockState), signal);
 
 export const fetchPostmortemDraft = (
-  kind: "session" | "bounty",
+  kind: "session",
   id: string,
   opts?: { repo?: string | null; mockState?: string | null; signal?: AbortSignal },
 ) => {

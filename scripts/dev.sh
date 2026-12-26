@@ -63,9 +63,6 @@ for extra_bin in "/opt/homebrew/bin" "/usr/local/bin" "${HOME}/.local/bin"; do
     export PATH="${PATH}:${extra_bin}"
   fi
 done
-if [[ -z "${AGENT_LENS_RUNNER_CMD:-}" && -x "${ROOT_DIR}/scripts/bounty_runner.sh" ]]; then
-  export AGENT_LENS_RUNNER_CMD="${ROOT_DIR}/scripts/bounty_runner.sh"
-fi
 
 # Fallback PATH lookup for npm/node (newest ~/.nvm/versions/node/*/bin + Homebrew/local)
 ensure_npm_in_path() {

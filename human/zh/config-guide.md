@@ -26,4 +26,4 @@
 | `server.host`、`server.port`、`server.webPort` | 本机 API 和开发网页地址。请让 API 监听本机回环地址。 |
 | `limits`、`audit`、`github` | 预览和诊断上限、额外检查与 GitHub 客户端选项。 |
 
-路径可用 `AGENT_LENS_CODE_ROOT`、`AGENT_LENS_STORE_DIR`、`AGENT_LENS_BACKUP_ROOT` 覆盖。服务地址可用 `AGENT_LENS_HOST`、`AGENT_LENS_PORT`、`AGENT_LENS_WEB_PORT` 覆盖。任务设置包括 `AGENT_LENS_HOME`、`AGENT_LENS_EXECUTION_BACKEND`、`AGENT_LENS_RUNNER_CMD` 和 `AGENT_LENS_DESKTOP_MODEL`。GitHub 凭据通过环境变量提供，不要写入示例或任务计划。
+路径可用 `AGENT_LENS_CODE_ROOT`、`AGENT_LENS_STORE_DIR`、`AGENT_LENS_BACKUP_ROOT` 覆盖。服务地址可用 `AGENT_LENS_HOST`、`AGENT_LENS_PORT`、`AGENT_LENS_WEB_PORT` 覆盖。运行时状态目录可用 `AGENT_LENS_HOME` 覆盖。GitHub 凭据通过环境变量提供，不要写入配置示例。

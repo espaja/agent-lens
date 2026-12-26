@@ -2,7 +2,6 @@ import { readFeed, TracePanel, type Feed } from "./ToolTrace";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronDown, ExternalLink, FileText, RefreshCw, Search, X } from "lucide-react";
-import type { BountyDraftIntent } from "../App";
 import { PostmortemPreviewModal } from "./PostmortemPreviewModal";
 import {
   fetchSessionDetail,
@@ -36,17 +35,12 @@ import { RunCardiogramModule } from "./RunCardiogramModule";
 
 export interface SessionsWorkspaceProps {
   mockState: string | null;
-  worktreeFilter?: string | null;
-  bountyFilter?: string | null;
   sessionFilter?: string | null;
   eventFocus?: string | null;
   turnFilter?: number | null;
   refreshTick?: number;
   onClearFilter?: () => void;
   onJumpToManage: (intent: ManageIntent) => void;
-  onJumpToBounties: () => void;
-  onOpenBounty: (intent?: BountyDraftIntent) => void;
-  onOpenBountyDiff?: (bountyId: string) => void;
   onJumpToMatter?: (code?: string | null) => void;
 }
 
@@ -171,47 +165,20 @@ function shortRuleLabel(name: string, path?: string): string {
 
 function matchesDrilldownFilter(
   s: SessionSummary,
-  worktreeFilter?: string | null,
-  bountyFilter?: string | null,
   sessionFilter?: string | null,
 ): boolean {
-  const wt = (worktreeFilter || "").trim().toLowerCase();
-  const bty = (bountyFilter || "").trim().toLowerCase();
   const sid = (sessionFilter || "").trim().toLowerCase();
-  if (!wt && !bty && !sid) return true;
-
-  if (sid && (s.id.toLowerCase() === sid || s.id.toLowerCase().includes(sid))) return true;
-  if (bty) {
-    const linked = (s.linkedCardId || "").toLowerCase();
-    const wlbl = (s.workspaceLabel || "").toLowerCase();
-    if (linked === bty || wlbl === bty || s.id.toLowerCase().includes(bty)) return true;
-  }
-  if (wt) {
-    const wtBase = wt.replace(/\/+$/, "").split("/").pop() || "";
-    const wsid = (s.workspaceId || "").toLowerCase();
-    const wlbl = (s.workspaceLabel || "").toLowerCase();
-    if (
-      wsid.includes(wt) ||
-      wlbl.includes(wt) ||
-      (wtBase.length >= 3 && (wlbl === wtBase || wsid.includes(wtBase)))
-    ) {
-      return true;
-    }
-  }
-  return false;
+  if (!sid) return true;
+  return s.id.toLowerCase() === sid || s.id.toLowerCase().includes(sid);
 }
 
 export function SessionsWorkspace({
   mockState,
-  worktreeFilter,
-  bountyFilter,
   sessionFilter,
   eventFocus,
   turnFilter,
   refreshTick = 0,
-  onClearFilter,
   onJumpToManage,
-  onOpenBountyDiff,
   onJumpToMatter,
 }: SessionsWorkspaceProps) {
   const locale = useLocale();
@@ -225,11 +192,9 @@ export function SessionsWorkspace({
     () => ({
       includeSystem: true,
       mockState,
-      worktree: worktreeFilter,
-      bounty: bountyFilter,
       session: sessionFilter,
     }),
-    [mockState, worktreeFilter, bountyFilter, sessionFilter],
+    [mockState, sessionFilter],
   );
 
   const [feed, setFeed] = useState<Feed | null>(null);
@@ -320,16 +285,12 @@ export function SessionsWorkspace({
     return raw.filter((s) => s.sessionKind !== "probe");
   }, [snapshot]);
 
-  const hasDrilldown = Boolean(
-    (worktreeFilter && worktreeFilter.trim()) ||
-      (bountyFilter && bountyFilter.trim()) ||
-      (sessionFilter && sessionFilter.trim()),
-  );
+  const hasDrilldown = Boolean(sessionFilter && sessionFilter.trim());
 
   const visibleSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return nonProbeSessions.filter((s) => {
-      if (hasDrilldown && !matchesDrilldownFilter(s, worktreeFilter, bountyFilter, sessionFilter)) {
+      if (hasDrilldown && !matchesDrilldownFilter(s, sessionFilter)) {
         return false;
       }
       if (workspaceFilterId !== "all") {
@@ -337,12 +298,12 @@ export function SessionsWorkspace({
         if (!ids.includes(workspaceFilterId)) return false;
       }
       if (q) {
-        const hay = `${s.title} ${formatMultiFolderProject(s, isZh)} ${s.linkedCardId || ""}`.toLowerCase();
+        const hay = `${s.title} ${formatMultiFolderProject(s, isZh)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [nonProbeSessions, hasDrilldown, worktreeFilter, bountyFilter, sessionFilter, workspaceFilterId, searchQuery, isZh]);
+  }, [nonProbeSessions, hasDrilldown, sessionFilter, workspaceFilterId, searchQuery, isZh]);
 
   const effectiveSelectedId = useMemo(() => {
     if (sessionFilter) {
@@ -414,7 +375,7 @@ export function SessionsWorkspace({
   }, [mockState, anyRunning, effectiveSelectedId, loadSnapshot]);
 
   const workspaceOptions = useMemo(
-    () => (snapshot?.workspaces ?? []).filter((w) => w.domain !== "Bounty Worktree" || w.sessionCount > 0),
+    () => snapshot?.workspaces ?? [],
     [snapshot?.workspaces],
   );
 
@@ -654,7 +615,6 @@ export function SessionsWorkspace({
   const rosterCount = activeDetail?.roster?.length ?? (selectedSummary ? selectedSummary.childCount + 1 : 1);
   const matterLinks = bySession.get(effectiveSelectedId ?? "") ?? [];
   const citations = effectiveSelectedId ? replayLinks[effectiveSelectedId] ?? [] : [];
-  const linkedBountyId = activeDetail?.linkedCardId || selectedSummary?.linkedCardId || "";
   const effectiveDurationSec =
     activeDetail?.oscilloscope?.durationSec ??
     activeDetail?.durationSec ??
@@ -729,7 +689,7 @@ export function SessionsWorkspace({
     <section
       data-slot="sessions-workspace"
       className="sw-shell tp-topology-shell"
-      data-focused={Boolean(sessionFilter && !worktreeFilter && !bountyFilter)}
+      data-focused={Boolean(sessionFilter)}
       aria-label={tx("common.nav.sessions")}
     >
       <aside className="sw-rail" aria-label={tx("sessions.rail.aria")}>
@@ -870,28 +830,6 @@ export function SessionsWorkspace({
             <h2>{pinned.title}</h2>
             <TracePanel key={pinned.id + eventFocus} session={pinned} focus={eventFocus}/>
           </div>}
-          {hasDrilldown && (!sessionFilter || worktreeFilter || bountyFilter) && (
-            <div className="ws-action-bar-anchor tp-ws-action-tray">
-              <div data-slot="worktree-filter" className="ws-action-bar">
-                <div className="bh-worktree-filter-meta">
-                  <span>{bountyFilter || worktreeFilter || sessionFilter}</span>
-                  <span className="bh-worktree-filter-count">
-                    {tx(visibleSessions.length === 1 ? "sessions.filter.one" : "sessions.filter.many", { count: visibleSessions.length })}
-                  </span>
-                </div>
-                {onClearFilter && (
-                  <button
-                    type="button"
-                    data-action="clear-worktree-filter"
-                    className="bh-keycap-quiet"
-                    onClick={onClearFilter}
-                  >
-                    {tx("common.action.close")}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
 
           {selectedSummary ? (
             <>
@@ -964,17 +902,6 @@ export function SessionsWorkspace({
                         onClick={() => setShowDiagnostics((v) => !v)}
                       >
                         <span>{isZh ? "诊断" : "Diagnostics"}</span>
-                      </button>
-                    )}
-                    {linkedBountyId && onOpenBountyDiff && (
-                      <button
-                        type="button"
-                        data-action="jump-bounty-task"
-                        className="bh-keycap-quiet"
-                        onClick={() => onOpenBountyDiff(linkedBountyId)}
-                      >
-                        <span>{tx("sessions.overline.openTask")}</span>
-                        <ExternalLink size={11} className="icon-shrink" aria-hidden="true" />
                       </button>
                     )}
                     <button

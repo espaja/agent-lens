@@ -26,6 +26,10 @@ VALID_SOURCES = frozenset({
     "pi_extension",
     "osc_7501",
     "jsonl_poll",
+})
+
+# Historical sources retained for read-only compatibility with existing local SQLite rows.
+RETIRED_SOURCES = frozenset({
     "bounty_runner",
 })
 

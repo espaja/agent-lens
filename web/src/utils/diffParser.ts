@@ -1,4 +1,22 @@
-import type { DiffFileSummary, DiffSummary } from "../types/bounty";
+export interface DiffFileSummary {
+  path: string;
+  oldPath: string | null;
+  changeType: "added" | "modified" | "deleted" | "renamed";
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+  patch: string;
+}
+
+export interface DiffSummary {
+  baseCommit: string;
+  headCommit: string;
+  filesChanged: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated: boolean;
+  files: DiffFileSummary[];
+}
 
 export type DiffLineKind = "add" | "del" | "ctx" | "meta";
 

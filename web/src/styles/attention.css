@@ -559,77 +559,6 @@
   padding-left: var(--space-4);
 }
 
-/* Steering Box inside BountyLogDrawer */
-.br-steer-box {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  margin-top: var(--space-2);
-  padding: var(--space-3);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--surface-canvas);
-}
-
-.br-steer-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  font-size: var(--text-caption);
-  color: var(--text-secondary);
-}
-
-.br-steer-input {
-  width: 100%;
-  min-height: 64px;
-  padding: var(--space-2);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  background: var(--surface-card);
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: var(--text-body);
-  resize: vertical;
-}
-
-.br-steer-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-}
-
-.br-steer-btns {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-/* Tasks compact attention summary strip (zero raw telemetry) */
-.bh-attention-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  margin-bottom: var(--space-3);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--surface-card);
-  font-size: var(--text-caption);
-  color: var(--text-secondary);
-}
-
-.bh-attention-strip-items {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
 /* Session Header Assets Drawer */
 .sw-assets-drawer {
   margin-top: var(--space-2);
@@ -768,14 +697,6 @@
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   background: var(--surface-canvas);
-}
-
-.br-steer-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-family: var(--font-mono);
-  color: var(--text-muted);
 }
 
 .br-tty-target {

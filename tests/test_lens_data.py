@@ -800,75 +800,14 @@ class TestLensData(unittest.TestCase):
             self.assertIn("text/html", hdrs["Content-Type"])
             self.assertIn("SPA", body_bytes.decode("utf-8"))
 
-    def test_live_wal_reads_bounty_outcome_join_and_zero_cjk_payloads(self) -> None:
+    def test_live_wal_reads_and_zero_cjk_payloads(self) -> None:
         import re
-        from lens_data.bounty.ledger import BountyLedger
-        from lens_data.bounty.models import compute_repo_hash
 
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             env = _build_fixture_env(root)
-            lens_home = root / "lens-home"
             repo = env["ws_lens"]
-            wt = lens_home / "worktrees" / compute_repo_hash(repo) / "dlv-join-01"
-            wt.mkdir(parents=True)
-
-            # Seed ledger with a GATE_BLOCKED bounty + 2 strikes (--continue reuse)
-            ledger = BountyLedger(lens_home)
-            rhash = compute_repo_hash(repo)
-            ledger.create_bounty(
-                repo_hash=rhash,
-                repo_path=str(repo),
-                bounty_id="dlv-join-01",
-                bounty_file=str(repo / ".bounties" / "dlv-join-01.bounty.md"),
-                title="Fix WAL reader",
-                mode="deliver",
-                status="GATE_BLOCKED",
-                strikes=1,
-                max_strikes=3,
-                worktree_path=str(wt),
-                objective="Fix WAL reader in session_store",
-                hard_invariants=(),
-            )
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-join-01",
-                strike=0,
-                stage="unit_tests",
-                command="./.harness/merge_gate.sh",
-                exit_code=1,
-                passed=False,
-                reason="Unit test failed",
-                duration_ms=1200,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[strike 0/3] failed",
-                report_json="{}",
-                started_at="2026-12-05T12:00:00Z",
-                created_at="2026-12-05T12:01:00Z",
-            )
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-join-01",
-                strike=1,
-                stage="ast_grep",
-                command="./.harness/merge_gate.sh",
-                exit_code=1,
-                passed=False,
-                reason="ast-grep violation",
-                duration_ms=800,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[strike 1/3] failed",
-                report_json="{}",
-                started_at="2026-12-05T12:01:30Z",
-                created_at="2026-12-05T12:02:00Z",
-            )
 
             # Open conversation_summaries.db in WAL mode and keep an uncheckpointed write live
             db_path = env["gemini"] / "antigravity" / "conversation_summaries.db"
@@ -890,17 +829,7 @@ class TestLensData(unittest.TestCase):
                     """
                 )
                 writer.commit()
-                # Insert two rows into WAL (uncheckpointed): one bounty_exec linked, one human running
-                writer.execute(
-                    """
-                    INSERT INTO conversation_summaries VALUES (
-                        'bounty-sess-wal', 'Bounty exec session', 'Execute bounty', 8,
-                        '2026-12-05T12:01:50Z', ?, 'CASCADE_RUN_STATUS_IDLE',
-                        'cli', '', '', '', 0, 0, 'antigravity', '[]', NULL
-                    )
-                    """,
-                    (json.dumps([wt.as_uri()]),),
-                )
+                # Insert a live human running row into WAL (uncheckpointed)
                 writer.execute(
                     """
                     INSERT INTO conversation_summaries VALUES (
@@ -919,301 +848,24 @@ class TestLensData(unittest.TestCase):
                     global_agents_dir=env["agents"],
                     gemini_dir=env["gemini"],
                 )
-                snap = store.get_snapshot(include_system=True, repo_path=repo, agent_lens_home=lens_home)
+                snap = store.get_snapshot(include_system=True, repo_path=repo)
                 by_id = {s["id"]: s for s in snap["sessions"]}
                 # Live WAL rows must be visible immediately (mode=ro, not immutable=1)
                 self.assertIn("human-sess-wal", by_id)
                 self.assertEqual(by_id["human-sess-wal"]["outcome"]["kind"], "running")
-                self.assertIn("bounty-sess-wal", by_id)
-                b_out = by_id["bounty-sess-wal"]["outcome"]
-                self.assertEqual(b_out["kind"], "blocked")
-                self.assertEqual(b_out["stage"], "ast_grep")
-                self.assertEqual(b_out["strike"], 1)
-                self.assertEqual(b_out["bountyId"], "dlv-join-01")
 
                 # Contract check: ZERO CJK characters in /api/snapshot & /api/sessions/<id> payloads
                 snap_text = json.dumps(snap, ensure_ascii=False)
                 self.assertIsNone(cjk_re.search(snap_text), f"CJK leaked in snapshot payload: {cjk_re.findall(snap_text)[:10]}")
 
-                det = store.get_session_detail("bounty-sess-wal", repo_path=repo, agent_lens_home=lens_home)
+                det = store.get_session_detail("human-sess-wal", repo_path=repo)
                 self.assertIsNotNone(det)
                 assert det is not None
-                self.assertEqual(det["outcome"]["kind"], "blocked")
+                self.assertEqual(det["outcome"]["kind"], "running")
                 det_text = json.dumps(det, ensure_ascii=False)
                 self.assertIsNone(cjk_re.search(det_text), f"CJK leaked in session detail payload: {cjk_re.findall(det_text)[:10]}")
             finally:
                 writer.close()
-
-    def test_bounty_session_strike_attribution_excludes_verify_and_back_to_back_overlap(self) -> None:
-        from lens_data.bounty.ledger import BountyLedger
-        from lens_data.bounty.models import compute_repo_hash
-        from lens_data.schema import parse_iso_timestamp
-        from lens_data.session_store import _build_bounty_outcome, _join_session_to_ledger
-
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            env = _build_fixture_env(root)
-            lens_home = root / "lens-home"
-            repo = env["ws_lens"]
-            rhash = compute_repo_hash(repo)
-            wt = lens_home / "worktrees" / rhash / "dlv-swarm-live"
-            wt.mkdir(parents=True)
-
-            ledger = BountyLedger(lens_home)
-            brow = ledger.create_bounty(
-                repo_hash=rhash,
-                repo_path=str(repo),
-                bounty_id="dlv-swarm-live",
-                bounty_file=str(repo / ".bounties" / "dlv-swarm-live.bounty.md"),
-                title="Swarm strike attribution",
-                mode="deliver",
-                status="MERGED",
-                strikes=5,
-                max_strikes=5,
-                worktree_path=str(wt),
-                objective="Verify exact strike attribution",
-                hard_invariants=(),
-            )
-            ledger.update_bounty(rhash, "dlv-swarm-live", session_id="08a77415")
-            brow = ledger.get_bounty(rhash, "dlv-swarm-live")
-            assert brow is not None
-
-            # Strike 3 (0-based): 13:35:00Z -> 13:37:00Z
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-swarm-live",
-                strike=3,
-                stage="unit_tests",
-                command="./.harness/merge_gate.sh",
-                exit_code=1,
-                passed=False,
-                reason="failed",
-                duration_ms=1000,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[strike 3/5] failed",
-                report_json="{}",
-                started_at="2026-12-05T13:35:00Z",
-                created_at="2026-12-05T13:37:00Z",
-            )
-            # Back-to-back Strike 4 (0-based): starts 2.77s later at 13:37:02.77Z -> 13:39:00Z
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-swarm-live",
-                strike=4,
-                stage="merge_gate",
-                command="./.harness/merge_gate.sh",
-                exit_code=0,
-                passed=True,
-                reason="passed",
-                duration_ms=1000,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[strike 4/5] passed",
-                report_json="{}",
-                started_at="2026-12-05T13:37:02.77Z",
-                created_at="2026-12-05T13:39:00Z",
-            )
-            # Manual verify & merge rebase gate rows carry strike=5 (brow["strikes"])
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-swarm-live",
-                strike=5,
-                stage="merge_gate",
-                command="./.harness/merge_gate.sh",
-                exit_code=0,
-                passed=True,
-                reason="manual verify passed",
-                duration_ms=500,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[manual_verify] passed",
-                report_json="{}",
-                started_at="2026-12-05T13:40:00Z",
-                created_at="2026-12-05T13:40:10Z",
-            )
-            ledger.record_gate_run(
-                repo_hash=rhash,
-                bounty_id="dlv-swarm-live",
-                strike=5,
-                stage="merge_rebase_gate",
-                command="./.harness/merge_gate.sh",
-                exit_code=0,
-                passed=True,
-                reason="rebase passed",
-                duration_ms=500,
-                diagnostics="",
-                raw_stdout="",
-                raw_stderr="",
-                stack_trace="",
-                transcript="[merge_rebase_gate] passed",
-                report_json="{}",
-                started_at="2026-12-05T13:41:00Z",
-                created_at="2026-12-05T13:41:10Z",
-            )
-
-            # Session 15c7ca86 (13:35:10Z..13:37:00Z) must NOT bleed into back-to-back strike 4
-            s_a_start = parse_iso_timestamp("2026-12-05T13:35:10Z")
-            s_a_end = parse_iso_timestamp("2026-12-05T13:37:00Z")
-            join_a = _join_session_to_ledger(
-                {"id": "15c7ca86", "status": "idle"},
-                [str(wt)],
-                s_a_start,
-                s_a_end,
-                [brow],
-                lens_home,
-            )
-            self.assertIsNotNone(join_a)
-            assert join_a is not None
-            out_a = _build_bounty_outcome(join_a[0], join_a[1])
-            self.assertEqual(out_a["strike"], 3)
-            self.assertEqual(out_a["maxStrikes"], 5)
-
-            # Session 08a77415 (explicit_sid, 13:37:05Z..13:38:55Z) must get strike=4 (never strike=5 -> Strike 6/5!)
-            s_b_start = parse_iso_timestamp("2026-12-05T13:37:05Z")
-            s_b_end = parse_iso_timestamp("2026-12-05T13:38:55Z")
-            join_b = _join_session_to_ledger(
-                {"id": "08a77415", "status": "idle"},
-                [str(wt)],
-                s_b_start,
-                s_b_end,
-                [brow],
-                lens_home,
-            )
-            self.assertIsNotNone(join_b)
-            assert join_b is not None
-            out_b = _build_bounty_outcome(join_b[0], join_b[1])
-            self.assertEqual(out_b["strike"], 4)
-            self.assertEqual(out_b["maxStrikes"], 5)
-
-            # Fallback clamping when no exec runs exist: strike=5 with maxStrikes=5 clamps to 4 (Strike 5/5)
-            clamped = _build_bounty_outcome(brow, [])
-            self.assertEqual(clamped["strike"], 4)
-
-    def test_worktree_diff_cache_preserves_bounty_id_and_skips_error_caching(self) -> None:
-        from unittest import mock
-        from lens_data import session_store as ss
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo_dir = pathlib.Path(tmp) / "repo"
-            repo_dir.mkdir()
-            with ss._WORKTREE_DIFF_CACHE_LOCK:
-                ss._WORKTREE_DIFF_CACHE.clear()
-
-            brow_a = {"id": "bounty-alpha", "repo_path": str(repo_dir), "base_commit": "aaa111", "head_commit": "bbb222"}
-            brow_b = {"id": "bounty-beta", "repo_path": str(repo_dir), "base_commit": "aaa111", "head_commit": "bbb222"}
-
-            # Transient git failure must NOT be cached as None; immutable commit range caches pure stats
-            fail_proc = mock.Mock(returncode=1, stdout="", stderr="fatal: transient")
-            ok_proc = mock.Mock(returncode=0, stdout="4\t2\tsrc/app.py\n", stderr="")
-            with mock.patch.object(ss.subprocess, "run", side_effect=[fail_proc, ok_proc]) as run_mock:
-                self.assertIsNone(ss._compute_worktree_diff_summary_ro(brow_a))
-                res_a = ss._compute_worktree_diff_summary_ro(brow_a)
-                res_b = ss._compute_worktree_diff_summary_ro(brow_b)
-
-            self.assertEqual(run_mock.call_count, 2)
-            assert res_a is not None and res_b is not None
-            self.assertEqual(res_a["bountyId"], "bounty-alpha")
-            self.assertEqual(res_b["bountyId"], "bounty-beta")
-            self.assertEqual(res_a["filesChanged"], 1)
-            self.assertEqual(res_a["totalAdditions"], 4)
-            self.assertEqual(res_a["totalDeletions"], 2)
-
-            # Live worktree diffs must NOT be stale-cached across calls even when root dir mtime is unchanged
-            wt_dir = pathlib.Path(tmp) / "live-wt"
-            wt_dir.mkdir()
-            brow_wt = {"id": "bounty-live", "worktree_path": str(wt_dir), "base_commit": "aaa111", "head_commit": ""}
-            p1 = mock.Mock(returncode=0, stdout="1\t0\ta.py\n", stderr="")
-            p2 = mock.Mock(returncode=0, stdout="5\t1\ta.py\n", stderr="")
-            with mock.patch.object(ss.subprocess, "run", side_effect=[p1, p2]) as wt_mock:
-                r1 = ss._compute_worktree_diff_summary_ro(brow_wt)
-                r2 = ss._compute_worktree_diff_summary_ro(brow_wt)
-            self.assertEqual(wt_mock.call_count, 2)
-            assert r1 is not None and r2 is not None
-            self.assertEqual(r1["totalAdditions"], 1)
-            self.assertEqual(r2["totalAdditions"], 5)
-
-            # invalidate_session_store_caches clears _WORKTREE_DIFF_CACHE
-            ss.invalidate_session_store_caches()
-            with ss._WORKTREE_DIFF_CACHE_LOCK:
-                self.assertEqual(len(ss._WORKTREE_DIFF_CACHE), 0)
-
-    def test_cross_repo_same_bounty_id_produces_unique_synthetic_session_ids_and_legacy_gate_runs_fallback(self) -> None:
-        from lens_data import session_store as ss
-        from lens_data.bounty.ledger import BountyLedger
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            home = root / "home"
-            lens_home = root / "lens-home"
-            code_root = home / "code"
-            repo_a = code_root / "alpha"
-            repo_b = code_root / "beta"
-            for r in (repo_a, repo_b):
-                (r / ".git").mkdir(parents=True, exist_ok=True)
-            ledger = BountyLedger(lens_home)
-            rh_a, rh_b = "aaaa1111aaaa1111", "bbbb2222bbbb2222"
-            now = "2026-12-20T12:00:00Z"
-            for rh, rp, obj in ((rh_a, repo_a, "Alpha task"), (rh_b, repo_b, "Beta task")):
-                ledger.create_bounty(
-                    repo_hash=rh,
-                    repo_path=str(rp),
-                    bounty_id="shared-id",
-                    bounty_file=".bounties/shared-id.bounty.md",
-                    title=obj,
-                    mode="deliver",
-                    status="READY_TO_MERGE",
-                    max_strikes=2,
-                    objective=obj,
-                    hard_invariants=(),
-                    strikes=0,
-                    branch_name="bounty/deliver/shared-id",
-                    worktree_path=str(lens_home / "worktrees" / rh / "shared-id"),
-                )
-
-            store = SessionStore(home_dir=home, code_root=code_root, gemini_dir=home / ".gemini", global_agents_dir=home / ".agents")
-            ss.invalidate_session_store_caches()
-            snap = store.get_snapshot(include_system=True, agent_lens_home=lens_home)
-            syn = [s for s in snap["sessions"] if s.get("linkedCardId") == "shared-id"]
-            self.assertEqual(len(syn), 2)
-            syn_ids = [s["id"] for s in syn]
-            self.assertEqual(len(set(syn_ids)), 2, f"Duplicate synthetic session IDs: {syn_ids}")
-            self.assertIn(f"bounty-run-{rh_a[:8]}-shared-id", syn_ids)
-            self.assertIn(f"bounty-run-{rh_b[:8]}-shared-id", syn_ids)
-
-            # Detail lookup resolves each scoped synthetic session ID to the right repo's bounty
-            det_a = store.get_session_detail(f"bounty-run-{rh_a[:8]}-shared-id", agent_lens_home=lens_home)
-            det_b = store.get_session_detail(f"bounty-run-{rh_b[:8]}-shared-id", agent_lens_home=lens_home)
-            assert det_a is not None and det_b is not None
-            self.assertEqual(det_a["bountyObjective"], "Alpha task")
-            self.assertEqual(det_b["bountyObjective"], "Beta task")
-
-            # Legacy gate_runs schema (missing timeout_kind & transcript_entry_json) falls back cleanly
-            legacy_home = root / "legacy-home"
-            legacy_home.mkdir()
-            with sqlite3.connect(legacy_home / "ledger.db") as con:
-                con.execute(
-                    "CREATE TABLE gate_runs ("
-                    "run_id INTEGER PRIMARY KEY, repo_hash TEXT, bounty_id TEXT, strike INTEGER, "
-                    "stage TEXT, passed INTEGER, duration_ms INTEGER, created_at TEXT, transcript TEXT)"
-                )
-                con.execute(
-                    "INSERT INTO gate_runs VALUES (1, 'rh1', 'b1', 0, 'unit_tests', 1, 500, ?, '')",
-                    (now,),
-                )
-                con.commit()
-            batch_res = ss._read_ledger_gate_runs_summary_batch_ro(legacy_home, [("rh1", "b1")])
-            self.assertIsNotNone(batch_res)
-            assert batch_res is not None
-            self.assertEqual(len(batch_res[("rh1", "b1")]), 1)
-            single_res = ss._read_ledger_gate_runs_summary_ro(legacy_home, "rh1", "b1")
-            self.assertEqual(len(single_res), 1)
 
     def test_mock_conversations_endpoint_and_sync_readonly_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

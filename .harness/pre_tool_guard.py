@@ -219,13 +219,7 @@ def main() -> int:
     args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
     host_dirs, brain_roots = _protected_host_dirs(repo_root)
-    is_bounty_strict = bool(
-        os.environ.get("AGENT_LENS_NONINTERACTIVE", "").strip()
-        or (
-            os.environ.get("BOUNTY_FILE", "").strip()
-            and os.environ.get("BOUNTY_MODE", "deliver").strip() != "explore"
-        )
-    )
+    is_noninteractive = bool(os.environ.get("AGENT_LENS_NONINTERACTIVE", "").strip())
 
     # 1. Inspect shell commands (run_command / bash)
     if "run_command" in bare_tool or bare_tool in ("bash", "sh", "execute_command"):
@@ -278,10 +272,10 @@ def main() -> int:
             rel_posix = os.path.relpath(resolved, repo_real).replace("\\", "/")
             hit_protected = _matches_rel_prefix(rel_posix, protected_paths)
             if hit_protected:
-                if is_bounty_strict:
+                if is_noninteractive:
                     return _emit(
                         "deny",
-                        f"Protected path '{rel_posix}' is locked read-only in non-interactive/bounty mode.",
+                        f"Protected path '{rel_posix}' is locked read-only in non-interactive mode.",
                     )
                 if rel_posix.startswith(".harness/") or rel_posix == ".harness" or rel_posix == ".agents/hooks.json":
                     return _emit(

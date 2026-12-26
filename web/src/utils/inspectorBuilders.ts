@@ -16,7 +16,7 @@ import type {
   TriggerKind,
   WorkspaceNodeData,
 } from "../types/lens";
-import { formatAttempt, plural } from "./formatters";
+import { plural } from "./formatters";
 
 const HAS_CJK_RE = /[\u4e00-\u9fff]/;
 const LEADING_SLASH_CMD_RE =
@@ -134,28 +134,19 @@ export function formatSessionLabel(
   opts?: { maxTitleLen?: number; includeDuration?: boolean; includeOutcome?: boolean },
 ): string {
   const maxLen = opts?.maxTitleLen ?? 44;
-  const isBounty =
-    session.sessionKind === "bounty_exec" ||
-    Boolean(session.bountyObjective) ||
-    typeof session.attemptStrike === "number";
-  const cleaned = (stripLeadingSlashCommand((isBounty ? session.bountyObjective : "") || session.title || session.id) || session.id)
+  const cleaned = (stripLeadingSlashCommand(session.title || session.id) || session.id)
     .replace(/\s+/g, " ")
     .trim();
   const titlePart = cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
   const parts = [titlePart];
 
-  const strike = typeof session.attemptStrike === "number" ? session.attemptStrike : session.outcome?.strike;
-  const maxStrikes = typeof session.attemptMaxStrikes === "number" ? session.attemptMaxStrikes : session.outcome?.maxStrikes;
-  if (isBounty && typeof strike === "number") {
-    parts.push(formatAttempt({ strike, maxStrikes: maxStrikes && maxStrikes > 0 ? maxStrikes : undefined }));
-  }
   if (opts?.includeDuration ?? true) {
     const dur = formatCompactDuration(session.durationSec);
     if (dur) parts.push(dur);
   }
   if (opts?.includeOutcome ?? true) {
     const resolved = resolveSessionOutcome(session);
-    if (isBounty || resolved.kind !== "idle") parts.push(resolved.label);
+    if (resolved.kind !== "idle") parts.push(resolved.label);
   }
   return parts.join(" · ");
 }

@@ -6,7 +6,6 @@ import "./styles/canvas-session.css";
 import "./styles/controls.css";
 import "./styles/manage.css";
 import "./styles/tactile.css";
-import "./styles/bounty-hall.css";
 import "./styles/matters.css";
 import "./styles/overview.css";
 import "./styles/attention.css";

@@ -20,7 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import os  # noqa: E402
 
-from lens_data.bounty.engine import cli_main  # noqa: E402
+from lens_data.cli import cli_main  # noqa: E402
 from lens_data.config_scanner import invalidate_config_scanner_cache, scan_workspaces  # noqa: E402
 from lens_data.profiler import format_profile_report, profile_sessions, split_skill_tokens  # noqa: E402
 from lens_data.session_store import SessionStore, clear_transcript_signal_cache, invalidate_session_store_caches  # noqa: E402

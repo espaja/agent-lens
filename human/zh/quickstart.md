@@ -19,10 +19,6 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 概览默认打开「近期工作」。切换到「概览 → 活动记录」（`/?view=activity`）查看注意力分诊、选中最近会话，再用左右箭头或拖动时间线检查调用。进入会话页，点同步建立可搜索的归档，把有用的那一轮关联到事项。修改配置前先看清所选项目。点击顶部右侧 `?` 可随时打开内置使用指南（`/guide`）。
 
-## 执行任务
-
-可通过概览、使用指南或直接访问 `/tasks` 打开任务页。用 `./scripts/backread doctor --repo /path/to/repo` 检查执行环境，并核对目标仓库的验证命令和保护路径。用 `./scripts/backread preflight plan.md` 检查计划，不会启动任务。用 `./scripts/backread import plan.md --dry-run` 预览导入。[计划示例](../../.agents/skills/bounty-author/SKILL.md)
-
 ## Git 检查
 
 运行 `./scripts/install_hooks.sh` 安装或更新本仓库的钩子。安装脚本备份原有的 Backread 钩子，遇到第三方钩子或自定义钩子路径会停止。检查需要本机已安装前端依赖和 `ast-grep`。
@@ -33,9 +29,9 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 | 推送 | 对拟推送的代码执行构建和更广的回归测试，相同内容只检查一次。 |
 | 合并或发布 | 执行 `./.harness/merge_gate.sh`，包含全部测试和浏览器冒烟检查。 |
 
-本地提交检查暂存内容。普通文件的未暂存改动互不干扰。受保护路径还会检查未暂存和未跟踪的改动，自动任务不能靠暂存保护文件来免检。
+本地提交检查暂存内容。普通文件的未暂存改动互不干扰。受保护路径还会检查未暂存和未跟踪的改动，非交互或自动化流程不能靠暂存保护文件来免检。
 
-合并提交检查拟合并的结果。手动解决冲突后，带有 `MERGE_HEAD` 的提交仍须通过完整验收。常规快进合并通过 Git 的 `reference-transaction` 钩子检查，需使用支持该钩子的 Git。其他克隆和远程托管平台需独立配置。若本机端口、系统沙箱或浏览器不可用，完整验收仍会拦截交付。报告在 `.gate_artifacts/last_gate_report.json`，本地快速检查不会覆盖它。
+合并提交检查拟合并的结果。手动解决冲突后，带有 `MERGE_HEAD` 的提交仍须通过完整验收。常规快进合并通过 Git 的 `reference-transaction` 钩子检查，需使用支持该钩子的 Git。其他克隆和远程托管平台需独立配置。若本机端口或浏览器自动化不可用，完整验收仍会拦截交付。报告在 `.gate_artifacts/last_gate_report.json`，本地快速检查不会覆盖它。
 
 ## 独立安装
 
@@ -43,6 +39,6 @@ API 和开发网页默认端口分别为 4318 和 5173。端口被占用时启�
 
 | 能力 | 源码目录（`./scripts/backread`） | 独立安装（`host/bin/backread`） | 说明 |
 | --- | --- | --- | --- |
-| 工作台（`serve`）、`recent`、`usage`、`matters`、`sync-sessions`、`replay` 与任务 CLI | 支持 | 支持 | 独立安装直接使用预构建的 `web/dist`，无需 Node.js。 |
+| 工作台（`serve`）、`profile`、`recent`、`usage`、`matters`、`sync-sessions`、`replay` | 支持 | 支持 | 独立安装直接使用预构建的 `web/dist`，无需 Node.js。 |
 | 原生菜单栏监控（`menubar`） | 支持 | 支持 | 需 macOS 14+ 及 `swiftc`（`xcode-select --install`）；`Backread Menu Bar.command` 仅在源码目录提供。 |
 | `--mock-only`、`release:host`、`./.harness/merge_gate.sh` | 支持 | 不支持 | 仅限源码目录（示例数据与验收工具不打入发布包）。 |

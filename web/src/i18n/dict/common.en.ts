@@ -1,7 +1,8 @@
 export const COMMON_EN = {
   "common.brand": "Backread",
-  "common.nav.bounties": "Overview",
-  "common.nav.tasks": "Tasks",
+  "common.topbar.aria": "Backread navigation",
+  "common.topbar.navAria": "Workspace views",
+  "common.nav.overview": "Overview",
   "common.nav.matters": "Matters",
   "common.nav.sessions": "Sessions",
   "common.nav.manage": "Config",

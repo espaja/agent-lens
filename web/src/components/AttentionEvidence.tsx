@@ -15,7 +15,6 @@ export interface AttentionEvidenceProps {
   matters: MatterProfileItem[];
   onMatter: OverviewProps["onMatter"];
   onSession: OverviewProps["onSession"];
-  onOpenTask: (bountyId: string, repoPath?: string | null) => void;
 }
 
 function toTraceSession(item: AttentionItem): Session {
@@ -41,7 +40,6 @@ export function AttentionEvidence({
   matters,
   onMatter,
   onSession,
-  onOpenTask,
 }: AttentionEvidenceProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
@@ -182,24 +180,18 @@ export function AttentionEvidence({
     }
   };
 
-  const normalizedMatterCode = (item?.matterCode || "").trim().toLowerCase();
   const linkedMatters = useMemo(() => {
-    if (!item) return [];
+    if (!item || !item.sessionId) return [];
     const out: MatterProfileItem[] = [];
     const seen = new Set<string>();
     for (const m of matters) {
-      const matchCode =
-        Boolean(normalizedMatterCode) &&
-        (m.code.trim().toLowerCase() === normalizedMatterCode ||
-          m.id.trim().toLowerCase() === normalizedMatterCode);
-      const matchSession = Boolean(item.sessionId) && Boolean(m.linkedSessionIds?.includes(item.sessionId || ""));
-      if ((matchCode || matchSession) && !seen.has(m.id)) {
+      if (m.linkedSessionIds?.includes(item.sessionId) && !seen.has(m.id)) {
         seen.add(m.id);
         out.push(m);
       }
     }
     return out;
-  }, [item, matters, normalizedMatterCode]);
+  }, [item, matters]);
 
   if (!item) {
     return (
@@ -209,8 +201,7 @@ export function AttentionEvidence({
     );
   }
 
-  const agentLabel = item.agent === "task" ? (zh ? "执行任务" : "Task") : names[item.agent] || item.agent;
-  const fallbackMatterCode = linkedMatters.length === 0 && item.matterCode ? item.matterCode : null;
+  const agentLabel = names[item.agent] || item.agent;
   const canMirror = Boolean(
     bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
   );
@@ -221,7 +212,7 @@ export function AttentionEvidence({
         bridgeCaps?.adapters.iterm2.focusSupported ||
         bridgeCaps?.adapters.terminalApp.focusSupported),
   );
-  const canDraftPostmortem = Boolean(item.kind === "bounty" || item.kind === "session");
+  const canDraftPostmortem = item.kind === "session";
   const activeSnapshot = snapshot && snapshot.key === evidenceKey ? snapshot.data : null;
   const activeFocusStatus = focusStatus && focusStatus.key === evidenceKey ? focusStatus : null;
 
@@ -288,17 +279,6 @@ export function AttentionEvidence({
       )}
 
       <div className="br-evidence-actions">
-        {item.kind === "bounty" && item.bountyId && (
-          <button
-            type="button"
-            className="br-primary"
-            onClick={() => onOpenTask(item.bountyId || item.id, item.repoPath)}
-          >
-            <span>{t("attention.evidence.openTask", undefined, locale)}</span>
-            <ArrowUpRight size={14} aria-hidden="true" />
-          </button>
-        )}
-
         {item.kind !== "session" &&
           linkedMatters.map((m) => (
             <button
@@ -311,17 +291,6 @@ export function AttentionEvidence({
               <ArrowUpRight size={14} aria-hidden="true" />
             </button>
           ))}
-
-        {item.kind !== "session" && fallbackMatterCode && (
-          <button
-            type="button"
-            data-action="open-linked-matter"
-            onClick={() => onMatter(fallbackMatterCode)}
-          >
-            <span>{zh ? `事项 · ${fallbackMatterCode}` : `Matter · ${fallbackMatterCode}`}</span>
-            <ArrowUpRight size={14} aria-hidden="true" />
-          </button>
-        )}
 
         {item.kind !== "session" && item.sessionId && (
           <button
@@ -442,8 +411,8 @@ export function AttentionEvidence({
       {canDraftPostmortem && (
         <PostmortemPreviewModal
           open={pmOpen}
-          kind={item.kind === "bounty" ? "bounty" : "session"}
-          targetId={item.kind === "bounty" ? (item.bountyId || item.id) : (item.sessionId || item.id)}
+          kind="session"
+          targetId={item.sessionId || item.id}
           repoPath={item.repoPath}
           mockState={mockState}
           onClose={() => setPmOpen(false)}

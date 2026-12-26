@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Stage 1 inner fast hook for Agent Lens (Antigravity Stop hook contract).
-# - Manual interactive TTY (without BOUNTY_FILE / AGENT_LENS_NONINTERACTIVE / AGENT_LENS_HOOK_FORCE): pass through (exit 0).
-# - Bounty / non-interactive mode (BOUNTY_FILE or AGENT_LENS_NONINTERACTIVE set):
+# - Manual interactive TTY (without AGENT_LENS_NONINTERACTIVE / AGENT_LENS_HOOK_FORCE): pass through (exit 0).
+# - Non-interactive mode (AGENT_LENS_NONINTERACTIVE set):
 #     enforces protected_paths anti-tamper check -> stdout JSON {"decision":"continue","reason":"..."} + exit 10.
-# - Both IDE Stop hook and Bounty mode enforce fast_gate_cmd (Python syntax + ast-grep + tsc)
+# - Both IDE Stop hook and non-interactive mode enforce fast_gate_cmd (Python syntax + ast-grep + tsc)
 #   with a per-branch 2-strike self-heal counter:
 #     pass -> reset count=0 -> stdout JSON {"decision":"allow","reason":"..."} + exit 0
 #     failure #1 -> count=1 -> stdout JSON {"decision":"continue","reason":"..."} + exit 20
@@ -16,7 +16,7 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 export PYTHONDONTWRITEBYTECODE=1
 
 # 1. Interactive manual shell pass-through (Antigravity Stop hook pipes JSON via non-TTY stdin)
-if [[ -t 0 && -t 1 && -z "${BOUNTY_FILE:-}" && -z "${AGENT_LENS_NONINTERACTIVE:-}" && -z "${AGENT_LENS_HOOK_FORCE:-}" ]]; then
+if [[ -t 0 && -t 1 && -z "${AGENT_LENS_NONINTERACTIVE:-}" && -z "${AGENT_LENS_HOOK_FORCE:-}" ]]; then
   exit 0
 fi
 
@@ -190,8 +190,8 @@ PY
 
 FAST_GATE_CMD="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1])["fast_gate_cmd"])' "$MANIFEST_INFO")"
 
-# 3. Anti-tamper check on protected_paths (enforced in Bounty / non-interactive mode; IDE mode allows authoring tests/)
-if [[ -n "${BOUNTY_FILE:-}" || -n "${AGENT_LENS_NONINTERACTIVE:-}" ]]; then
+# 3. Anti-tamper check on protected_paths (enforced in Non-interactive mode; IDE mode allows authoring tests/)
+if [[ -n "${AGENT_LENS_NONINTERACTIVE:-}" ]]; then
   TAMPERED_FILES="$("$PYTHON_BIN" - "$MANIFEST_INFO" "$BASE_REF" <<'PY'
 import json
 import subprocess

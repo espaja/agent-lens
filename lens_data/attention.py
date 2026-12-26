@@ -1,4 +1,4 @@
-"""Unified strictly read-only Attention projection across Bounty, Activity, and opt-in Live Inbox."""
+"""Unified strictly read-only Attention projection across Activity and opt-in Live Inbox."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .activity import recent_sessions
-from .bounty.attention_read import read_bounty_attention_multi
 from .command_risk import analyze_command_risk
 from .config_scanner import scan_workspaces
 from .live_inbox import read_live_observations
@@ -200,40 +199,6 @@ def _project_live_item(
     }
 
 
-def _project_bounty_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "compositeKey": item["compositeKey"],
-        "kind": "bounty",
-        "id": item["bountyId"],
-        "bountyId": item["bountyId"],
-        "matterCode": item.get("matterCode"),
-        "attentionId": item["attentionId"],
-        "repoId": item["repoId"],
-        "repoPath": item["repoPath"],
-        "repoName": item["repoName"],
-        "revision": item["revision"],
-        "agent": "task",
-        "workspaceId": item["repoId"],
-        "workspaceLabel": item["repoName"],
-        "title": item["bountyTitle"],
-        "detail": item["detail"] or item["title"],
-        "category": item["category"],
-        "ruleId": item["ruleId"],
-        "bountyStatus": item["bountyStatus"],
-        "mode": item["mode"],
-        "attention": item["attention"],
-        "execution": item["execution"],
-        "freshness": item["freshness"],
-        "signalSource": item["signalSource"],
-        "severity": item["severity"],
-        "openIncidentCount": item["openIncidentCount"],
-        "updatedAt": item["updatedAt"],
-        "sessionId": item.get("sessionId"),
-        "commandRisk": item.get("commandRisk"),
-        "allowedActions": item["allowedActions"],
-    }
-
-
 def build_attention_projection(
     store: SessionStore,
     *,
@@ -242,18 +207,12 @@ def build_attention_projection(
     session_limit: int = 60,
 ) -> Dict[str, Any]:
     """Build strictly read-only unified Attention projection with independent source status."""
+    _ = allowed_repos
     workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir)
     source_errors: Dict[str, str] = {}
     items: List[Dict[str, Any]] = []
 
-    # 1. Read-only Bounty projection (metrics + items)
-    bounty_res = read_bounty_attention_multi(allowed_repos, agent_lens_home=agent_lens_home)
-    if not bounty_res["ok"] and bounty_res.get("error"):
-        source_errors["bounty"] = str(bounty_res["error"])
-    bounty_items = [_project_bounty_item(it) for it in bounty_res.get("items") or ()]
-    items.extend(bounty_items)
-
-    # 2. Opt-in Live Inbox projection (strictly read-only; no-op when uninitialized)
+    # 1. Opt-in Live Inbox projection (strictly read-only; no-op when uninitialized)
     live_res = read_live_observations(agent_lens_home=agent_lens_home)
     if not live_res["ok"] and live_res.get("error"):
         source_errors["liveInbox"] = str(live_res["error"])
@@ -266,7 +225,7 @@ def build_attention_projection(
         if prev is None or eff_ts >= prev[1]:
             live_by_canon[canon_k] = (l_item, eff_ts)
 
-    # 3. Read-only Activity JSONL projection (merge cleanly by canonical provider-qualified key)
+    # 2. Read-only Activity JSONL projection (merge cleanly by canonical provider-qualified key)
     activity_sessions: List[Dict[str, Any]] = []
     try:
         feed = recent_sessions(store, limit=session_limit)
@@ -339,10 +298,8 @@ def build_attention_projection(
         "ok": True,
         "scannedAt": ts_to_iso(time.time()),
         "counts": counts,
-        "metrics": bounty_res["metrics"],
         "workspaces": [{"id": wid, "label": lbl} for wid, lbl in sorted(ws_options.items(), key=lambda x: x[1].lower())],
         "sourceStatus": {
-            "bounty": {"available": bool(bounty_res.get("available")), "error": source_errors.get("bounty", "")},
             "activity": {"available": "activity" not in source_errors, "error": source_errors.get("activity", "")},
             "liveInbox": {
                 "available": bool(live_res.get("available")),

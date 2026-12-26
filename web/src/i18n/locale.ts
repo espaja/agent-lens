@@ -2,8 +2,6 @@ import { useSyncExternalStore } from "react";
 import type { ReadingArgs } from "./paired";
 import { ATTENTION_EN } from "./dict/attention.en";
 import { ATTENTION_ZH_CN } from "./dict/attention.zh-CN";
-import { BOUNTY_EN } from "./dict/bounty.en";
-import { BOUNTY_ZH_CN } from "./dict/bounty.zh-CN";
 import { COMMON_EN } from "./dict/common.en";
 import { COMMON_ZH_CN } from "./dict/common.zh-CN";
 import { GUIDE_EN } from "./dict/guide.en";
@@ -22,8 +20,8 @@ export const DEFAULT_LOCALE: Locale = "en";
 export const LOCALE_STORAGE_KEY = "tp-lens-locale";
 
 const DICTIONARIES: Record<Locale, Record<string, string>> = {
-  en: { ...COMMON_EN, ...ATTENTION_EN, ...BOUNTY_EN, ...MATTERS_EN, ...SESSIONS_EN, ...MANAGE_EN, ...GUIDE_EN, ...USAGE_EN },
-  "zh-CN": { ...COMMON_ZH_CN, ...ATTENTION_ZH_CN, ...BOUNTY_ZH_CN, ...MATTERS_ZH_CN, ...SESSIONS_ZH_CN, ...MANAGE_ZH_CN, ...GUIDE_ZH_CN, ...USAGE_ZH_CN },
+  en: { ...COMMON_EN, ...ATTENTION_EN, ...MATTERS_EN, ...SESSIONS_EN, ...MANAGE_EN, ...GUIDE_EN, ...USAGE_EN },
+  "zh-CN": { ...COMMON_ZH_CN, ...ATTENTION_ZH_CN, ...MATTERS_ZH_CN, ...SESSIONS_ZH_CN, ...MANAGE_ZH_CN, ...GUIDE_ZH_CN, ...USAGE_ZH_CN },
 };
 
 export function normalizeLocale(raw: string | null | undefined): Locale | null {

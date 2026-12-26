@@ -332,7 +332,6 @@ kbd,
     scroll-behavior: auto !important;
   }
 
-  .bh-pulse-dot,
   .sw-status-dot.is-running {
     animation: none !important;
     opacity: 1;

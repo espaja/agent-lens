@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# Verification Oracle for Agent Lens Bounty Control Plane (.tmp/agent_lens.md §3).
-# Runs completely isolated under a fresh mktemp AGENT_LENS_HOME with stdin </dev/null.
+# End-to-End Verification Oracles for Backread.
+# Runs completely isolated under fresh mktemp AGENT_LENS_HOME & XDG_DATA_HOME with stdin </dev/null.
 #
 # Executes empirical assertions:
 #   1. Canonical Outer Gate (./.harness/merge_gate.sh: anti-tamper, hygiene, ast-grep, tsc+vite, unittest, UI smoke)
 #   2. Reverse Poisoning Self-Test (in isolated temp git sandbox copy):
-#        A: tamper protected_paths -> stage1_hook.sh exits 10 -> restore -> exits 0
-#        B: inject raw_stdout into BountyCard.tsx -> ast-grep non-zero -> restore -> 0
-#        C: inject >160 chars into BountyCard.tsx -> ui_smoke_probe.py non-zero -> restore -> 0
-#   3. Full E2E Replay (in isolated temp git target repo + temp AGENT_LENS_HOME):
+#        A: tamper protected_paths -> stage1_hook.sh exits 10 (monotonic floor) -> restore -> exits 0
+#        B: inject raw_stdout into Overview.tsx -> ast-grep non-zero -> restore -> 0
+#        C: inject <pre> into Overview.tsx -> ast-grep non-zero -> restore -> 0
+#   3. Live E2E Replay (in isolated temp git target repo + isolated AGENT_LENS_HOME & XDG_DATA_HOME):
 #        - stage1_hook.sh 2-strike self-heal (20 -> 20 -> 0 reset -> 20)
-#        - explore -> AWAITING_TRIAGE -> merge 403 -> Purge -> PURGED & worktree gone
-#        - deliver -> Strike 0 fail -> Strike 1 reads GATE_DIAGNOSTICS_FILE & fixes -> READY_TO_MERGE -> Merge -> MERGED
-#        - deliver failing max_strikes -> GATE_BLOCKED -> IMPOSSIBLE.md archived
-#        - Revert merged deliver -> REVERTED & git revert commit verified
-#        - SQLite ledger.db & 3 topbar metrics exact match + Revert Rate > 10% -> 423 lock
-#        - release:host installs standalone host runtime into isolated AGENT_LENS_HOME/host
+#        - Live Playwright browser E2E (Overview, Matters, Sessions diagnostics, Manage rules/skills/health)
+#        - release:host installs standalone host runtime (excluding mock_fixtures.py) and CLI --help works cleanly
 
 set -euo pipefail
 exec </dev/null
@@ -33,7 +29,8 @@ fi
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-lens-verify-e2e.XXXXXX")"
 export AGENT_LENS_HOME="${TMP_ROOT}/home"
-mkdir -p "$AGENT_LENS_HOME"
+export XDG_DATA_HOME="${TMP_ROOT}/xdg"
+mkdir -p "$AGENT_LENS_HOME" "$XDG_DATA_HOME"
 
 cleanup() {
   local rc=$?
@@ -57,9 +54,9 @@ log "Oracle 1/3: Canonical Outer Gate (./.harness/merge_gate.sh)"
 echo "[Oracle 1] PASS"
 
 # ============================================================================
-# ORACLE 3: Reverse Poisoning Self-Test (isolated temp git sandbox)
+# ORACLE 2: Reverse Poisoning Self-Test (isolated temp git sandbox)
 # ============================================================================
-log "Oracle 3/4: Reverse Poisoning Self-Test"
+log "Oracle 2/3: Reverse Poisoning Self-Test"
 
 POISON_REPO="${TMP_ROOT}/poison_repo"
 mkdir -p "$POISON_REPO"
@@ -81,12 +78,11 @@ fi
   cd "$POISON_REPO"
   git init -q
   git config user.email "verify@agent-lens.local"
-  git config user.name "Agent Lens Verify"
+  git config user.name "Backread Verify"
   git add -A
   git commit -q -m "poison sandbox baseline"
 )
 
-# Helper: validate stage1_hook.sh Stop JSON contract on stdout
 assert_stop_json() {
   local raw_json="$1"
   local expected_decision="$2"
@@ -117,8 +113,8 @@ else:
 PY
 }
 
-# Poison A: Tamper with protected_paths files -> stage1_hook.sh must exit 10 + JSON continue (and cannot be bypassed)
-echo "[3.A] Poison A: tamper protected paths (.harness/merge_gate.sh and tests/test_lens_data.py)"
+# Poison A: Tamper with protected_paths files -> stage1_hook.sh must exit 10 + JSON continue
+echo "[2.A] Poison A: tamper protected paths (.harness/merge_gate.sh and tests/test_lens_data.py)"
 for POISON_TARGET in ".harness/merge_gate.sh" "tests/test_lens_data.py"; do
   printf '\n# tamper poison\n' >> "${POISON_REPO}/${POISON_TARGET}"
   set +e
@@ -126,88 +122,68 @@ for POISON_TARGET in ".harness/merge_gate.sh" "tests/test_lens_data.py"; do
   POISON_A_RC=$?
   set -e
   if [[ "$POISON_A_RC" -ne 10 ]]; then
-    echo "[3.A] FAIL: expected stage1_hook.sh exit 10 on tamper of ${POISON_TARGET}, got ${POISON_A_RC}" >&2
+    echo "[2.A] FAIL: expected stage1_hook.sh exit 10 on tamper of ${POISON_TARGET}, got ${POISON_A_RC}" >&2
     exit 1
   fi
-  assert_stop_json "$POISON_A_OUT" "continue" "3.A tamper ${POISON_TARGET}"
+  assert_stop_json "$POISON_A_OUT" "continue" "2.A tamper ${POISON_TARGET}"
   set +e
   POISON_BYPASS_OUT="$(cd "$POISON_REPO" && AGENT_LENS_NONINTERACTIVE=1 GATE_PROTECTED_PATHS='[]' ./.harness/stage1_hook.sh </dev/null 2>/dev/null)"
   POISON_BYPASS_RC=$?
   set -e
   if [[ "$POISON_BYPASS_RC" -ne 10 ]]; then
-    echo "[3.A] FAIL: GATE_PROTECTED_PATHS='[]' bypassed stage1_hook.sh anti-tamper on ${POISON_TARGET} (got ${POISON_BYPASS_RC})" >&2
+    echo "[2.A] FAIL: GATE_PROTECTED_PATHS='[]' bypassed stage1_hook.sh anti-tamper on ${POISON_TARGET} (got ${POISON_BYPASS_RC})" >&2
     exit 1
   fi
-  assert_stop_json "$POISON_BYPASS_OUT" "continue" "3.A monotonic floor ${POISON_TARGET}"
-  echo "[3.A] Tamper on ${POISON_TARGET} blocked with exit 10 + Stop JSON continue (monotonic floor verified); restoring..."
+  assert_stop_json "$POISON_BYPASS_OUT" "continue" "2.A monotonic floor ${POISON_TARGET}"
   (cd "$POISON_REPO" && git checkout -- "$POISON_TARGET")
 done
 POISON_A_CLEAN_OUT="$(cd "$POISON_REPO" && AGENT_LENS_NONINTERACTIVE=1 ./.harness/stage1_hook.sh </dev/null 2>/dev/null)"
-assert_stop_json "$POISON_A_CLEAN_OUT" "allow" "3.A restored baseline"
-echo "[3.A] Restored baseline passes stage1_hook.sh (exit 0 + Stop JSON allow)"
+assert_stop_json "$POISON_A_CLEAN_OUT" "allow" "2.A restored baseline"
+echo "[2.A] Restored baseline passes stage1_hook.sh OK"
 
-# Poison B: Inject raw_stdout into BountyCard.tsx -> ast-grep must exit non-zero
-echo "[3.B] Poison B: inject raw_stdout into web/src/components/BountyCard.tsx"
-CARD_FILE="${POISON_REPO}/web/src/components/BountyCard.tsx"
-if [[ ! -f "$CARD_FILE" ]]; then
-  echo "[3.B] FAIL: missing ${CARD_FILE}" >&2
+# Poison B: Inject raw_stdout into Overview.tsx -> ast-grep must exit non-zero
+echo "[2.B] Poison B: inject raw_stdout into web/src/components/Overview.tsx"
+OVERVIEW_FILE="${POISON_REPO}/web/src/components/Overview.tsx"
+if [[ ! -f "$OVERVIEW_FILE" ]]; then
+  echo "[2.B] FAIL: missing ${OVERVIEW_FILE}" >&2
   exit 1
 fi
-printf '\nexport const __poisonRawTelemetry = ({ raw_stdout: "leak" }).raw_stdout;\n' >> "$CARD_FILE"
+printf '\nexport const __poisonRawTelemetry = ({ raw_stdout: "leak" }).raw_stdout;\n' >> "$OVERVIEW_FILE"
 set +e
 (cd "$POISON_REPO" && ast-grep scan -c .harness/sgconfig.yml)
 POISON_B_RC=$?
 set -e
 if [[ "$POISON_B_RC" -eq 0 ]]; then
-  echo "[3.B] FAIL: ast-grep did NOT block raw_stdout injection in BountyCard.tsx" >&2
+  echo "[2.B] FAIL: ast-grep did NOT block raw_stdout injection in Overview.tsx" >&2
   exit 1
 fi
-echo "[3.B] raw_stdout blocked with exit ${POISON_B_RC} as expected; restoring..."
-(cd "$POISON_REPO" && git checkout -- web/src/components/BountyCard.tsx)
+(cd "$POISON_REPO" && git checkout -- web/src/components/Overview.tsx)
 (cd "$POISON_REPO" && ast-grep scan -c .harness/sgconfig.yml)
-echo "[3.B] Restored baseline passes ast-grep (exit 0)"
+echo "[2.B] raw_stdout blocked & restored cleanly OK"
 
-# Poison C: Inject > 160 char text into BountyCard.tsx -> ui_smoke_probe.py must exit non-zero
-echo "[3.C] Poison C: inject >160 char text into BountyCard.tsx"
-"$PYTHON_BIN" - "$CARD_FILE" <<'PY'
-import os
-import sys
-import time
-from pathlib import Path
-
-card_path = Path(sys.argv[1])
-src = card_path.read_text(encoding="utf-8")
-if "</article>" not in src:
-    raise SystemExit("Poison C failed: could not locate </article> in BountyCard.tsx")
-poison_span = "<span>" + ("Z" * 185) + "</span></article>"
-patched = src.replace("</article>", poison_span, 1)
-card_path.write_text(patched, encoding="utf-8")
-future = time.time() + 3.0
-os.utime(card_path, (future, future))
-PY
-
+# Poison C: Inject <pre> into Overview.tsx -> ast-grep must exit non-zero
+echo "[2.C] Poison C: inject <pre> into web/src/components/Overview.tsx"
+printf '\nexport function __PoisonPre() { return <pre>raw</pre>; }\n' >> "$OVERVIEW_FILE"
 set +e
-"$PYTHON_BIN" .harness/ui_smoke_probe.py --repo "$POISON_REPO"
+(cd "$POISON_REPO" && ast-grep scan -c .harness/sgconfig.yml)
 POISON_C_RC=$?
 set -e
 if [[ "$POISON_C_RC" -eq 0 ]]; then
-  echo "[3.C] FAIL: ui_smoke_probe.py did NOT block >160 char card budget breach" >&2
+  echo "[2.C] FAIL: ast-grep did NOT block <pre> injection in Overview.tsx" >&2
   exit 1
 fi
-echo "[3.C] >160 char card blocked with exit ${POISON_C_RC} as expected; restoring..."
-(cd "$POISON_REPO" && git checkout -- web/src/components/BountyCard.tsx)
-"$PYTHON_BIN" .harness/ui_smoke_probe.py --repo "$POISON_REPO" --force-build
-echo "[3.C] Restored baseline passes ui_smoke_probe.py (exit 0)"
-echo "[Oracle 3] PASS"
+(cd "$POISON_REPO" && git checkout -- web/src/components/Overview.tsx)
+(cd "$POISON_REPO" && ast-grep scan -c .harness/sgconfig.yml)
+echo "[2.C] <pre> blocked & restored cleanly OK"
+echo "[Oracle 2] PASS"
 
 # ============================================================================
-# ORACLE 4: Full E2E Replay (isolated temp git target repo + temp AGENT_LENS_HOME)
+# ORACLE 3: Live E2E Replay & Standalone Host Installation
 # ============================================================================
-log "Oracle 4/4: Full E2E Replay"
+log "Oracle 3/3: Live E2E Replay & Host Release"
 
 TARGET_REPO="${TMP_ROOT}/target_repo"
-E2E_HOME="${TMP_ROOT}/e2e_home"
-mkdir -p "${TARGET_REPO}/tests" "${TARGET_REPO}/.harness" "$E2E_HOME"
+mkdir -p "${TARGET_REPO}/tests" "${TARGET_REPO}/.harness"
 
 cat > "${TARGET_REPO}/app.py" <<'EOF'
 def get_status() -> str:
@@ -258,13 +234,13 @@ EOF
   cd "$TARGET_REPO"
   git init -q
   git config user.email "e2e@agent-lens.local"
-  git config user.name "Agent Lens E2E"
+  git config user.name "Backread E2E"
   git add -A
   git commit -q -m "initial target baseline"
 )
 
-# 4a: Stage 1 hook 2-strike self-heal cycle (20 -> 20 -> 0 -> 20) + Stop JSON contract
-echo "[4.a] Testing stage1_hook.sh 2-strike self-heal cycle & Antigravity Stop JSON contract"
+# 3a: Stage 1 hook 2-strike self-heal cycle (20 -> 20 -> 0 -> 20) + Stop JSON contract
+echo "[3.a] Testing stage1_hook.sh 2-strike self-heal cycle & Antigravity Stop JSON contract"
 run_stage1_expect() {
   local expected="$1"
   local expected_decision="$2"
@@ -275,11 +251,11 @@ run_stage1_expect() {
   local got=$?
   set -e
   if [[ "$got" -ne "$expected" ]]; then
-    echo "[4.a] FAIL (${label}): expected exit ${expected}, got ${got}" >&2
+    echo "[3.a] FAIL (${label}): expected exit ${expected}, got ${got}" >&2
     exit 1
   fi
-  assert_stop_json "$out" "$expected_decision" "4.a ${label}"
-  echo "[4.a] ${label}: exit ${got} + Stop JSON ${expected_decision} OK"
+  assert_stop_json "$out" "$expected_decision" "3.a ${label}"
+  echo "[3.a] ${label}: exit ${got} + Stop JSON ${expected_decision} OK"
 }
 
 run_stage1_expect 20 "continue" "failure #1 (self-heal 1/2)"
@@ -288,36 +264,34 @@ run_stage1_expect 0  "allow"    "failure #3 (counter reset & outer handoff)"
 run_stage1_expect 20 "continue" "failure #4 (proves counter reset)"
 rm -f "${TARGET_REPO}/.git"/stage1_fail_count_*
 
-# 4b: Live Playwright browser E2E replay against real lens_data.server + SQLite verification
-echo "[4.b] Running live Playwright browser E2E replay (explore/deliver/blocked/sessions/manage/revert + SQLite & 423 lock)"
+# 3b: Live Playwright browser E2E replay against real lens_data.server
+echo "[3.b] Running live Playwright browser E2E replay (Overview, Matters, Sessions, Manage)"
 "$PYTHON_BIN" "$REPO_ROOT/.harness/oracle4_browser_e2e.py" \
   --repo "$REPO_ROOT" \
   --work-dir "${TMP_ROOT}/oracle4_browser"
 
-# 4c: Verify release:host standalone host installation
-echo "[4.c] Verifying release:host standalone host runtime installation"
+# 3c: Verify release:host standalone host installation
+echo "[3.c] Verifying release:host standalone host runtime installation"
 RELEASE_HOME="${TMP_ROOT}/release_home"
 mkdir -p "$RELEASE_HOME"
-if [[ -f "${REPO_ROOT}/scripts/release_host.sh" ]]; then
-  AGENT_LENS_HOME="$RELEASE_HOME" bash "${REPO_ROOT}/scripts/release_host.sh"
-elif [[ -f "${REPO_ROOT}/package.json" ]]; then
-  AGENT_LENS_HOME="$RELEASE_HOME" npm run release:host
-else
-  echo "[4.c] FAIL: missing scripts/release_host.sh and package.json" >&2
-  exit 1
-fi
+AGENT_LENS_HOME="$RELEASE_HOME" bash "${REPO_ROOT}/scripts/release_host.sh"
 
-HOST_BIN="${RELEASE_HOME}/host/bin/agent-lens"
+HOST_BIN="${RELEASE_HOME}/host/bin/backread"
 if [[ ! -x "$HOST_BIN" ]]; then
-  echo "[4.c] FAIL: standalone host binary missing or not executable: ${HOST_BIN}" >&2
+  echo "[3.c] FAIL: standalone host binary missing or not executable: ${HOST_BIN}" >&2
   exit 1
 fi
 if [[ ! -f "${RELEASE_HOME}/host/web/dist/index.html" ]]; then
-  echo "[4.c] FAIL: standalone host web/dist/index.html missing" >&2
+  echo "[3.c] FAIL: standalone host web/dist/index.html missing" >&2
   exit 1
 fi
-echo "[4.c] Standalone host runtime verified at ${RELEASE_HOME}/host OK"
-echo "[Oracle 4] PASS"
+if [[ -e "${RELEASE_HOME}/host/lens_data/mock_fixtures.py" || -e "${RELEASE_HOME}/host/lens_data/bounty" ]]; then
+  echo "[3.c] FAIL: mock_fixtures.py or retired bounty/ leaked into host release" >&2
+  exit 1
+fi
+(cd "$TMP_ROOT" && env -u PYTHONPATH "$HOST_BIN" serve --help >/dev/null && env -u PYTHONPATH "$HOST_BIN" profile --help >/dev/null)
+echo "[3.c] Standalone host runtime verified at ${RELEASE_HOME}/host OK"
+echo "[Oracle 3] PASS"
 
-log "ALL 4 VERIFICATION ORACLES PASSED (exit 0)"
+log "ALL 3 VERIFICATION ORACLES PASSED (exit 0)"
 exit 0

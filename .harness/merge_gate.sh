@@ -187,16 +187,9 @@ if details_path:
         diagnostics = "\n".join(errors[:30] + lines[-80:])
 
 duration_ms = max(0, int(round((time.time() - start_ts) * 1000.0)))
-bounty_id = os.environ.get("BOUNTY_ID", "").strip() or "local"
-raw_strike = os.environ.get("BOUNTY_STRIKE", "0").strip()
-try:
-    strike = int(raw_strike)
-except ValueError:
-    strike = 0
 
 payload = {
-    "bountyId": bounty_id,
-    "strike": strike,
+    "schemaVersion": 2,
     "stage": stage,
     "passed": passed,
     "exitCode": exit_code,
@@ -326,9 +319,6 @@ if [[ "$RC" -ne 0 ]]; then
   if grep -q 'self.socket.bind(self.server_address)' "$TMP_LOG" &&
      grep -q 'PermissionError: .*Operation not permitted' "$TMP_LOG"; then
     reason="$reason. Local port binding denied, integration checks incomplete"
-  fi
-  if grep -q 'sandbox_apply: Operation not permitted' "$TMP_LOG"; then
-    reason="$reason. OS sandbox unavailable, isolation checks incomplete"
   fi
   fail_stage "unit_tests" "$RC" "$reason"
 fi

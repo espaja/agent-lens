@@ -84,9 +84,6 @@
   background: var(--surface-subtle);
   font-weight: 620;
 }
-.bh-stage:has(.rw-tabs button:first-child[aria-pressed="true"]) :is(.bh-command-dock, .bh-gallery) {
-  display: none;
-}
 .rw-local {
   background: var(--surface-canvas);
   height: 100dvh;

@@ -22,9 +22,8 @@ def policy(raw):
 
 
 def protected_paths(base, allow_staged=False, author=False):
-    """A task or noninteractive caller cannot opt out of the protection floor."""
-    branch = git("rev-parse", "--abbrev-ref", "HEAD").decode().strip() if has_ref("HEAD") else ""
-    automated = os.getenv("BOUNTY_FILE") or os.getenv("AGENT_LENS_NONINTERACTIVE") or branch.startswith("bounty/")
+    """A noninteractive caller cannot opt out of the protection floor."""
+    automated = bool(os.getenv("AGENT_LENS_NONINTERACTIVE", "").strip())
     manifest = ".harness/manifest.json"
     paths = policy(Path(manifest).read_bytes())
     raw = os.getenv("GATE_PROTECTED_PATHS", "").strip()
@@ -71,7 +70,7 @@ bad_artifact_re = re.compile(
     r"|\.(?:pyc|pyo|tsbuildinfo|db|db-wal|db-shm|sqlite|sqlite3)$"
     r"|^web/(?:dist|\.vite)(?:/|$)"
 )
-retired_re = re.compile(r"^(?:lens_data/flywheel/|prototype/|scripts/converge\.py$|manifests/|flywheel\.config\.json$)")
+retired_re = re.compile(r"^(?:lens_data/flywheel/|lens_data/bounty/|prototype/|scripts/converge\.py$|scripts/bounty_runner\.sh$|manifests/|flywheel\.config\.json$)")
 personal_home_re = re.compile(r"/(?:Users|home)/(?!example(?:/|$)|alice(?:/|$))[A-Za-z0-9._-]+/")
 private_ipv4_re = re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 

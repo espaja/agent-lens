@@ -23,9 +23,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 _T = TypeVar("_T")
 
-from .bounty.leases import get_boot_id, proc_matches_and_alive
-from .bounty.models import resolve_agent_lens_home
-from .bounty.runner import pid_is_alive
+from .process_utils import get_boot_id, pid_is_alive, proc_matches_and_alive
+from .runtime_paths import resolve_agent_lens_home
 from .observation import MAX_OBSERVATION_BYTES, canonical_session_key, normalize_observation
 from .schema import ts_to_iso
 

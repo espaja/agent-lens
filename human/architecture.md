@@ -11,7 +11,6 @@
 | Diagnostics (`/sessions`) | `session_store.py`, `external_sessions.py` | On load and refresh. Polls every three seconds while a session reports running |
 | Matters (`/matters`) | `matter_ledger/http_api.py` | Recorded edits, links and updates |
 | Config (`/manage`) | `config_scanner.py`, `audit.py`, `skill_manager.py` | Inventory loads first. Usage follows separately |
-| Tasks (`/tasks`) | `bounty/` | Task runs and worktree operations |
 
 The local server is `lens_data/server.py`. The React views under `web/src/components/` render structured data. Tool output never becomes executable UI.
 
@@ -23,9 +22,8 @@ Sync also reads supported Claude desktop sessions, CodeM and T3 Code. Trae CN en
 
 ## Storage
 
-- Tasks use `${AGENT_LENS_HOME:-~/.agent-lens}/ledger.db` and isolated worktrees (each task can carry an optional `matterCode` reference without mutating reviewed matters).
-- Usage analytics caches incremental summaries in `${AGENT_LENS_HOME:-~/.agent-lens}/usage_cache_v1.sqlite` and reads optional price overrides from `~/.config/agent-lens/usage_pricing.json`.
-- The default matter database, conversation archive and frozen replays are `ledger.db`, `conversations.db` and `blind/` under `${XDG_DATA_HOME:-~/.local/share}/agent-lens/`. These are separate from task storage. Matter policy can override the database path.
+- Runtime state under `${AGENT_LENS_HOME:-~/.agent-lens}/` holds the usage analytics cache (`usage_cache_v1.sqlite`) and the opt-in live observer inbox (`live_inbox/`). Optional price overrides live at `~/.config/agent-lens/usage_pricing.json`. Any legacy `ledger.db` in `${AGENT_LENS_HOME:-~/.agent-lens}/` from earlier versions is left untouched and never written to.
+- The default matter database, conversation archive and frozen replays are `ledger.db`, `conversations.db` and `blind/` under `${XDG_DATA_HOME:-~/.local/share}/agent-lens/`. Matter policy can override the database path.
 - Linked turns come from explicit references. A replay citation identifies a source used by a particular run. It does not update a matter. Web chat notes store the supplied text and optional URL locally.
 
 ## Historical replay

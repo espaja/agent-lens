@@ -11,7 +11,6 @@
 | 诊断（`/sessions`） | `session_store.py`、`external_sessions.py` | 打开或刷新时读取，有会话报告运行中时每 3 秒轮询 |
 | 事项（`/matters`） | `matter_ledger/http_api.py` | 记录修改、会话关联和进展时更新 |
 | 配置（`/manage`） | `config_scanner.py`、`audit.py`、`skill_manager.py` | 先显示清单，再补充使用情况 |
-| 任务（`/tasks`） | `bounty/` | 运行任务或操作工作树时更新 |
 
 本地服务入口是 `lens_data/server.py`。前端 `web/src/components/` 下的 React 组件读取结构化数据。工具输出不会作为界面代码执行。
 
@@ -23,9 +22,8 @@
 
 ## 存储位置
 
-- 任务使用 `${AGENT_LENS_HOME:-~/.agent-lens}/ledger.db` 和隔离工作树（任务可附带可选的 `matterCode` 关联，不会写入或修改正式事项）。
-- 用量统计的增量缓存保存在 `${AGENT_LENS_HOME:-~/.agent-lens}/usage_cache_v1.sqlite`，可选价格覆盖配置位于 `~/.config/agent-lens/usage_pricing.json`。
-- 事项库、对话归档和回放默认分别放在 `${XDG_DATA_HOME:-~/.local/share}/agent-lens/` 下的 `ledger.db`、`conversations.db` 和 `blind/`，与任务库分开。事项策略可以覆盖数据库路径。
+- `${AGENT_LENS_HOME:-~/.agent-lens}/` 保存运行时状态，包括用量统计的增量缓存（`usage_cache_v1.sqlite`）与可选实时观测队列（`live_inbox/`）。可选价格覆盖配置位于 `~/.config/agent-lens/usage_pricing.json`。早期版本遗留在该目录下的 `ledger.db` 会保持原样，不再写入。
+- 事项库、对话归档和回放默认分别放在 `${XDG_DATA_HOME:-~/.local/share}/agent-lens/` 下的 `ledger.db`、`conversations.db` 和 `blind/`。事项策略可以覆盖数据库路径。
 - 关联轮次来自明确记录的引用。回放引用只说明该次运行使用了某条来源，不会更新正式事项。网页对话笔记只在本地保存填写的内容和可选链接。
 
 ## 历史回放

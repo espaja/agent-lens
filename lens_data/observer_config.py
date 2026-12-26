@@ -26,7 +26,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from .bounty.models import resolve_agent_lens_home
+from .runtime_paths import resolve_agent_lens_home
 from .live_inbox import read_live_inbox_status
 from .schema import display_path
 

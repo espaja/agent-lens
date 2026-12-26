@@ -6,7 +6,6 @@ Help someone decide what to do next, then let them check the evidence behind tha
 - **Matters.** Present the latest recorded conclusion, its date, and the next action first. Separate past blockers, rejected paths and linked conversations. Preview a handoff before copying it.
 - **Sessions.** Show the tool, the recorded result and when it happened. Distinguish a reported failure from a later reply. Keep incomplete or unavailable evidence visible as such. Reveal errors and diffs on demand.
 - **Config.** Show where an item comes from and which project it affects. Let the user inspect a change before writing. Keep optional usage estimates out of the way.
-- **Tasks.** Keep task cards compact and monochrome. Open logs and diffs only in the detail drawer.
 
 Use the shared type sizes, colors, radii and spacing in [tokens.css](web/src/styles/tokens.css). Prefer a list for scanning, a timeline for sequence and a comparison for changes. Use text alongside color. Make every interaction keyboard accessible.
 

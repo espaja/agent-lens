@@ -1,15 +1,12 @@
 import type { MouseEvent } from "react";
-import { Lock, Moon, CircleHelp, Sun } from "lucide-react";
+import { CircleHelp, Moon, Sun } from "lucide-react";
 import { t, type Locale } from "../i18n/locale";
-import type { BountyMetrics } from "../types/bounty";
 import type { TpTheme } from "../types/lens";
-import { formatMetricPercent } from "../utils/bountyProjection";
 import { BilingualLabel } from "./BilingualLabel";
 
-export type TopNavRoute = "bounties" | "tasks" | "matters" | "sessions" | "manage" | "guide";
+export type TopNavRoute = "overview" | "matters" | "sessions" | "manage" | "guide";
 
 export interface BountyTopBarProps {
-  metrics: BountyMetrics;
   activeRoute: TopNavRoute;
   onNavigate: (route: TopNavRoute) => void;
   theme: TpTheme;
@@ -19,14 +16,13 @@ export interface BountyTopBarProps {
 }
 
 const PRIMARY_NAV_ITEMS: ReadonlyArray<{ route: TopNavRoute; labelKey: string; href: string }> = [
-  { route: "bounties", labelKey: "common.nav.bounties", href: "/" },
+  { route: "overview", labelKey: "common.nav.overview", href: "/" },
   { route: "matters", labelKey: "common.nav.matters", href: "/matters" },
   { route: "sessions", labelKey: "common.nav.sessions", href: "/sessions" },
   { route: "manage", labelKey: "common.nav.manage", href: "/manage" },
 ];
 
 export function BountyTopBar({
-  metrics,
   activeRoute,
   onNavigate,
   theme,
@@ -35,7 +31,6 @@ export function BountyTopBar({
   onChangeLocale,
 }: BountyTopBarProps) {
   const isDark = theme === "dark-film";
-  const locked = Boolean(metrics.entryLocked) || metrics.revertRate > 0.1;
   const guideLabel = t("common.nav.guide", undefined, locale);
   const isGuideActive = activeRoute === "guide";
 
@@ -46,9 +41,9 @@ export function BountyTopBar({
   };
 
   return (
-    <header data-slot="topbar" className="bh-topbar" aria-label={t("bounty.topbar.aria", undefined, locale)}>
+    <header data-slot="topbar" className="bh-topbar" aria-label={t("common.topbar.aria", undefined, locale)}>
       <div className="bh-topbar-left">
-        <a href="/" className="bh-brand" aria-label="Backread" onClick={handleNavClick("bounties")}>
+        <a href="/" className="bh-brand" aria-label="Backread" onClick={handleNavClick("overview")}>
           <svg width="24" height="24" viewBox="0 0 28 28" fill="currentColor" aria-hidden="true">
             <rect x="1" y="2" width="22" height="5.5" rx="2.75" />
             <path d="M4 11.25H11L8.4 14 11 16.75H4a2.75 2.75 0 1 1 0-5.5ZM14 11.25H24a2.75 2.75 0 1 1 0 5.5H14L11.4 14Z" />
@@ -56,28 +51,9 @@ export function BountyTopBar({
           </svg>
           <span className="bh-brand-text">{t("common.brand", undefined, locale)}</span>
         </a>
-        {locked && (
-          <div
-            role="status"
-            data-metric="entry-locked"
-            aria-label={t("bounty.topbar.metricsAria", undefined, locale)}
-            title={t("bounty.metric.lockedTip", undefined, locale)}
-          >
-            <a href="/tasks" className="bh-lock-indicator" onClick={handleNavClick("tasks")}>
-              <Lock size={11} className="icon-shrink" aria-hidden="true" />
-              <span className="bh-lock-text">
-                {t(
-                  "bounty.metric.lockedBanner",
-                  { rate: formatMetricPercent(metrics.revertRate, metrics.revertRatePct) },
-                  locale,
-                )}
-              </span>
-            </a>
-          </div>
-        )}
       </div>
 
-      <nav className="bh-nav-group" aria-label={t("bounty.topbar.navAria", undefined, locale)}>
+      <nav className="bh-nav-group" aria-label={t("common.topbar.navAria", undefined, locale)}>
         {PRIMARY_NAV_ITEMS.map((item) => {
           const isActive = activeRoute === item.route;
           return (

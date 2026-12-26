@@ -1,4 +1,7 @@
-export const ATTENTION_ZH_CN = {
+import type { ATTENTION_EN } from "./attention.en";
+import type { Paired } from "../paired";
+
+const translated = {
   "attention.queue.aria": "注意力分诊队列",
   "attention.queue.title": "注意力分诊",
   "attention.queue.allWorkspaces": "全部工作区",
@@ -22,14 +25,13 @@ export const ATTENTION_ZH_CN = {
   "attention.fresh.recent": "已落盘记录",
   "attention.fresh.stale": "信号过期",
   "attention.fresh.unavailable": "无记录",
-  "attention.source.bounty_runner": "任务引擎",
+  "attention.source.bounty_runner": "已退役运行器",
   "attention.source.pi_extension": "Pi 观测器",
   "attention.source.claude_hook": "Claude 钩子",
   "attention.source.codex_hook": "Codex 钩子",
   "attention.source.osc_7501": "OSC 7501",
   "attention.source.jsonl_poll": "本地日志",
   "attention.evidence.empty": "从左侧队列选择一项以查看对应证据。",
-  "attention.evidence.openTask": "查看任务抽屉",
   "attention.evidence.openSession": "查看会话诊断",
   "attention.evidence.postmortemDraft": "复盘草案",
   "attention.evidence.mirrorTty": "镜像终端快照",
@@ -64,18 +66,8 @@ export const ATTENTION_ZH_CN = {
   "attention.postmortem.copyDiff": "复制 Diff",
   "attention.postmortem.anchors": "已核验锚点",
   "attention.postmortem.uncertainties": "人工核对清单",
-  "attention.steer.title": "定向纠偏指令",
-  "attention.steer.placeholder": "输入供下一次恢复执行的简明指引（切换中英文保留草稿）...",
-  "attention.steer.saveDraft": "保存草稿",
-  "attention.steer.resumeWithNote": "附带指令恢复",
-  "attention.steer.savedNotice": "纠偏草稿已保存（尚未触发恢复执行）。",
-  "attention.steer.resumedNotice": "已附带纠偏指令恢复任务执行。",
-  "attention.steer.failedNotice": "保存或应用纠偏指令失败。",
-  "attention.steer.draftActive": "已挂接草稿，将在下次恢复时注入",
-  "attention.steer.charCount": "{count} / 4000",
   "attention.assets.pill": "生效资产 {active}/{total}",
   "attention.assets.preload": "约 {tokens} tok",
-  "attention.tasks.summary": "{count} 项任务需要关注",
   "attention.sourceStatus.degraded": "部分数据源读取失败（{sources}），仅展示可用结果。",
   "attention.observer.title": "可选实时观测器与只读终端桥接",
   "attention.observer.subtitle": "默认关闭，零侵入。安装钩子必须先预览、自动备份并确认；Backread 绝不向外部终端注入按键。",
@@ -105,3 +97,5 @@ export const ATTENTION_ZH_CN = {
   "attention.observer.uninstallFailed": "卸载观测器钩子失败。",
   "attention.observer.drainFailed": "消费实时观测队列失败。",
 } as const;
+
+export const ATTENTION_ZH_CN: Paired<typeof ATTENTION_EN, typeof translated> = translated;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Goal 01 per-run status preservation and Goal 02 4-category diagnostics, trace, and attribution."""
+"""Unit tests for 4-category session diagnostics, command trace, and subagent attribution."""
 
 from __future__ import annotations
 
@@ -17,12 +17,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lens_data.bounty.ledger import BountyLedger  # noqa: E402
-from lens_data.bounty.models import compute_repo_hash  # noqa: E402
 from lens_data.session_store import (  # noqa: E402
     SessionStore,
-    _annotate_worktree_diff_attribution,
-    _build_bounty_outcome,
     _build_human_outcome,
     _classify_command_diagnostic,
     clear_transcript_signal_cache,
@@ -104,79 +100,6 @@ def _init_git_repo(repo: pathlib.Path) -> str:
         ["git", "rev-parse", "HEAD"], cwd=str(repo), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )
     return out.stdout.strip()
-
-
-class TestGoal01PerRunOutcomePreservation(unittest.TestCase):
-    def test_per_run_outcomes_preserved_under_merged_parent_bounty(self) -> None:
-        brow_merged = {
-            "id": "dlv-merge-01",
-            "status": "MERGED",
-            "strikes": 3,
-            "max_strikes": 5,
-            "stop_reason": "",
-        }
-
-        # Strike 0 timed out -> must remain timed_out, NOT overwritten by MERGED
-        out_timeout = _build_bounty_outcome(
-            brow_merged,
-            [{"strike": 0, "stage": "runner_idle_timeout", "timeout_kind": "idle", "passed": 0, "created_at": "2026-12-06T01:00:00Z"}],
-        )
-        self.assertEqual(out_timeout["kind"], "timed_out")
-        self.assertEqual(out_timeout["label"], "Timed out")
-        self.assertEqual(out_timeout["stage"], "runner_idle_timeout")
-        self.assertEqual(out_timeout["strike"], 0)
-        self.assertEqual(out_timeout["parentStatus"], "MERGED")
-        self.assertEqual(out_timeout["parentLabel"], "Merged")
-
-        # Strike 1 failed unit_tests -> must remain blocked/Failed: unit_tests with parentStatus=MERGED
-        out_failed = _build_bounty_outcome(
-            brow_merged,
-            [{"strike": 1, "stage": "unit_tests", "timeout_kind": "", "passed": 0, "created_at": "2026-12-06T01:05:00Z"}],
-        )
-        self.assertEqual(out_failed["kind"], "blocked")
-        self.assertEqual(out_failed["label"], "Failed: unit_tests")
-        self.assertEqual(out_failed["stage"], "unit_tests")
-        self.assertEqual(out_failed["strike"], 1)
-        self.assertEqual(out_failed["parentStatus"], "MERGED")
-        self.assertEqual(out_failed["parentLabel"], "Merged")
-
-        # Strike 2 passed -> must report kind=passed, label=Passed with parentStatus=MERGED
-        out_passed = _build_bounty_outcome(
-            brow_merged,
-            [{"strike": 2, "stage": "merge_gate", "timeout_kind": "", "passed": 1, "created_at": "2026-12-06T01:10:00Z"}],
-        )
-        self.assertEqual(out_passed["kind"], "passed")
-        self.assertEqual(out_passed["label"], "Passed")
-        self.assertEqual(out_passed["strike"], 2)
-        self.assertEqual(out_passed["parentStatus"], "MERGED")
-        self.assertEqual(out_passed["parentLabel"], "Merged")
-
-        # Empty matched_runs falls back to parent MERGED
-        out_fallback = _build_bounty_outcome(brow_merged, [])
-        self.assertEqual(out_fallback["kind"], "merged")
-        self.assertEqual(out_fallback["label"], "Merged")
-        self.assertEqual(out_fallback["parentStatus"], "MERGED")
-
-    def test_running_parent_preserves_completed_prior_strike_but_shows_running_for_active(self) -> None:
-        brow_running = {
-            "id": "dlv-run-01",
-            "status": "RUNNING",
-            "strikes": 1,
-            "max_strikes": 3,
-            "stop_reason": "",
-        }
-        prior_gr = {"strike": 0, "stage": "unit_tests", "passed": 0, "created_at": "2026-12-06T01:00:00Z"}
-
-        # Completed prior strike session (status="idle") keeps its failed outcome
-        out_prior = _build_bounty_outcome(brow_running, [prior_gr], session_status="idle")
-        self.assertEqual(out_prior["kind"], "blocked")
-        self.assertEqual(out_prior["parentStatus"], "RUNNING")
-        self.assertEqual(out_prior["parentLabel"], "Running")
-
-        # Live running session (status="running") shows running
-        out_live = _build_bounty_outcome(brow_running, [prior_gr], session_status="running")
-        self.assertEqual(out_live["kind"], "running")
-        self.assertEqual(out_live["label"], "Running")
 
 
 class TestGoal02ErrorClassificationAndTrace(unittest.TestCase):
@@ -413,50 +336,20 @@ class TestGoal02ErrorClassificationAndTrace(unittest.TestCase):
             self.assertTrue(spikes_by_cmd["cargo test --all"]["cmdRecorded"])
             self.assertIn("error[E0425]", spikes_by_cmd["cargo test --all"]["stderrExcerpt"])
 
-    def test_worktree_vs_session_and_subagent_attribution(self) -> None:
-        # Direct helper checks
-        base_diff = {"bountyId": "dlv-attr-1", "filesChanged": 2, "totalAdditions": 40, "totalDeletions": 5, "truncated": False}
-        self.assertEqual(_annotate_worktree_diff_attribution(base_diff, session_direct_edits=1, subagent_edits=0)["attributionKind"], "current_session")  # type: ignore[index]
-        self.assertEqual(_annotate_worktree_diff_attribution(base_diff, session_direct_edits=0, subagent_edits=2)["attributionKind"], "subagents")  # type: ignore[index]
-        self.assertEqual(_annotate_worktree_diff_attribution(base_diff, session_direct_edits=0, subagent_edits=0)["attributionKind"], "other_attempt_or_shell")  # type: ignore[index]
-        empty_diff = {"bountyId": "dlv-attr-1", "filesChanged": 0, "totalAdditions": 0, "totalDeletions": 0, "truncated": False}
-        self.assertEqual(_annotate_worktree_diff_attribution(empty_diff, session_direct_edits=0, subagent_edits=0)["attributionKind"], "none")  # type: ignore[index]
-
-        # End-to-end subagent actor attribution on DeliverableWafer + worktreeDiffSummary
+    def test_subagent_actor_attribution_and_human_outcome(self) -> None:
+        # End-to-end subagent actor attribution on DeliverableWafer in a normal workspace
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             env = self._make_env(root)
-            lens_home = root / "lens-home"
             repo = env["ws"]
-            base_sha = _init_git_repo(repo)
-            rhash = compute_repo_hash(repo)
-            wt = lens_home / "worktrees" / rhash / "dlv-sub-01"
-            subprocess.run(["git", "worktree", "add", "-b", "bounty/dlv-sub-01", str(wt), base_sha], cwd=str(repo), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            (wt / "app.py").write_text("VALUE = 2\nEXTRA = 3\n", encoding="utf-8")
-
-            ledger = BountyLedger(lens_home)
-            ledger.create_bounty(
-                repo_hash=rhash,
-                repo_path=str(repo),
-                bounty_id="dlv-sub-01",
-                bounty_file=str(repo / ".bounties" / "dlv-sub-01.bounty.md"),
-                title="Subagent attribution",
-                mode="deliver",
-                status="READY_TO_MERGE",
-                strikes=0,
-                max_strikes=3,
-                worktree_path=str(wt),
-                base_commit=base_sha,
-                objective="Test subagent edit attribution",
-                hard_invariants=(),
-            )
-            ledger.update_bounty(rhash, "dlv-sub-01", session_id="sess-root-sub")
+            _init_git_repo(repo)
+            (repo / "app.py").write_text("VALUE = 2\nEXTRA = 3\n", encoding="utf-8")
 
             # Root session made no direct edits; child worker-1 edited app.py
             _write_jsonl(
                 env["gemini"] / "antigravity" / "brain" / "sess-root-sub" / ".system_generated" / "logs" / "transcript.jsonl",
                 [
-                    {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T12:00:00Z", "content": "<USER_REQUEST>Delegate edit</USER_REQUEST>", "workspacePaths": [str(wt)]},
+                    {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-06T12:00:00Z", "content": "<USER_REQUEST>Delegate edit</USER_REQUEST>", "workspacePaths": [str(repo)]},
                 ],
             )
             _write_jsonl(
@@ -468,7 +361,7 @@ class TestGoal02ErrorClassificationAndTrace(unittest.TestCase):
                         "created_at": "2026-12-06T12:00:05Z",
                         "model": "gemini-3-pro",
                         "tool_calls": [
-                            {"name": "edit_file", "args": {"Path": json.dumps(str(wt / "app.py")), "Target": '"VALUE = 1"', "Replacement": '"VALUE = 2\\nEXTRA = 3"'}}
+                            {"name": "edit_file", "args": {"Path": json.dumps(str(repo / "app.py")), "Target": '"VALUE = 1"', "Replacement": '"VALUE = 2\\nEXTRA = 3"'}}
                         ],
                     }
                 ],
@@ -476,21 +369,14 @@ class TestGoal02ErrorClassificationAndTrace(unittest.TestCase):
             _create_summaries_db(
                 env["gemini"] / "antigravity" / "conversation_summaries.db",
                 [
-                    {"conversation_id": "sess-root-sub", "title": "[dlv-sub-01] Delegate edit", "step_count": 2, "last_modified_time": "2026-12-06T12:00:10Z", "workspace_uris": json.dumps([wt.as_uri()])},
-                    {"conversation_id": "sess-child-w1", "title": "worker-1", "agent_name": "worker-1", "parent_conversation_id": "sess-root-sub", "nesting_depth": 1, "step_count": 2, "last_modified_time": "2026-12-06T12:00:08Z", "workspace_uris": json.dumps([wt.as_uri()])},
+                    {"conversation_id": "sess-root-sub", "title": "Delegate edit", "step_count": 2, "last_modified_time": "2026-12-06T12:00:10Z", "workspace_uris": json.dumps([repo.as_uri()])},
+                    {"conversation_id": "sess-child-w1", "title": "worker-1", "agent_name": "worker-1", "parent_conversation_id": "sess-root-sub", "nesting_depth": 1, "step_count": 2, "last_modified_time": "2026-12-06T12:00:08Z", "workspace_uris": json.dumps([repo.as_uri()])},
                 ],
             )
 
             store = SessionStore(home_dir=env["home"], code_root=env["code"], global_agents_dir=env["agents"], gemini_dir=env["gemini"])
-            det = store.get_session_detail("sess-root-sub", repo_path=repo, agent_lens_home=lens_home)
+            det = store.get_session_detail("sess-root-sub", repo_path=repo)
             assert det is not None
-            wt_diff = det.get("worktreeDiffSummary")
-            self.assertIsNotNone(wt_diff)
-            assert wt_diff is not None
-            self.assertEqual(wt_diff["filesChanged"], 1)
-            self.assertEqual(wt_diff["sessionDirectEdits"], 0)
-            self.assertEqual(wt_diff["subagentEdits"], 1)
-            self.assertEqual(wt_diff["attributionKind"], "subagents")
 
             app_wafers = [w for w in det["deliverables"] if w["basename"] == "app.py"]
             self.assertEqual(len(app_wafers), 1)

@@ -12,7 +12,8 @@ import time
 from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .bounty.models import BountyError, resolve_repo_root
+from .errors import LensApiError
+from .runtime_paths import resolve_repo_root
 from .config_scanner import estimate_tokens, scan_global_baseline, scan_workspaces
 from .schema import WorkspaceNode, display_path, now_scanned_at, scrub_sensitive_text, slugify_id, ts_to_iso, uri_to_path
 from .session_store import (
@@ -128,7 +129,7 @@ def _resolve_target_dir(repo_path: Optional[pathlib.Path]) -> pathlib.Path:
     cand = pathlib.Path(repo_path).expanduser() if repo_path is not None else pathlib.Path.cwd()
     try:
         return resolve_repo_root(cand)
-    except BountyError:
+    except LensApiError:
         return pathlib.Path(_norm_realpath_str(cand))
 
 

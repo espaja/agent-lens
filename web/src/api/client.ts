@@ -201,8 +201,6 @@ const http = createJsonHttpClient({
 export interface SnapshotQueryOpts {
   includeSystem?: boolean;
   mockState?: string | null;
-  worktree?: string | null;
-  bounty?: string | null;
   session?: string | null;
 }
 
@@ -211,8 +209,6 @@ function buildSnapshotUrl(opts?: SnapshotQueryOpts): string {
   if (opts?.includeSystem) params.set("includeSystem", "1");
   const activeMock = opts?.mockState === undefined ? readUrlMockState() : opts.mockState?.trim() || null;
   if (!activeMock) {
-    if (opts?.worktree?.trim()) params.set("worktree", opts.worktree.trim());
-    if (opts?.bounty?.trim()) params.set("bounty", opts.bounty.trim());
     if (opts?.session?.trim()) params.set("session", opts.session.trim());
   }
   const qs = params.toString();

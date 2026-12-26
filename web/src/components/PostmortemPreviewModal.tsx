@@ -10,7 +10,7 @@ import { useDialogSurface } from "./ui/useDialogSurface";
 
 export interface PostmortemPreviewModalProps {
   open: boolean;
-  kind: "session" | "bounty";
+  kind: "session";
   targetId: string;
   repoPath?: string | null;
   mockState?: string | null;

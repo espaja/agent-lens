@@ -4,13 +4,13 @@ import { t, useLocale } from "../i18n/locale";
 import type { TopNavRoute } from "./BountyTopBar";
 
 export interface GuideViewProps { onNavigate?: (route: TopNavRoute) => void; }
-type GuideSectionId = "quick-start" | "diagnostics" | "config" | "advanced";
+type GuideSectionId = "quick-start" | "diagnostics" | "config" | "shortcuts";
 
 const GUIDE_SECTIONS: ReadonlyArray<{ id: GuideSectionId; labelKey: string }> = [
   { id: "quick-start", labelKey: "guide.section.quickStart" },
   { id: "diagnostics", labelKey: "guide.section.diagnostics" },
   { id: "config", labelKey: "guide.section.config" },
-  { id: "advanced", labelKey: "guide.section.advanced" },
+  { id: "shortcuts", labelKey: "guide.section.shortcuts" },
 ];
 const QUICK_STEPS = [1, 2, 3, 4].map((n) => [`guide.quickStart.step${n}Title`, `guide.quickStart.step${n}Body`] as const);
 const DIAG_CARDS = [
@@ -20,18 +20,9 @@ const DIAG_CARDS = [
   { cls: "is-benign", Icon: Minus, title: "guide.diagnostics.benignTitle", desc: "guide.diagnostics.benignDesc" },
 ] as const;
 const CONFIG_ITEMS = ["skills", "rules", "hooks", "cleanup"].map((k) => [`guide.config.${k}Title`, `guide.config.${k}Body`] as const);
-const ADVANCED_OPTS: ReadonlyArray<[string, string]> = [
-  ["bounty.modal.mode", "bounty.modal.modeHint"], ["bounty.modal.engine", "guide.advanced.engineHint"],
-  ["bounty.modal.policy", "bounty.modal.policyHint"], ["bounty.modal.maxStrikes", "bounty.modal.maxStrikesHint"],
-  ["bounty.modal.idleTimeout", "bounty.modal.idleTimeoutHint"], ["bounty.modal.hardCeiling", "bounty.modal.hardCeilingHint"],
-  ["bounty.dag.isolationMode", "bounty.modal.isolationHint"], ["bounty.dag.dependsOn", "bounty.modal.dependsOnHint"],
-  ["guide.advanced.resumeSteerLabel", "guide.advanced.resumeSteerHint"],
-];
 const SHORTCUT_ROWS: ReadonlyArray<[string, string]> = [
-  ["⌘ / Ctrl + K", "guide.shortcut.newApp"],
-  ["n", "guide.shortcut.newBg"],
   ["?", "guide.shortcut.guide"],
-  ["Esc", "bounty.kbd.close"],
+  ["Esc", "guide.shortcut.close"],
 ];
 
 export function GuideView({ onNavigate }: GuideViewProps) {
@@ -78,9 +69,14 @@ export function GuideView({ onNavigate }: GuideViewProps) {
             <div className="guide-section-head">
               <h2 className="guide-h2">{tx("guide.section.quickStart")}</h2>
               {onNavigate && (
-                <button type="button" data-guide-jump="tasks" className="guide-jump-btn" onClick={() => onNavigate("tasks")}>
-                  <span>{tx("guide.jump.tasks")}</span><ArrowUpRight size={13} aria-hidden="true" />
-                </button>
+                <div className="guide-jump-group">
+                  <button type="button" data-guide-jump="overview" className="guide-jump-btn" onClick={() => onNavigate("overview")}>
+                    <span>{tx("guide.jump.overview")}</span><ArrowUpRight size={13} aria-hidden="true" />
+                  </button>
+                  <button type="button" data-guide-jump="matters" className="guide-jump-btn" onClick={() => onNavigate("matters")}>
+                    <span>{tx("guide.jump.matters")}</span><ArrowUpRight size={13} aria-hidden="true" />
+                  </button>
+                </div>
               )}
             </div>
             <p className="guide-p">{tx("guide.quickStart.lead")}</p>
@@ -119,16 +115,11 @@ export function GuideView({ onNavigate }: GuideViewProps) {
             <p className="guide-p">{tx("guide.config.lead")}</p>
             <div className="guide-list">{CONFIG_ITEMS.map(([tk, bk]) => <div key={tk} className="guide-item"><h3 className="guide-h3">{tx(tk)}</h3><p className="guide-p">{tx(bk)}</p></div>)}</div>
           </article>
-          <article className="guide-section" data-guide-section="advanced">
-            <h2 className="guide-h2">{tx("guide.section.advanced")}</h2><p className="guide-p">{tx("guide.advanced.lead")}</p>
-            <h3 className="guide-h3">{tx("guide.advanced.optionsHeading")}</h3>
+          <article className="guide-section" data-guide-section="shortcuts">
+            <h2 className="guide-h2">{tx("guide.section.shortcuts")}</h2>
+            <p className="guide-p">{tx("guide.shortcuts.lead")}</p>
             <table className="guide-table">
-              <thead><tr><th>{tx("guide.advanced.colOption")}</th><th>{tx("guide.advanced.colBehavior")}</th></tr></thead>
-              <tbody>{ADVANCED_OPTS.map(([ok, hk]) => <tr key={ok}><td>{tx(ok)}</td><td>{tx(hk)}</td></tr>)}</tbody>
-            </table>
-            <h3 className="guide-h3">{tx("guide.advanced.shortcutsHeading")}</h3>
-            <table className="guide-table">
-              <thead><tr><th>{tx("guide.advanced.colKey")}</th><th>{tx("guide.advanced.colAction")}</th></tr></thead>
+              <thead><tr><th>{tx("guide.shortcuts.colKey")}</th><th>{tx("guide.shortcuts.colAction")}</th></tr></thead>
               <tbody>{SHORTCUT_ROWS.map(([k, lk]) => <tr key={k}><td><kbd className="guide-kbd">{k}</kbd></td><td>{tx(lk)}</td></tr>)}</tbody>
             </table>
           </article>

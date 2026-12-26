@@ -1,4 +1,4 @@
-import { CircleAlert, Clock3, Layers, Radio } from "lucide-react";
+import { CircleAlert, Clock3, Radio } from "lucide-react";
 import { t, useLocale } from "../i18n/locale";
 import type { AttentionItem } from "../types/attention";
 import { names, when } from "./ToolTrace";
@@ -15,8 +15,7 @@ export interface AttentionQueueProps {
   agentOptions: string[];
 }
 
-function agentDisplay(raw: string, zh: boolean): string {
-  if (raw === "task") return zh ? "执行任务" : "Task";
+function agentDisplay(raw: string): string {
   return names[raw] || raw;
 }
 
@@ -81,7 +80,7 @@ export function AttentionQueue({
           <option value="">{t("attention.queue.allAgents", undefined, locale)}</option>
           {agentOptions.map((ag) => (
             <option key={ag} value={ag}>
-              {agentDisplay(ag, zh)}
+              {agentDisplay(ag)}
             </option>
           ))}
         </select>
@@ -121,8 +120,6 @@ export function AttentionQueue({
                         <span className="br-triage-status">
                           {it.attention !== "none" ? (
                             <CircleAlert size={13} aria-hidden="true" />
-                          ) : it.kind === "bounty" ? (
-                            <Layers size={13} aria-hidden="true" />
                           ) : it.kind === "live_observation" ? (
                             <Radio size={13} aria-hidden="true" />
                           ) : (
@@ -138,7 +135,7 @@ export function AttentionQueue({
                       </div>
                       <strong className="br-triage-title">{it.title}</strong>
                       <div className="br-triage-sub">
-                        <span>{agentDisplay(it.agent, zh)}</span>
+                        <span>{agentDisplay(it.agent)}</span>
                         <span>·</span>
                         <span>{it.workspaceLabel}</span>
                         <span>·</span>

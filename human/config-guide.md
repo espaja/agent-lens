@@ -26,4 +26,4 @@ Use only the keys you need from [settings.example.json](examples/settings.exampl
 | `server.host`, `server.port`, `server.webPort` | Local API and development server addresses. Keep the API on loopback. |
 | `limits`, `audit`, `github` | Preview and diagnostic limits, extra checks and GitHub client options. |
 
-Path overrides are `AGENT_LENS_CODE_ROOT`, `AGENT_LENS_STORE_DIR` and `AGENT_LENS_BACKUP_ROOT`. Server overrides are `AGENT_LENS_HOST`, `AGENT_LENS_PORT` and `AGENT_LENS_WEB_PORT`. Task settings include `AGENT_LENS_HOME`, `AGENT_LENS_EXECUTION_BACKEND`, `AGENT_LENS_RUNNER_CMD` and `AGENT_LENS_DESKTOP_MODEL`. Supply GitHub credentials through the environment. Keep secrets out of settings examples and task plans.
+Path overrides are `AGENT_LENS_CODE_ROOT`, `AGENT_LENS_STORE_DIR` and `AGENT_LENS_BACKUP_ROOT`. Server overrides are `AGENT_LENS_HOST`, `AGENT_LENS_PORT` and `AGENT_LENS_WEB_PORT`. Runtime state directory override is `AGENT_LENS_HOME`. Supply GitHub credentials through the environment. Keep secrets out of settings examples.

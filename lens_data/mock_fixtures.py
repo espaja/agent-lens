@@ -1,425 +1,26 @@
-"""Pure in-memory read-only mock fixtures for `--mock-only` and `?mockState=...`."""
+"""Pure in-memory mock fixtures for --mock-only mode (zero disk writes)."""
 
 from __future__ import annotations
 
 import copy
-import pathlib
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import BountyError, BountyNotFoundError, FORBIDDEN_CARD_FIELDS
+from .errors import LensApiError
 
 VALID_MOCK_STATES = ("empty", "running", "blocked_long_error", "ready_race")
 _MOCK_SCANNED_AT = "2026-12-02T10:15:00Z"
 _WT_BASE = "/mock/agent-lens/worktrees/deadbeef0001"
 
-MOCK_BASE_PNG_DATA_URI = (
-    "data:image/png;base64,"
-    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEUlEQVR4nGP4/PENHDEQxwEAkuAtASB1WAkAAAAASUVORK5CYII="
-)
-MOCK_HEAD_PNG_DATA_URI = (
-    "data:image/png;base64,"
-    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGP4/PENHDEQwblZzgYAkLgrh8ByGBcAAAAASUVORK5CYII="
-)
-
-
-def _hb(strike: int, started: str, last: str, src: str, idle: int, elapsed: int, out_b: int) -> Dict[str, Any]:
-    return {
-        "active": True, "phase": "runner", "strike": strike, "maxStrikes": 2,
-        "startedAt": started, "lastActivityAt": last, "lastActivitySource": src,
-        "idleSeconds": idle, "elapsedSeconds": elapsed, "idleTimeoutSec": 900,
-        "maxTimeoutSec": 7200, "stdoutBytes": out_b, "stderrBytes": 0,
-    }
-
-
-def _diff_summary(path: Optional[str], patch: str, adds: int, dels: int, change: str = "modified") -> Dict[str, Any]:
-    files = [{"path": path, "oldPath": None, "changeType": change, "additions": adds, "deletions": dels, "isBinary": False, "patch": patch}] if path else []
-    return {
-        "baseCommit": "11111111aaaaaaaa22222222bbbbbbbb33333333",
-        "headCommit": "22222222bbbbbbbb33333333cccccccc44444444" if path else "11111111aaaaaaaa22222222bbbbbbbb33333333",
-        "filesChanged": len(files), "totalAdditions": adds, "totalDeletions": dels,
-        "truncated": False, "files": files,
-    }
-
-
-def _make_inspect(
-    bid: str,
-    *,
-    status: str,
-    mode: str,
-    backend: str,
-    title: str,
-    objective: str,
-    strikes: int = 0,
-    stop_reason: str = "",
-    file_path: Optional[str] = None,
-    patch: str = "",
-    adds: int = 0,
-    dels: int = 0,
-    change_type: str = "modified",
-    stdout: str = "",
-    stderr: str = "",
-    stack: str = "",
-    transcript: str = "",
-    gate_stage: str = "merge_gate",
-    gate_passed: bool = True,
-    gate_exit: int = 0,
-    gate_reason: str = "All checks passed",
-    gate_diag: str = "",
-    ts: str = "2026-12-02T10:12:00.000000Z",
-    heartbeat: Optional[Dict[str, Any]] = None,
-    session_id: Optional[str] = None,
-    handoff_available: bool = True,
-    handoff_path: Optional[str] = None,
-    gate_fix_prompt: Optional[str] = None,
-) -> Dict[str, Any]:
-    wt = f"{_WT_BASE}/{bid}"
-    is_live = status == "RUNNING"
-    is_desktop = backend == "desktop_native"
-    sid = session_id or f"sess-{bid}"
-    verify_cmd = "./.harness/merge_gate.sh" if mode == "deliver" else "spike_smoke_cmd"
-    stage_status = "running" if is_live else ("passed" if gate_passed else "failed")
-    attempt_id = f"live-strike-{strikes}" if is_live else f"strike-{strikes}"
-    return {
-        "status": status, "mode": mode, "executionBackend": backend,
-        "strikes": strikes, "maxStrikes": 2, "stopReason": stop_reason,
-        "bountyFile": f"/mock/repo/.bounties/{bid}.bounty.md",
-        "objective": objective,
-        "hardInvariants": ["Zero modification to protected paths", "All existing unit tests remain green"],
-        "full_worktree_path": wt,
-        "raw_stdout": stdout, "raw_stderr": stderr, "stack_trace": stack,
-        "transcript": transcript, "diff": patch,
-        "lastGateReport": {
-            "bountyId": bid, "strike": strikes, "stage": gate_stage, "passed": gate_passed,
-            "exitCode": gate_exit, "reason": gate_reason, "command": verify_cmd,
-            "durationMs": 420 if is_live else 1840, "diagnostics": gate_diag, "createdAt": ts,
-        },
-        "heartbeat": heartbeat,
-        "gateStages": [
-            {"id": gate_stage, "label": "Agent Runner" if is_live else "Merge Gate", "status": stage_status,
-             "exitCode": None if is_live else gate_exit, "durationMs": 420 if is_live else 1840, "detail": gate_reason}
-        ],
-        "diffSummary": _diff_summary(file_path, patch, adds, dels, change_type),
-        "logAttempts": [{
-            "attemptId": attempt_id, "strike": strikes, "kind": "strike", "verifyIndex": None,
-            "label": f"{'Live · ' if is_live else ''}Attempt {min(strikes + 1, 2)}/2",
-            "stage": gate_stage, "passed": gate_passed, "isLive": is_live,
-            "exitCode": None if is_live else gate_exit, "runnerExitCode": None if is_live else 0,
-            "runnerDurationMs": 135000 if is_live else 42000, "gateDurationMs": 0 if is_live else 1840,
-            "runnerStdout": stdout, "runnerStderr": stderr, "gateStdout": "" if is_live else gate_diag,
-            "gateStderr": "" if gate_passed else stderr, "createdAt": ts,
-        }],
-        "transcriptEntries": [{
-            "attemptId": attempt_id, "strike": strikes, "maxStrikes": 2, "kind": "strike",
-            "verifyIndex": None, "status": stage_status, "retryable": not gate_passed,
-            "timeoutKind": None, "resumeStrategy": "fresh", "promptSummary": title,
-            "runnerExitCode": None if is_live else 0, "runnerDurationMs": 135000 if is_live else 42000,
-            "gateStage": gate_stage, "gatePassed": gate_passed, "gateExitCode": None if is_live else gate_exit,
-            "gateDurationMs": 0 if is_live else 1840, "verdictReason": gate_reason,
-            "startedAt": ts, "completedAt": None if is_live else ts,
-            "steps": [
-                {"timestamp": ts, "actor": "runner", "kind": "prompt", "summary": f"Started {bid}", "detail": title},
-                {"timestamp": ts, "actor": "@coordinator", "kind": "tool", "summary": f"Edit {file_path or 'worktree'}", "detail": gate_reason},
-            ],
-        }],
-        "handoff": {
-            "available": handoff_available,
-            "executionBackend": backend,
-            "handoffPath": handoff_path,
-            "handoffUpdatedAt": ts if handoff_path else None,
-            "sessionId": sid,
-            "cliResumeCommand": None if (is_desktop or not handoff_available) else f"cd {wt} && agy --resume {sid}",
-            "handoffPrompt": None if not handoff_available else f"Read .gate_artifacts/HANDOFF.md in this worktree to inspect bounty {bid} ({mode}).",
-            "gateFixPrompt": gate_fix_prompt,
-            "desktopConversationTitle": f"[{bid}] {title}" if is_desktop else None,
-            "desktopConversationUrl": f"conversation://{sid}" if is_desktop else None,
-            "verifyCommand": verify_cmd,
-            "changedFiles": [file_path] if file_path else [],
-        },
-    }
-
-
-_PATCH_SANDBOX = "diff --git a/lens_data/bounty/sandbox.py b/lens_data/bounty/sandbox.py\n--- a/lens_data/bounty/sandbox.py\n+++ b/lens_data/bounty/sandbox.py\n@@ -1,2 +1,3 @@\n+# sandbox cleanup refinement\n"
-_PATCH_DECODER = "diff --git a/decoder.py b/decoder.py\n--- a/decoder.py\n+++ b/decoder.py\n@@ -1,2 +1,3 @@\n+sig = payload['signature']\n"
-_PATCH_NOTES = "diff --git a/notes.md b/notes.md\n--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,2 @@\n+# Explore Spike\n+Compact 420px layout notes\n"
-_PATCH_MODELS = "diff --git a/lens_data/bounty/models.py b/lens_data/bounty/models.py\n--- a/lens_data/bounty/models.py\n+++ b/lens_data/bounty/models.py\n@@ -1,2 +1,3 @@\n+# realpath deterministic hash\n"
-
-_MOCK_INSPECT_BY_ID: Dict[str, Dict[str, Any]] = {
-    "dlv-run-001": _make_inspect(
-        "dlv-run-001", status="RUNNING", mode="deliver", backend="desktop_native",
-        title="Restore worktree read-only locks before removal",
-        objective="Refactor worktree cleanup path to restore read-only locks before force removal.",
-        file_path="lens_data/bounty/sandbox.py", patch=_PATCH_SANDBOX, adds=1,
-        stdout="[runner] strike=0 executing fast checks...\n[runner] editing sandbox.py\n",
-        transcript="Attempt 1: runner started in isolated worktree dlv-run-001.",
-        gate_stage="runner", gate_passed=False, gate_exit=0, gate_reason="Runner in progress",
-        gate_diag="Executing attempt 1...", ts="2026-12-02T10:00:05.000000Z",
-        heartbeat=_hb(0, "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z", "worktree_fs", 4, 135, 68),
-        gate_fix_prompt=f"Outer gate check pending for `dlv-run-001` in `{_WT_BASE}/dlv-run-001`.",
-    ),
-    "exp-run-002": _make_inspect(
-        "exp-run-002", status="RUNNING", mode="explore", backend="headless_cli",
-        title="Prototype zero-copy diff streamer",
-        objective="Prototype a zero-copy diff streamer for large worktree patches.",
-        stdout="[runner] prototyping diff streamer...\n",
-        transcript="Attempt 1: explore runner active.",
-        gate_stage="runner", gate_passed=False, gate_exit=0, gate_reason="Runner in progress",
-        gate_diag="Executing attempt 1...", ts="2026-12-02T10:01:00.000000Z",
-        heartbeat=_hb(0, "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z", "stdout", 2, 42, 44),
-    ),
-    "dlv-blocked-001": _make_inspect(
-        "dlv-blocked-001", status="GATE_BLOCKED", mode="deliver", backend="headless_cli",
-        title="Strict schema validation for external webhook payload decoders",
-        objective="Add strict schema validation for external webhook payload decoders.",
-        strikes=2, stop_reason="max_strikes_exhausted",
-        file_path="decoder.py", patch=_PATCH_DECODER, adds=1,
-        stdout="[runner] ran unit tests\n",
-        stderr="AssertionError: 500 != 400: Unhandled KeyError('signature')\n",
-        stack="Traceback (most recent call last):\n  File \"decoder.py\", line 12\nKeyError: 'signature'\n",
-        transcript="Attempt 2 failed merge_gate on unit_tests.",
-        gate_stage="unit_tests", gate_passed=False, gate_exit=1,
-        gate_reason="AssertionError: 500 != 400 in test_decoder_strict_mode",
-        gate_diag="AssertionError: 500 != 400: Unhandled KeyError('signature') during strict webhook decoding",
-        ts="2026-12-02T10:05:12.000000Z",
-        handoff_path=f"{_WT_BASE}/dlv-blocked-001/.gate_artifacts/HANDOFF.md",
-        gate_fix_prompt=f"Outer gate failed on `merge_gate` (exit 1) in `{_WT_BASE}/dlv-blocked-001`: Unhandled KeyError('signature').",
-    ),
-    "dlv-ready-001": _make_inspect(
-        "dlv-ready-001", status="READY_TO_MERGE", mode="deliver", backend="desktop_native",
-        title="Linear cherry-pick fallback when repo HEAD advances",
-        objective="Implement linear cherry-pick fallback when target repo HEAD advances.",
-        file_path="lens_data/bounty/sandbox.py", patch=_PATCH_SANDBOX, adds=1,
-        stdout="[runner] implemented linear cherry-pick fallback\n",
-        transcript="Attempt 1 passed merge_gate cleanly.",
-        gate_stage="merge_gate", gate_passed=True, gate_exit=0, gate_reason="All checks passed",
-        gate_diag="Merge gate passed (0 violations)", ts="2026-12-02T10:12:00.000000Z",
-    ),
-    "exp-triage-002": _make_inspect(
-        "exp-triage-002", status="AWAITING_TRIAGE", mode="explore", backend="headless_cli",
-        title="Spike compact 420px layout density tokens",
-        objective="Explore compact 420px mobile density tokens without breaking desktop layout.",
-        file_path="notes.md", patch=_PATCH_NOTES, adds=2, change_type="added",
-        stdout="[runner] explore spike complete\n",
-        transcript="Explore smoke passed cleanly.",
-        gate_stage="spike_smoke", gate_passed=True, gate_exit=0, gate_reason="Explore smoke passed",
-        gate_diag="Smoke passed", ts="2026-12-02T10:13:00.000000Z",
-    ),
-    "dlv-merged-003": _make_inspect(
-        "dlv-merged-003", status="MERGED", mode="deliver", backend="headless_cli",
-        title="Deterministic repo-hash via realpath",
-        objective="Normalize repo root with realpath before hashing.",
-        file_path="lens_data/bounty/models.py", patch=_PATCH_MODELS, adds=1,
-        stdout="[runner] merged commit a1b2c3d4\n",
-        transcript="Merged cleanly into main.",
-        gate_stage="merge_gate", gate_passed=True, gate_exit=0, gate_reason="Merged a1b2c3d4",
-        gate_diag="All checks passed", ts="2026-12-02T09:50:00.000000Z",
-        session_id="sess-repo-main-001", handoff_available=False,
-    ),
-}
-
-
-def _strip_forbidden(items: List[Dict[str, Any]], *, repo_path: str = "/mock/repo") -> List[Dict[str, Any]]:
-    default_repo_name = pathlib.Path(repo_path).name or "local-repo"
-    cleaned: List[Dict[str, Any]] = []
-    for item in items:
-        row = {k: copy.deepcopy(v) for k, v in item.items() if k not in FORBIDDEN_CARD_FIELDS}
-        row.setdefault("parentId", None)
-        row.setdefault("dagId", None)
-        row.setdefault("matterCode", None)
-        row.setdefault("dependsOn", [])
-        row.setdefault("blockedBy", None)
-        row.setdefault("stopReason", "")
-        row.setdefault("openAnnotationsCount", 0)
-        row.setdefault("attentionCategory", None)
-        row.setdefault("repoPath", repo_path)
-        row.setdefault("repoName", pathlib.Path(str(row["repoPath"])).name or default_repo_name)
-        cleaned.append(row)
-    return cleaned
-
-
-def _metrics(revert: float, lat: float, purge: float, locked: bool, **counts: int) -> Dict[str, Any]:
-    base_counts = {
-        "total": 0, "running": 0, "paused": 0, "readyToMerge": 0, "awaitingTriage": 0,
-        "gateBlocked": 0, "merged": 0, "mergedEver": 0, "purged": 0, "reverted": 0,
-    }
-    base_counts.update(counts)
-    return {
-        "revertRate": revert, "revertRatePct": round(revert * 100.0, 1),
-        "decisionLatencySec": lat, "purgeRatio": purge, "purgeRatioPct": round(purge * 100.0, 1),
-        "entryLocked": locked, "counts": base_counts,
-    }
-
-
-def _card(
-    bid: str, title: str, mode: str, backend: str, status: str, strikes: int, summary: str,
-    created: str, updated: str, *, merge_sha: Optional[str] = None, heartbeat: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    return {
-        "id": bid, "title": title, "mode": mode, "executionBackend": backend,
-        "status": status, "strikes": strikes, "maxStrikes": 2, "summaryLine": summary,
-        "mergeCommitSha": merge_sha, "impossibleArchived": False,
-        "createdAt": created, "updatedAt": updated, "heartbeat": heartbeat,
-    }
-
-
-def _build_fixtures() -> Dict[str, Dict[str, Any]]:
-    return {
-        "empty": {"metrics": _metrics(0.0, 0.0, 0.0, False), "bounties": []},
-        "running": {
-            "metrics": _metrics(0.0, 14.5, 0.25, False, total=2, running=2),
-            "bounties": [
-                _card("dlv-run-001", "Restore worktree read-only locks before removal", "deliver", "desktop_native",
-                      "RUNNING", 0, "Running attempt 1/2", "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z",
-                      heartbeat=_hb(0, "2026-12-02T10:00:00.000000Z", "2026-12-02T10:00:05.000000Z", "worktree_fs", 4, 135, 68)),
-                _card("exp-run-002", "Prototype zero-copy diff streamer", "explore", "headless_cli",
-                      "RUNNING", 0, "Running attempt 1/2", "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z",
-                      heartbeat=_hb(0, "2026-12-02T10:00:40.000000Z", "2026-12-02T10:01:00.000000Z", "stdout", 2, 42, 44)),
-            ],
-        },
-        "blocked_long_error": {
-            "metrics": _metrics(0.25, 21.8, 0.333333, True, total=7, gateBlocked=1, merged=3, mergedEver=4, purged=2, reverted=1),
-            "bounties": [
-                _card("dlv-blocked-001",
-                      "Strict schema validation for external webhook payload decoders with extended diagnostic fallback chain",
-                      "deliver", "headless_cli", "GATE_BLOCKED", 2,
-                      "AssertionError: 500 != 400: Unhandled KeyError('signature') during strict webhook decoding "
-                      "after 2 consecutive strikes across unit verification, static ast-grep scan, and merge gate "
-                      "contract enforcement — inspect secondary drawer for complete traceback and diff",
-                      "2026-12-02T10:02:00.000000Z", "2026-12-02T10:05:12.000000Z"),
-            ],
-        },
-        "ready_race": {
-            "metrics": _metrics(0.0, 9.2, 0.5, False, total=3, readyToMerge=1, awaitingTriage=1, merged=1, mergedEver=1, purged=1),
-            "bounties": [
-                _card("dlv-ready-001", "Linear cherry-pick fallback when repo HEAD advances", "deliver", "desktop_native",
-                      "READY_TO_MERGE", 0, "Gate passed on attempt 1", "2026-12-02T10:10:00.000000Z", "2026-12-02T10:12:00.000000Z"),
-                _card("exp-triage-002", "Spike compact 420px layout density tokens", "explore", "headless_cli",
-                      "AWAITING_TRIAGE", 0, "Explore smoke passed", "2026-12-02T10:11:00.000000Z", "2026-12-02T10:13:00.000000Z"),
-                _card("dlv-merged-003", "Deterministic repo-hash via realpath", "deliver", "headless_cli",
-                      "MERGED", 0, "Merged a1b2c3d4", "2026-12-02T09:45:00.000000Z", "2026-12-02T09:50:00.000000Z",
-                      merge_sha="a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"),
-            ],
-        },
-    }
-
 
 def _validate_mock_state(mock_state: Optional[str]) -> str:
     state_key = (mock_state or "ready_race").strip()
     if state_key not in VALID_MOCK_STATES:
-        raise BountyError("invalid_mock_state", f"Unsupported mockState {state_key!r}; expected one of {VALID_MOCK_STATES}.", status_code=400)
+        raise LensApiError(
+            "invalid_mock_state",
+            f"Unsupported mockState {state_key!r}; expected one of {VALID_MOCK_STATES}.",
+            status_code=400,
+        )
     return state_key
-
-
-def get_mock_bounties_payload(mock_state: str, *, repo_path: str = "/mock/repo", scope: str = "repo") -> Dict[str, Any]:
-    state_key = _validate_mock_state(mock_state)
-    entry = _build_fixtures()[state_key]
-    eff_scope = "all" if str(scope or "").strip().lower() == "all" else "repo"
-    return {
-        "ok": True, "repoPath": repo_path, "scope": eff_scope,
-        "repos": [{"repoPath": repo_path, "repoName": pathlib.Path(repo_path).name or "local-repo"}],
-        "mockState": state_key, "metrics": copy.deepcopy(entry["metrics"]),
-        "bounties": _strip_forbidden(entry["bounties"], repo_path=repo_path),
-    }
-
-
-def get_mock_inbox_payload(mock_state: str = "ready_race") -> Dict[str, Any]:
-    state_key = _validate_mock_state(mock_state)
-    if state_key in ("empty", "running"):
-        return {"ok": True, "count": 0, "criticalCount": 0, "highCount": 0, "items": []}
-    items: List[Dict[str, Any]] = []
-    for b in get_mock_bounties_payload(state_key)["bounties"]:
-        st = str(b.get("status") or "")
-        if st not in ("GATE_BLOCKED", "PAUSED", "READY_TO_MERGE", "AWAITING_TRIAGE"):
-            continue
-        is_blocked = st == "GATE_BLOCKED"
-        items.append({
-            "attentionId": f"mock-att-{b['id']}", "bountyId": b["id"], "bountyTitle": b["title"],
-            "bountyStatus": st, "mode": b["mode"],
-            "category": "gate_blocked" if is_blocked else "ready_for_decision",
-            "severity": "high" if is_blocked else "normal",
-            "ruleId": "gate_blocked" if is_blocked else "",
-            "title": f"{'Gate blocked' if is_blocked else 'Ready for decision'}: {b['title']}",
-            "detail": b["summaryLine"], "evidence": {},
-            "allowedActions": ["retry", "terminate"] if is_blocked else (["merge", "terminate"] if b["mode"] == "deliver" else ["terminate"]),
-            "createdAt": b["updatedAt"],
-        })
-    return {"ok": True, "count": len(items), "criticalCount": 0, "highCount": sum(1 for i in items if i["severity"] == "high"), "items": items}
-
-
-def get_mock_linkage_payload(bounty_id: str) -> Dict[str, Any]:
-    return {"ok": True, "bountyId": bounty_id, "byFile": {}, "byAttempt": {}, "bySession": {}, "annotations": []}
-
-
-def get_mock_gate_policy_payload(*, repo_path: str = "/mock/repo") -> Dict[str, Any]:
-    return {
-        "ok": True, "repoPath": repo_path, "manifestFound": True, "manifestPath": f"{repo_path}/.harness/manifest.json",
-        "protectedPaths": [".harness/", "tests/", "AGENTS.md"],
-        "commands": {
-            "mergeGateCmd": "./.harness/merge_gate.sh", "fastGateCmd": "./.harness/fast_gate.sh",
-            "spikeSmokeCmd": "./.harness/spike_smoke.sh", "visualProbeCmd": "python3 -B scripts/visual_probe.py",
-        },
-        "stages": [
-            {"id": sid, "label": lbl, "description": desc}
-            for sid, lbl, desc in (
-                ("anti_tamper", "Anti-Tamper", "Verifies protected harness and test files were not altered."),
-                ("repo_hygiene", "Repo Hygiene", "Blocks caches, local databases, PII, and retired legacy paths."),
-                ("ast_grep", "ast-grep Rules", "Enforces structural lint rules across Python and TypeScript."),
-                ("typecheck", "TypeScript Check", "Runs strict tsc --noEmit verification on the web bundle."),
-                ("vite_build", "Vite Build", "Compiles production frontend assets cleanly with zero warnings."),
-                ("unit_tests", "Python Unit Suite", "Executes the non-vacuous unittest suite with zero skipped tests."),
-                ("ui_smoke", "UI Smoke Probe", "Checks desktop (1440x900) and mobile (390x844) layouts and contrast."),
-            )
-        ],
-        "astGrepRules": [
-            {"id": "no-except-pass-py", "severity": "error", "message": "Do not swallow exceptions with 'except ...: pass'.", "files": ["lens_data/**/*.py", ".harness/**/*.py", "tests/**/*.py"], "language": "python"},
-            {"id": "no-unittest-skip-py", "severity": "error", "message": "Do not add @unittest.skip decorators.", "files": ["tests/**/*.py", "lens_data/**/*.py", ".harness/**/*.py"], "language": "python"},
-            {"id": "ui-no-raw-telemetry-fields-tsx", "severity": "error", "message": "Primary Bounty surface components must not reference raw telemetry fields.", "files": ["web/src/components/BountyHall.tsx", "web/src/components/BountyCard.tsx"], "language": "tsx"},
-        ],
-        "visualProbeAvailable": True, "visualProbeReason": None,
-    }
-
-
-def get_mock_inspect_payload(bounty_id: str, mock_state: Optional[str] = None) -> Dict[str, Any]:
-    if mock_state is not None and mock_state.strip():
-        _validate_mock_state(mock_state)
-    detail = _MOCK_INSPECT_BY_ID.get(bounty_id)
-    if detail is None:
-        raise BountyNotFoundError(bounty_id)
-    payload = copy.deepcopy(detail)
-    payload.update({"ok": True, "id": bounty_id})
-    payload.setdefault("matterCode", None)
-    payload.setdefault("revision", f"mockrev-{bounty_id[:8]}")
-    payload.setdefault("executionPolicy", "turbo")
-    payload.setdefault("latestCheckpoint", None)
-    payload.setdefault("visualProbeAvailable", True)
-    payload.setdefault("visualProbeReason", None)
-    if "visualArtifacts" not in payload:
-        has_diff = bool((payload.get("diffSummary") or {}).get("filesChanged"))
-        payload["visualArtifacts"] = [
-            {"attemptId": "strike-0", "viewport": vp, "route": "/?mockState=ready_race",
-             "baseUrl": MOCK_BASE_PNG_DATA_URI, "headUrl": MOCK_HEAD_PNG_DATA_URI, "capturedAt": "2026-12-02T10:12:00Z"}
-            for vp in ("1440x900", "390x844")
-        ] if has_diff else []
-    return payload
-
-
-def get_mock_preflight_payload(*, repo_path: str = "/mock/repo") -> Dict[str, Any]:
-    return {
-        "ok": True, "ready": True, "repoPath": repo_path, "agentLensHome": "/mock/agent-lens",
-        "runnerCmd": "/mock/repo/scripts/bounty_runner.sh", "detectedClis": ["agy"],
-        "desktopNativeAvailable": True, "desktopProjectId": "proj-mock-agent-lens", "defaultBackend": "desktop_native",
-        "checks": [
-            {"id": cid, "label": lbl, "status": "ok", "detail": det, "hint": ""}
-            for cid, lbl, det in (
-                ("git_repo", "Git Repository", "Mock repository ready"),
-                ("harness_manifest", "Harness Manifest", "Loaded .harness/manifest.json"),
-                ("desktop_native", "Antigravity Desktop Native", "Mock Desktop ConversationService reachable"),
-                ("coding_cli", "Headless Coding CLI", "Detected CLI(s): agy"),
-                ("node_tooling", "Node.js & npm", "node and npm available"),
-                ("ast_grep", "ast-grep Policy Engine", "Found ast-grep"),
-                ("ledger_db", "Ledger SQLite WAL", "Mock WAL mode"),
-            )
-        ],
-    }
 
 
 _MOCK_PREVIEW_FILES: Dict[str, str] = {
@@ -1544,75 +1145,14 @@ def get_mock_conversations_payload(
 
 
 def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
-    from ..command_risk import analyze_command_risk
+    from .command_risk import analyze_command_risk
 
     state_key = _validate_mock_state(state)
-    bounty_pay = get_mock_bounties_payload(state_key)
     risk = analyze_command_risk("cd /mock/repo && rm -rf build_cache && cmake --preset debug | tee build.log")
 
     items: List[Dict[str, Any]] = []
-    for b in bounty_pay["bounties"]:
-        st = str(b.get("status") or "")
-        if st in ("MERGED", "PURGED", "REVERTED"):
-            continue
-        bid = str(b["id"])
-        is_running = st == "RUNNING"
-        is_blocked = st == "GATE_BLOCKED"
-        is_paused = st == "PAUSED"
-        is_ready = st == "READY_TO_MERGE"
-        items.append(
-            {
-                "compositeKey": f"bounty:deadbeef0001:{bid}",
-                "kind": "bounty",
-                "id": bid,
-                "bountyId": bid,
-                "attentionId": f"mock-att-{bid}" if not is_running else f"live-{bid}",
-                "repoId": "deadbeef0001",
-                "repoPath": "/mock/repo",
-                "repoName": "agent-lens",
-                "revision": f"rev-mock-{bid}",
-                "agent": "task",
-                "workspaceId": "deadbeef0001",
-                "workspaceLabel": "agent-lens",
-                "title": str(b["title"]),
-                "detail": str(b["summaryLine"]),
-                "category": (
-                    "running" if is_running
-                    else "gate_blocked" if is_blocked
-                    else "paused" if is_paused
-                    else "ready_for_decision"
-                ),
-                "ruleId": "gate_blocked" if is_blocked else "",
-                "bountyStatus": st,
-                "mode": str(b["mode"]),
-                "attention": (
-                    "none" if is_running
-                    else "needs_input" if is_paused
-                    else "review_required"
-                ),
-                "execution": (
-                    "working" if is_running
-                    else "failed" if is_blocked
-                    else "completed" if is_ready
-                    else "paused"
-                ),
-                "freshness": "verified" if is_running else "recent",
-                "signalSource": "bounty_runner",
-                "severity": "high" if (is_blocked or is_paused) else "normal",
-                "openIncidentCount": 0 if is_running else 1,
-                "updatedAt": str(b["updatedAt"]),
-                "sessionId": f"sess-{bid}",
-                "commandRisk": None if is_running else risk,
-                "allowedActions": (
-                    ["inspect"] if is_running
-                    else ["inspect", "inspect_gate"] if is_blocked
-                    else ["inspect", "steer"] if is_paused
-                    else (["inspect", "review_merge"] if (is_ready and b["mode"] == "deliver") else ["inspect"])
-                ),
-            }
-        )
-
-    if state_key == "ready_race":
+    live_available = False
+    if state_key in ("ready_race", "blocked_long_error"):
         items.append(
             {
                 "compositeKey": "session:sess-dlv-ready-001",
@@ -1621,7 +1161,7 @@ def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
                 "sessionId": "sess-dlv-ready-001",
                 "revision": "rev-mock-sess-1",
                 "agent": "codex",
-                "workspaceId": "deadbeef0001",
+                "workspaceId": "ws-mock-repo",
                 "workspaceLabel": "agent-lens",
                 "repoPath": "/mock/repo",
                 "title": "Cross-compile build cleanup check",
@@ -1655,6 +1195,77 @@ def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
                 "allowedActions": ["inspect_session"],
             }
         )
+    if state_key == "blocked_long_error":
+        items.append(
+            {
+                "compositeKey": "session:sess-dlv-blocked-001",
+                "kind": "session",
+                "id": "sess-dlv-blocked-001",
+                "sessionId": "sess-dlv-blocked-001",
+                "revision": "rev-mock-sess-2",
+                "agent": "antigravity",
+                "workspaceId": "ws-mock-repo",
+                "workspaceLabel": "agent-lens",
+                "repoPath": "/mock/repo",
+                "title": "Strict schema validation for webhook payload decoders",
+                "detail": "run_command · error (exit 1)",
+                "attention": "review_required",
+                "execution": "failed",
+                "freshness": "recent",
+                "signalSource": "jsonl_poll",
+                "severity": "high",
+                "streak": 1,
+                "failures": 1,
+                "openIncidentCount": 1,
+                "updatedAt": "2026-12-24T20:40:12Z",
+                "archivedAt": 1766608700,
+                "activity": {
+                    "state": "failure",
+                    "streak": 1,
+                    "partial": False,
+                    "failures": 1,
+                    "total": 2,
+                    "latest": {"key": "0.1", "tool": "run_command", "at": "2026-12-24T20:40:12Z", "result": "error", "code": 1},
+                    "latestFailure": {"key": "0.1", "tool": "run_command", "at": "2026-12-24T20:40:12Z", "result": "error", "code": 1},
+                    "events": [
+                        {"key": "0.0", "tool": "read_file", "at": "2026-12-24T20:39:40Z", "result": "returned"},
+                        {"key": "0.1", "tool": "run_command", "at": "2026-12-24T20:40:12Z", "result": "error", "code": 1},
+                    ],
+                },
+                "commandRisk": risk,
+                "allowedActions": ["inspect_session"],
+            }
+        )
+    elif state_key == "running":
+        live_available = True
+        items.append(
+            {
+                "compositeKey": "live:claude_hook:claude:sess-repo-main-001",
+                "kind": "live_observation",
+                "id": "claude:sess-repo-main-001",
+                "sessionId": "claude:sess-repo-main-001",
+                "observationId": "obs_mock_live_001",
+                "revision": "rev-mock-live-1",
+                "agent": "claude",
+                "workspaceId": "ws-mock-repo",
+                "workspaceLabel": "agent-lens",
+                "repoPath": "/mock/repo",
+                "title": "Running targeted unit verification",
+                "detail": "tool_start · Bash",
+                "attention": "none",
+                "execution": "working",
+                "freshness": "verified",
+                "signalSource": "claude_hook",
+                "severity": "normal",
+                "streak": 0,
+                "failures": 0,
+                "openIncidentCount": 0,
+                "updatedAt": "2026-12-24T20:41:55Z",
+                "commandRisk": None,
+                "liveEvents": [],
+                "allowedActions": ["focus_terminal", "inspect_session"],
+            }
+        )
 
     return {
         "ok": True,
@@ -1667,19 +1278,17 @@ def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
             "totalAttention": sum(1 for it in items if it["attention"] != "none"),
             "total": len(items),
         },
-        "metrics": bounty_pay["metrics"],
-        "workspaces": [{"id": "deadbeef0001", "label": "agent-lens"}] if items else [],
+        "workspaces": [{"id": "ws-mock-repo", "label": "agent-lens"}] if items else [],
         "sourceStatus": {
-            "bounty": {"available": True, "error": ""},
             "activity": {"available": True, "error": ""},
             "liveInbox": {
-                "available": False,
+                "available": live_available,
                 "error": "",
-                "initialized": False,
+                "initialized": live_available,
                 "pendingCount": 0,
                 "processingCount": 0,
                 "quarantineCount": 0,
-                "storedEvents": 0,
+                "storedEvents": 1 if live_available else 0,
             },
         },
         "items": items,
@@ -1687,21 +1296,19 @@ def get_mock_attention_payload(state: str = "ready_race") -> Dict[str, Any]:
 
 
 def get_mock_postmortem_draft_payload(kind: str, target_id: str) -> Dict[str, Any]:
-    from ..postmortem import build_bounty_postmortem_draft, build_session_postmortem_draft
+    from .postmortem import build_session_postmortem_draft
 
     clean_kind = str(kind or "").strip().lower()
-    if clean_kind == "bounty":
-        return build_bounty_postmortem_draft({
-            **get_mock_inspect_payload(target_id),
-            "repoId": "deadbeef0001",
-            "repoName": "agent-lens",
-        })
     if clean_kind == "session":
         detail = get_mock_session_detail_payload(target_id)
         if detail is None:
-            raise BountyError("session_not_found", f"Mock session '{target_id}' not found.", status_code=404)
+            raise LensApiError("session_not_found", f"Mock session '{target_id}' not found.", status_code=404)
         return build_session_postmortem_draft(detail)
-    raise BountyError("invalid_postmortem_kind", f"Unsupported postmortem kind {kind!r}; expected 'session' or 'bounty'.", status_code=400)
+    raise LensApiError(
+        "invalid_postmortem_kind",
+        f"Unsupported postmortem kind {kind!r}; expected 'session'.",
+        status_code=400,
+    )
 
 
 def get_mock_observer_status_payload() -> Dict[str, Any]:

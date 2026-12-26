@@ -24,7 +24,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .bounty.models import resolve_agent_lens_home
+from .runtime_paths import resolve_agent_lens_home
 from .schema import display_path, now_scanned_at, parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
 
 _LOG = logging.getLogger(__name__)

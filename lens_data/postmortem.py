@@ -66,9 +66,6 @@ _GUARDRAIL_TEMPLATES: Dict[str, Tuple[str, str]] = {
 }
 _ALLOWED_RULE_LINES = frozenset(rule for _, rule in _GUARDRAIL_TEMPLATES.values())
 
-_CB_SPIN_RULES = frozenset({"cb_identical_strike_spin", "cb_repeated_cmd_loop", "cb_sandbox_escape_burst"})
-_CB_HIGH_RISK_RULES = frozenset({"cb_sensitive_path_unrequested", "cb_mass_deletion_churn", "cb_dangerous_shell_cmd"})
-
 
 def _today_utc() -> str:
     return dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%d")
@@ -449,87 +446,6 @@ def build_session_postmortem_draft(
         citations=citations,
         observed_facts=observed_facts,
         command_risk=best_cmd_risk,
-        uncertainties=uncertainties,
-        repo_path=eff_repo_path,
-    )
-
-
-def build_bounty_postmortem_draft(
-    source: Mapping[str, Any],
-    *,
-    repo_path: Optional[pathlib.Path] = None,
-) -> Dict[str, Any]:
-    """Synthesize a deterministic postmortem draft from a read-only bounty source or inspect payload."""
-    eff_repo_path = repo_path
-    if eff_repo_path is None and str(source.get("repoPath") or "").strip():
-        eff_repo_path = pathlib.Path(str(source["repoPath"]).strip())
-    raw_bid = str(source.get("bountyId") or source.get("id") or "task")
-    safe_bid = _safe_anchor_segment(raw_bid, "task")
-    raw_repo_id = str(source.get("repoId") or "").strip()
-    safe_repo_id = _safe_anchor_segment(raw_repo_id, "repo") if raw_repo_id else ""
-    title = _clean_line(source.get("title") or source.get("objective") or safe_bid, 120)
-    repo_disp = _clean_line(source.get("repoName") or source.get("repoPath") or "repo", 80)
-    status = str(source.get("status") or "")
-    report = source.get("lastGateReport") if isinstance(source.get("lastGateReport"), Mapping) else {}
-    stage = _safe_anchor_segment(report.get("stage") or status.lower() or "state", "stage")
-    attn_rule = str(source.get("attentionRuleId") or "").strip()
-    attn_cat = str(source.get("attentionCategory") or "").strip()
-    attn_detail = _clean_line(source.get("attentionDetail") or "", 160)
-    reason = _clean_line(report.get("reason") or attn_detail or source.get("stopReason") or source.get("summaryLine") or "", 160)
-    cmd = str(report.get("command") or "").strip()
-
-    bounty_anchor = (
-        f"bounty://{safe_repo_id}/{safe_bid}#stage={stage}"
-        if safe_repo_id
-        else f"bounty://{safe_bid}#stage={stage}"
-    )
-    citations: List[Dict[str, Any]] = [
-        {"ref": bounty_anchor, "label": f"Task {safe_bid} ({status or 'unknown'})", "turnIndex": None, "stepIndex": None}
-    ]
-    observed_facts: List[str] = [f"Task status: {status or 'unknown'}" + (f" · gate stage `{stage}`" if stage else "")]
-    if attn_rule:
-        observed_facts.append(f"Circuit breaker / attention rule: `{_clean_line(attn_rule, 64)}`")
-    if reason:
-        observed_facts.append(f"Recorded reason: {reason}")
-
-    ev_matched = ""
-    if isinstance(source.get("attentionEvidence"), Mapping):
-        ev_matched = str(source["attentionEvidence"].get("matched") or "").strip()
-    cmd_risk = analyze_command_risk(ev_matched or cmd) if (ev_matched or cmd) else None
-
-    primary_category = "error"
-    stop_reason = str(source.get("stopReason") or "").strip().lower()
-    combined_signal = f"{stop_reason} {attn_rule.lower()} {attn_cat.lower()}"
-    if attn_rule in _CB_SPIN_RULES or attn_cat == "circuit_breaker_spin" or "spin" in combined_signal or "loop" in combined_signal:
-        primary_category = "circuit_breaker_spin"
-    elif attn_rule in _CB_HIGH_RISK_RULES or attn_cat == "circuit_breaker_high_risk" or any(
-        kw in combined_signal for kw in ("sensitive", "deletion", "dangerous")
-    ):
-        primary_category = "circuit_breaker_high_risk"
-    elif stop_reason == "circuit_breaker":
-        # Fallback when circuit_breaker fired without specific rule_id metadata
-        primary_category = "circuit_breaker_high_risk"
-    elif cmd_risk and cmd_risk.get("highestRisk") == "danger":
-        for seg in cmd_risk.get("segments") or ():
-            if seg.get("classification") == "danger" and seg.get("reasonCode") in _GUARDRAIL_TEMPLATES:
-                primary_category = str(seg["reasonCode"])
-                break
-
-    friction_title = f"Task {safe_bid} {stage} friction: {title[:64]}"
-    uncertainties = [
-        "Draft generated from task gate metadata without LLM synthesis; review diffs and logs before updating AGENTS.md.",
-        "This preview does not modify the repository or update reviewed Matters.",
-    ]
-    return _build_draft_payload(
-        subject_kind="bounty",
-        subject_id=raw_bid,
-        title=title,
-        workspace_label=repo_disp,
-        friction_title=friction_title,
-        primary_category=primary_category,
-        citations=citations,
-        observed_facts=observed_facts,
-        command_risk=cmd_risk,
         uncertainties=uncertainties,
         repo_path=eff_repo_path,
     )

@@ -16,7 +16,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lens_data.bounty.leases import get_boot_id, get_proc_start_us  # noqa: E402
+from lens_data.process_utils import get_boot_id, get_proc_start_us  # noqa: E402
 from lens_data.live_emit import build_event_from_hook_payload, emit_pending_event  # noqa: E402
 from lens_data.live_inbox import (  # noqa: E402
     _prune_quarantine,
@@ -447,7 +447,7 @@ class TestLiveInbox(unittest.TestCase):
         import sqlite3
         from unittest import mock
 
-        from lens_data.bounty.leases import proc_matches_and_alive
+        from lens_data.process_utils import proc_matches_and_alive
         from lens_data.live_emit import _scrub
         from lens_data.observation import normalize_observation
         from lens_data.schema import scrub_sensitive_text, ts_to_iso
@@ -572,7 +572,7 @@ class TestLiveInbox(unittest.TestCase):
         self.assertEqual(err_bad, "invalid_process_start_identity")
 
         # 3. M5: Exact zero-tolerance start identity match when require_start_match=True
-        with mock.patch("lens_data.bounty.leases.get_proc_start_us", return_value=10_000_000):
+        with mock.patch("lens_data.process_utils.get_proc_start_us", return_value=10_000_000):
             self.assertTrue(proc_matches_and_alive(os.getpid(), 10_000_000, is_pid_alive_fn=lambda _p: True, require_start_match=True))
             self.assertFalse(proc_matches_and_alive(os.getpid(), 11_000_000, is_pid_alive_fn=lambda _p: True, require_start_match=True))
 

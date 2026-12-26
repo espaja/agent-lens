@@ -262,7 +262,7 @@ export function ConversationArchive(
   const [missing, setMissing] = useState(false);
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const legacy = Boolean(unsupported || props.mockState || props.worktreeFilter || props.bountyFilter);
+  const legacy = Boolean(unsupported || props.mockState);
   const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
   // Searching can show a match in the list without opening a conversation.
   // Read one matching page only, initially the first hit, then the focused row.

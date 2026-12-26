@@ -402,13 +402,6 @@
   padding-block: 16px;
   color: var(--quiet);
 }
-.bh-stage:has(.br-overview) :is(.bh-gallery, .bh-command-dock-inner) {
-  max-width: 1080px;
-}
-.bh-stage:has(.br-overview) .bh-command-dock {
-  margin-top: 16px;
-  padding-inline: 0;
-}
 @media (max-width: 900px) {
   .br-overview .br-row {
     grid-template-columns: 96px minmax(0, 1fr) 110px 60px;

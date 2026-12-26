@@ -36,7 +36,7 @@ import {
   type Session,
 } from "./ToolTrace";
 
-export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }: OverviewProps) {
+export function Overview({ mockState, onMatter, onSession }: OverviewProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const [feed, setFeed] = useState<Feed | null>(null);
@@ -176,7 +176,6 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
   const degradedSources = useMemo(() => {
     const out: string[] = [];
     const st = attention?.sourceStatus;
-    if (st?.bounty?.error) out.push(zh ? "任务账本" : "tasks");
     if (st?.activity?.error) out.push(zh ? "活动日志" : "activity");
     if (st?.liveInbox?.error) out.push(zh ? "实时观测队列" : "live inbox");
     return out;
@@ -318,9 +317,6 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
               matters={profiles}
               onMatter={onMatter}
               onSession={onSession}
-              onOpenTask={(bountyId, repoPath) =>
-                onOpenTask ? onOpenTask(bountyId, repoPath) : onTasks()
-              }
             />
           </div>
         </div>
@@ -499,13 +495,6 @@ export function Overview({ mockState, onMatter, onSession, onTasks, onOpenTask }
           </button>
         )}
       </section>
-      <div className="br-between br-section">
-        <h2>{zh ? "执行任务" : "Tasks"}</h2>
-        <button onClick={onTasks}>
-          {zh ? "打开任务页" : "All tasks"}
-          <ArrowRight size={14} />
-        </button>
-      </div>
       </div>
     </div>
   );

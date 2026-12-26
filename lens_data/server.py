@@ -21,41 +21,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .bounty.bundle import import_bounty_bundle, preflight_bounty_bundle
-from .bounty.engine import (
-    add_bounty_annotation,
-    archive_impossible_bounty,
-    cached_resolve_repo_root,
-    create_and_run_bounty,
-    create_dag_bounties,
-    dismiss_bounty_annotation,
-    doctor_preflight,
-    get_attention_inbox,
-    get_bounty_linkage,
-    get_dag_bounties_status,
-    get_multi_repo_attention_inbox,
-    inspect_bounty,
-    invalidate_bounty_read_caches,
-    list_bounties_payload,
-    list_bounty_annotations,
-    list_multi_repo_bounties_payload,
-    merge_bounty,
-    open_bounty_in_antigravity,
-    pause_bounty,
-    purge_bounty,
-    replay_bounty_or_dag,
-    request_targeted_fix,
-    resolve_attention_inbox_batch,
-    resume_bounty,
-    revert_bounty,
-    steer_bounty,
-    verify_bounty,
-)
-from .bounty.ledger import BountyLedger
-from .bounty.models import BountyError, compute_repo_hash, resolve_agent_lens_home, resolve_repo_root, sanitize_bounty_id
-from .bounty.policy import load_gate_policy
-from .bounty.visual import capture_visual_diff, resolve_artifact_file
 from .config_scanner import invalidate_config_scanner_cache, scan_global_baseline, scan_workspaces
+from .errors import LensApiError
+from .runtime_paths import resolve_agent_lens_home, resolve_repo_root
 from .schema import to_file_url
 from .session_store import SessionStore, cached_run_audit, invalidate_session_store_caches, is_valid_session_id
 from .settings import DEFAULT_SETTINGS, load_settings
@@ -64,8 +32,6 @@ from .skill_manager import SkillManager, invalidate_manage_inventory_cache
 _SERVER_CACHE_LOCK = threading.Lock()
 _STATIC_FILE_CACHE: Dict[str, Tuple[int, int, str, bytes]] = {}
 _RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[bytes]]]] = {}
-_POLICY_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], float, Dict[str, Any]]] = {}
-_POLICY_CACHE_TTL_SEC = 5.0
 _MAX_STATIC_CACHE_ENTRIES = 128
 
 DEFAULT_HOST = DEFAULT_SETTINGS["server"]["host"]
@@ -82,47 +48,6 @@ _SECRET_NAME_PATTERNS = (
 )
 _BLOCKED_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
 _BINARY_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".pb", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".tar", ".wasm"}
-
-
-def _server_stat_sig(paths: Sequence[str]) -> Tuple[Tuple[str, int, int], ...]:
-    out: List[Tuple[str, int, int]] = []
-    for p in paths:
-        try:
-            st = os.stat(p)
-            out.append((p, int(st.st_mtime_ns), int(st.st_size)))
-        except OSError:
-            out.append((p, 0, 0))
-    return tuple(out)
-
-
-def _cached_load_gate_policy(eff_repo: pathlib.Path) -> Dict[str, Any]:
-    repo_key = str(eff_repo)
-    rules_dir = eff_repo / ".harness" / "rules"
-    watched = [str(eff_repo / ".harness" / "manifest.json"), str(rules_dir)]
-    try:
-        if rules_dir.is_dir() and not rules_dir.is_symlink():
-            watched.extend(str(rf) for rf in sorted(rules_dir.iterdir(), key=lambda p: p.name) if rf.suffix.lower() in (".yml", ".yaml"))
-    except OSError:
-        watched = watched
-    sig = _server_stat_sig(watched)
-    now = time.monotonic()
-    with _SERVER_CACHE_LOCK:
-        hit = _POLICY_CACHE.get(repo_key)
-        if hit is not None and hit[0] == sig and (now - hit[1]) < _POLICY_CACHE_TTL_SEC:
-            return hit[2]
-    payload = load_gate_policy(eff_repo)
-    with _SERVER_CACHE_LOCK:
-        if len(_POLICY_CACHE) >= 32:
-            _POLICY_CACHE.clear()
-        _POLICY_CACHE[repo_key] = (sig, time.monotonic(), payload)
-    return payload
-
-
-def _invalidate_bounty_post_caches() -> None:
-    invalidate_bounty_read_caches()
-    invalidate_session_store_caches()
-    with _SERVER_CACHE_LOCK:
-        _POLICY_CACHE.clear()
 
 
 def _invalidate_manage_post_caches() -> None:
@@ -147,96 +72,6 @@ def _is_secret_path(path_obj: pathlib.Path) -> bool:
 
 def _repo_extra_paths(repo_path: Optional[pathlib.Path]) -> Optional[List[pathlib.Path]]:
     return [pathlib.Path(repo_path).expanduser()] if repo_path is not None else None
-
-
-def _norm_repo_key(path_str: str) -> str:
-    real = os.path.realpath(path_str)
-    return real.casefold() if os.name == "posix" and os.uname().sysname.lower() == "darwin" else real
-
-
-def _resolve_allowed_bounty_repos(
-    store: SessionStore,
-    default_repo: Optional[pathlib.Path],
-    *,
-    agent_lens_home: Optional[pathlib.Path] = None,
-) -> List[pathlib.Path]:
-    worktrees_real = os.path.realpath(str(resolve_agent_lens_home(agent_lens_home) / "worktrees"))
-    candidates: List[Tuple[pathlib.Path, bool]] = []
-    if default_repo is not None:
-        candidates.append((pathlib.Path(default_repo).expanduser(), True))
-    for ws in scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(default_repo)):
-        fp = str(ws.get("fullPath") or "").strip()
-        if fp:
-            candidates.append((pathlib.Path(fp).expanduser(), False))
-
-    allowed: List[pathlib.Path] = []
-    seen: set[str] = set()
-    for cand, is_default in candidates:
-        try:
-            if not cand.exists() or (not is_default and not (cand / ".git").exists()):
-                continue
-            resolved = cached_resolve_repo_root(cand)
-            resolved_real = os.path.realpath(str(resolved))
-        except (BountyError, OSError):
-            continue
-        if not is_default and _is_within_root(resolved_real, worktrees_real):
-            continue
-        key = _norm_repo_key(resolved_real)
-        if key not in seen:
-            seen.add(key)
-            allowed.append(resolved)
-    return allowed
-
-
-def _match_allowed_repo(raw_repo: str, allowed_repos: Sequence[pathlib.Path]) -> pathlib.Path:
-    cleaned = str(raw_repo or "").strip()
-    if cleaned:
-        req_key = _norm_repo_key(os.path.expanduser(cleaned))
-        for allowed in allowed_repos:
-            if _norm_repo_key(str(allowed)) == req_key:
-                return allowed
-    raise BountyError("repo_not_allowed", "Requested repo path is outside discovered local git repositories.", status_code=403)
-
-
-def _resolve_bounty_target_repo(
-    store: SessionStore,
-    default_repo: Optional[pathlib.Path],
-    bounty_id: str,
-    *,
-    raw_repo: str = "",
-    agent_lens_home: Optional[pathlib.Path] = None,
-) -> pathlib.Path:
-    allowed = _resolve_allowed_bounty_repos(store, default_repo, agent_lens_home=agent_lens_home)
-    req_repo = str(raw_repo or "").strip()
-    if req_repo and req_repo.lower() != "all":
-        return _match_allowed_repo(req_repo, allowed)
-    try:
-        default_eff: Optional[pathlib.Path] = cached_resolve_repo_root(default_repo)
-    except BountyError:
-        default_eff = allowed[0] if allowed else None
-
-    ordered = ([default_eff] if default_eff is not None else []) + [
-        rp for rp in allowed if default_eff is None or _norm_repo_key(str(rp)) != _norm_repo_key(str(default_eff))
-    ]
-    if ordered and bounty_id:
-        hash_to_repo: Dict[str, pathlib.Path] = {}
-        ordered_hashes: List[str] = []
-        for rp in ordered:
-            rh = compute_repo_hash(rp)
-            if rh not in hash_to_repo:
-                hash_to_repo[rh] = rp
-                ordered_hashes.append(rh)
-        found_all = BountyLedger(resolve_agent_lens_home(agent_lens_home)).find_bounty_repo_hashes(bounty_id, ordered_hashes)
-        if len(found_all) > 1:
-            raise BountyError(
-                "ambiguous_bounty_id",
-                f"Bounty '{bounty_id}' exists in multiple repositories; specify repoPath or repoId.",
-                status_code=409,
-                extra={"bountyId": bounty_id, "matchingRepos": [str(hash_to_repo[rh]) for rh in found_all if rh in hash_to_repo]},
-            )
-        if len(found_all) == 1 and found_all[0] in hash_to_repo:
-            return hash_to_repo[found_all[0]]
-    return default_eff if default_eff is not None else cached_resolve_repo_root(default_repo)
 
 
 def _allowed_preview_roots(
@@ -352,53 +187,15 @@ _STRICT_OPTION2_EXACT_PATHS = frozenset({
     "/api/bridge/capabilities",
     "/api/bridge/snapshot",
     "/api/bridge/focus",
-    "/api/bounties/inbox/batch",
     "/api/usage",
     "/api/usage/day",
     "/api/usage/summary",
     "/api/usage/pricing",
 })
 
-_SENSITIVE_BOUNTY_POST_EXACT_PATHS = frozenset({
-    "/api/bounties",
-    "/api/bounties/dag",
-    "/api/bounties/bundle/import",
-})
-
-_SENSITIVE_BOUNTY_SUFFIXES = (
-    "/inspect",
-    "/resume",
-    "/merge",
-    "/purge",
-    "/pause",
-    "/revert",
-    "/request-fix",
-    "/impossible",
-    "/verify",
-    "/replay",
-    "/visual-diff",
-    "/dismiss",
-    "/open",
-)
-
 
 def _is_strict_option2_path(path: str) -> bool:
-    return path in _STRICT_OPTION2_EXACT_PATHS or (path.startswith("/api/bounties/") and path.endswith("/steer"))
-
-
-def _is_sensitive_bounty_path(path: str, verb: str = "") -> bool:
-    if path == "/api/bounties/inbox":
-        return True
-    if path == "/api/bounties/bundle/preflight":
-        return False
-    v = verb.upper()
-    if v == "POST" and (path == "/api/bounties" or path.startswith("/api/bounties/")):
-        return True
-    if path in _SENSITIVE_BOUNTY_POST_EXACT_PATHS:
-        return v in ("POST", "OPTIONS")
-    if path.startswith("/api/bounties/") and path.endswith("/annotations"):
-        return v in ("POST", "OPTIONS")
-    return path.startswith("/api/bounties/") and any(path.endswith(sfx) for sfx in _SENSITIVE_BOUNTY_SUFFIXES)
+    return path in _STRICT_OPTION2_EXACT_PATHS
 
 
 def _is_sensitive_matter_path(path: str, verb: str = "") -> bool:
@@ -410,7 +207,6 @@ def _is_sensitive_matter_path(path: str, verb: str = "") -> bool:
 def _uses_no_cors_strict_policy(path: str, verb: str = "") -> bool:
     return (
         _is_strict_option2_path(path)
-        or _is_sensitive_bounty_path(path, verb=verb)
         or _is_sensitive_matter_path(path, verb=verb)
     )
 
@@ -508,7 +304,7 @@ def _strict_bool(payload: Dict[str, Any], key: str, default: bool) -> bool:
         return default
     val = payload[key]
     if not isinstance(val, bool):
-        raise BountyError(
+        raise LensApiError(
             "invalid_boolean_field",
             f"Field '{key}' must be a JSON boolean (true or false).",
             status_code=400,
@@ -526,7 +322,7 @@ def _json_response(status: int, payload: Dict[str, Any], origin: str = "") -> Tu
     return _json_bytes_response(status, body, origin=origin)
 
 
-def _bounty_error_response(exc: BountyError, origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
+def _api_error_response(exc: LensApiError, origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
     return _json_response(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra}, origin=origin)
 
 
@@ -609,309 +405,6 @@ def _sub_id(path: str, prefix: str, suffix: str = "") -> str:
     return unquote(body).strip("/")
 
 
-def _handle_bounty_post(
-    path: str, payload: Dict[str, Any], query: Dict[str, List[str]], store: SessionStore,
-    repo_path: Optional[pathlib.Path], agent_lens_home: Optional[pathlib.Path], origin: str,
-) -> Tuple[int, Dict[str, str], bytes]:
-    is_mutating = not (path.endswith("/open") or path == "/api/bounties/bundle/preflight")
-    raw_post_repo = str(payload.get("repoPath") or _q1(query, "repo") or "").strip()
-
-    def _collection_repo() -> pathlib.Path:
-        if raw_post_repo:
-            if raw_post_repo.lower() == "all":
-                raise BountyError("repo_not_allowed", "A specific discovered git repository is required; 'all' is not a valid target repository.", status_code=403)
-            return _match_allowed_repo(raw_post_repo, _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home))
-        return cached_resolve_repo_root(repo_path)
-
-    def _item_repo(bid: str) -> pathlib.Path:
-        return _resolve_bounty_target_repo(store, repo_path, bid, raw_repo=raw_post_repo, agent_lens_home=agent_lens_home)
-
-    def _bundle_default_repo(allowed: Sequence[pathlib.Path]) -> Optional[pathlib.Path]:
-        raw = str(payload.get("defaultRepo") or raw_post_repo or "").strip()
-        if raw.lower() == "all":
-            raw = ""
-        return _match_allowed_repo(raw, allowed) if raw else (cached_resolve_repo_root(repo_path) if repo_path is not None else None)
-
-    try:
-        if path == "/api/bounties":
-            raw_inv = payload.get("hardInvariants")
-            inv_list = [ln.strip() for ln in raw_inv.splitlines() if ln.strip()] if isinstance(raw_inv, str) else (_str_list(raw_inv) or [])
-            launch_mode = _opt_str(payload.get("launchMode")) or "background"
-            run_sync = _strict_bool(payload, "sync", False)
-            auto_merge = _strict_bool(payload, "autoMerge", False)
-            res = create_and_run_bounty(
-                _collection_repo(),
-                mode=str(payload.get("mode") or ""), objective=str(payload.get("objective") or ""),
-                hard_invariants=inv_list, bounty_id=_opt_str(payload.get("id")),
-                max_strikes=payload.get("maxStrikes", 2), oracle_cmd=_opt_str(payload.get("oracleCmd")),
-                protected_paths=_str_list(payload.get("protectedPaths")),
-                idle_timeout_sec=payload.get("idleTimeoutSec"), max_timeout_sec=payload.get("maxTimeoutSec"),
-                execution_backend=_opt_str(payload.get("executionBackend")) or "auto",
-                execution_policy=_opt_str(payload.get("executionPolicy")) or "turbo",
-                launch_mode=launch_mode, parent_id=str(payload.get("parentId") or ""),
-                dag_id=str(payload.get("dagId") or ""), depends_on=_str_list(payload.get("dependsOn")),
-                dependency_policy=str(payload.get("dependencyPolicy") or "merged"),
-                auto_merge=auto_merge,
-                allowed_sensitive_paths=_str_list(payload.get("allowedSensitivePaths")),
-                isolation_mode=str(payload.get("isolationMode") or "best_effort"),
-                matter_code=payload["matterCode"] if "matterCode" in payload else payload.get("matter_code"),
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.OK if (run_sync or launch_mode == "open_app") else HTTPStatus.ACCEPTED, res)
-
-        if path == "/api/bounties/bundle/preflight":
-            allowed = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
-            report = preflight_bounty_bundle(
-                str(payload.get("content") or ""), default_repo=_bundle_default_repo(allowed),
-                allowed_repos=allowed, agent_lens_home=agent_lens_home, format_hint=str(payload.get("format") or "auto"),
-            )
-            return _json_response(HTTPStatus.OK, report, origin=origin)
-
-        if path == "/api/bounties/bundle/import":
-            allowed = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
-            raw_pre = payload.get("preAuthorizedPaths")
-            pre_map = {str(k).strip(): _str_list(v) or [] for k, v in raw_pre.items() if str(k).strip() and isinstance(v, list)} if isinstance(raw_pre, dict) else None
-            run_sync = _strict_bool(payload, "sync", False)
-            apply_suggested_chain = _strict_bool(payload, "applySuggestedChain", False)
-            defer_protected = _strict_bool(payload, "deferProtected", False)
-            paused_only = _strict_bool(payload, "pausedOnly", False)
-            dry_run = _strict_bool(payload, "dryRun", False)
-            res = import_bounty_bundle(
-                str(payload.get("content") or ""), default_repo=_bundle_default_repo(allowed),
-                allowed_repos=allowed, agent_lens_home=agent_lens_home, format_hint=str(payload.get("format") or "auto"),
-                selected_ids=_str_list(payload.get("selectedIds")), deferred_ids=_str_list(payload.get("deferredIds")),
-                pre_authorized_paths=pre_map, apply_suggested_chain=apply_suggested_chain,
-                defer_protected=defer_protected, paused_only=paused_only,
-                dry_run=dry_run, run_sync=run_sync,
-            )
-            return _json_response_no_cors(HTTPStatus.OK if (run_sync or res.get("dryRun")) else HTTPStatus.ACCEPTED, res)
-
-        if path == "/api/bounties/dag":
-            run_sync = _strict_bool(payload, "sync", False)
-            res = create_dag_bounties(
-                _collection_repo(), dag_id=_opt_str(payload.get("dagId")),
-                nodes=payload.get("nodes") if isinstance(payload.get("nodes"), list) else [],
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
-
-        if path.startswith("/api/bounties/dag/") and path.endswith("/replay"):
-            force_reverify = _strict_bool(payload, "forceReverify", False)
-            run_sync = _strict_bool(payload, "sync", False)
-            res = replay_bounty_or_dag(
-                _collection_repo(), idempotency_key=str(payload.get("idempotencyKey") or ""),
-                dag_id=_sub_id(path, "/api/bounties/dag/", "/replay"),
-                force_reverify=force_reverify,
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.OK, res)
-
-        if path == "/api/bounties/inbox/batch":
-            risk_ack_flag = _strict_bool(payload, "riskAcknowledge", False)
-            persist_ack_flag = _strict_bool(payload, "persistRiskAck", False)
-            sync_flag = _strict_bool(payload, "sync", False)
-            action_str = str(payload.get("action") or "").strip().lower()
-            raw_items = payload.get("items")
-            structured_items = [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
-            ids_list = _str_list(payload.get("bountyIds")) or []
-            if action_str != "dismiss" and not structured_items:
-                raise BountyError(
-                    "reviewed_state_required",
-                    "Consequential batch actions require structured items with repoId/repoPath, bountyId, attentionId, expectedRevision, and expectedStatus.",
-                    status_code=400,
-                )
-            kw = dict(
-                action=str(payload.get("action") or ""),
-                steering_note=str(payload.get("steeringNote") or ""),
-                risk_acknowledge=risk_ack_flag,
-                persist_risk_ack=persist_ack_flag,
-                require_reviewed_state=True,
-                run_sync=sync_flag,
-                agent_lens_home=agent_lens_home,
-            )
-            allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
-            repo_by_hash = {compute_repo_hash(rp): rp for rp in allowed_repos}
-
-            if structured_items:
-                grouped_items: Dict[pathlib.Path, List[Dict[str, Any]]] = {}
-                for it in structured_items:
-                    bid = str(it.get("bountyId") or it.get("id") or "").strip()
-                    if not bid:
-                        raise BountyError("missing_bounty_id", "Each batch item must include bountyId.", status_code=400)
-                    it_repo_path = str(it.get("repoPath") or "").strip()
-                    it_repo_id = str(it.get("repoId") or "").strip()
-                    if it_repo_path:
-                        target_rp = _match_allowed_repo(it_repo_path, allowed_repos)
-                    elif it_repo_id:
-                        if it_repo_id not in repo_by_hash:
-                            raise BountyError("repo_not_allowed", f"Unknown repoId '{it_repo_id}'.", status_code=403)
-                        target_rp = repo_by_hash[it_repo_id]
-                    elif raw_post_repo and raw_post_repo.lower() != "all":
-                        target_rp = _collection_repo()
-                    else:
-                        target_rp = _item_repo(bid)
-                    grouped_items.setdefault(target_rp, []).append(it)
-                if len(grouped_items) == 1:
-                    only_rp, gitems = next(iter(grouped_items.items()))
-                    return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(only_rp, items=gitems, **kw))
-                combined = [
-                    res_it
-                    for rp, gitems in grouped_items.items()
-                    for res_it in (resolve_attention_inbox_batch(rp, items=gitems, **kw).get("results") or [])
-                ]
-                succeeded = sum(1 for item in combined if item.get("ok"))
-                return _json_response_no_cors(
-                    HTTPStatus.OK,
-                    {
-                        "ok": succeeded == len(combined), "action": kw["action"], "total": len(combined),
-                        "succeeded": succeeded, "failed": len(combined) - succeeded, "results": combined,
-                    },
-                )
-
-            if raw_post_repo and raw_post_repo.lower() != "all":
-                return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(_collection_repo(), bounty_ids=ids_list, **kw))
-            grouped: Dict[pathlib.Path, List[str]] = {}
-            for bid in ids_list:
-                grouped.setdefault(_item_repo(bid), []).append(bid)
-            if len(grouped) <= 1:
-                only_repo = next(iter(grouped), cached_resolve_repo_root(repo_path))
-                return _json_response_no_cors(HTTPStatus.OK, resolve_attention_inbox_batch(only_repo, bounty_ids=ids_list, **kw))
-            combined = [it for rp, gids in grouped.items() for it in (resolve_attention_inbox_batch(rp, bounty_ids=gids, **kw).get("results") or [])]
-            succeeded = sum(1 for item in combined if item.get("ok"))
-            return _json_response_no_cors(HTTPStatus.OK, {
-                "ok": succeeded == len(combined), "action": kw["action"], "total": len(combined),
-                "succeeded": succeeded, "failed": len(combined) - succeeded, "results": combined,
-            })
-
-        if "/annotations/" in path and path.endswith("/dismiss"):
-            raw_id_part, ann_part = path[len("/api/bounties/") : -len("/dismiss")].split("/annotations/", 1)
-            bid = unquote(raw_id_part).strip("/")
-            return _json_response_no_cors(HTTPStatus.OK, dismiss_bounty_annotation(_item_repo(bid), bid, unquote(ann_part).strip("/"), agent_lens_home=agent_lens_home))
-
-        simple_ops = {
-            "/verify": verify_bounty, "/merge": merge_bounty, "/purge": purge_bounty,
-            "/revert": revert_bounty, "/visual-diff": capture_visual_diff,
-        }
-        for suffix, fn in simple_ops.items():
-            if path.endswith(suffix):
-                bid = _sub_id(path, "/api/bounties/", suffix)
-                res_simple = fn(_item_repo(bid), bid, agent_lens_home=agent_lens_home)
-                if _uses_no_cors_strict_policy(path, verb="POST"):
-                    return _json_response_no_cors(HTTPStatus.OK, res_simple)
-                return _json_response(HTTPStatus.OK, res_simple, origin=origin)
-
-        if path.endswith("/resume"):
-            if "riskAck" in payload and payload.get("riskAck") is not None:
-                raise BountyError(
-                    "raw_risk_ack_forbidden",
-                    "Raw riskAck overrides are not accepted on /resume; acknowledge a reviewed incident via POST /api/bounties/inbox/batch.",
-                    status_code=400,
-                )
-            bid = _sub_id(path, "/api/bounties/", "/resume")
-            run_sync = _strict_bool(payload, "sync", False)
-            include_open_annotations = _strict_bool(payload, "includeOpenAnnotations", True)
-            res = resume_bounty(
-                _item_repo(bid), bid, execution_backend=_opt_str(payload.get("executionBackend")) or "auto",
-                additional_strikes=payload.get("additionalStrikes"), idle_timeout_sec=payload.get("idleTimeoutSec"),
-                max_timeout_sec=payload.get("maxTimeoutSec"), steering_note=str(payload.get("steeringNote") or ""),
-                include_open_annotations=include_open_annotations,
-                annotation_ids=_str_list(payload.get("annotationIds")),
-                risk_ack=None,
-                isolation_mode=_opt_str(payload.get("isolationMode")),
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-                expected_revision=_opt_str(payload.get("expectedRevision") or payload.get("revision")),
-            )
-            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
-
-        if path.endswith("/pause"):
-            bid = _sub_id(path, "/api/bounties/", "/pause")
-            return _json_response_no_cors(HTTPStatus.OK, pause_bounty(_item_repo(bid), bid, reason=str(payload.get("reason") or "Paused by user"), agent_lens_home=agent_lens_home))
-
-        if path.endswith("/steer"):
-            if "riskAck" in payload and payload.get("riskAck") is not None:
-                raise BountyError(
-                    "raw_risk_ack_forbidden",
-                    "Raw riskAck overrides are not accepted on /steer; acknowledge a reviewed incident via POST /api/bounties/inbox/batch.",
-                    status_code=400,
-                )
-            bid = _sub_id(path, "/api/bounties/", "/steer")
-            run_sync = _strict_bool(payload, "sync", False)
-            auto_resume = _strict_bool(payload, "autoResume", True)
-            interrupt_if_running = _strict_bool(payload, "interruptIfRunning", False)
-            raw_cp_id = payload.get("expectedCheckpointId")
-            exp_cp_id: Optional[int] = None
-            if raw_cp_id is not None:
-                if isinstance(raw_cp_id, bool) or not isinstance(raw_cp_id, int) or raw_cp_id < 1:
-                    raise BountyError("invalid_checkpoint_id", "expectedCheckpointId must be a positive integer.", status_code=400)
-                exp_cp_id = raw_cp_id
-            res = steer_bounty(
-                _item_repo(bid), bid, steering_note=str(payload.get("steeringNote") or ""),
-                auto_resume=auto_resume, interrupt_if_running=interrupt_if_running,
-                execution_backend=str(payload.get("executionBackend") or "auto"),
-                annotation_ids=_str_list(payload.get("annotationIds")),
-                risk_ack=None,
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-                expected_checkpoint_id=exp_cp_id,
-                expected_revision=_opt_str(payload.get("expectedRevision") or payload.get("revision")),
-            )
-            return _json_response_no_cors(HTTPStatus.OK if (run_sync or not auto_resume) else HTTPStatus.ACCEPTED, res)
-
-        if path.endswith("/request-fix"):
-            bid = _sub_id(path, "/api/bounties/", "/request-fix")
-            run_sync = _strict_bool(payload, "sync", False)
-            res = request_targeted_fix(
-                _item_repo(bid), bid, steering_note=str(payload.get("steeringNote") or ""),
-                annotation_ids=_str_list(payload.get("annotationIds")),
-                execution_backend=str(payload.get("executionBackend") or "auto"),
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.OK if run_sync else HTTPStatus.ACCEPTED, res)
-
-        if path.endswith("/replay"):
-            bid = _sub_id(path, "/api/bounties/", "/replay")
-            force_reverify = _strict_bool(payload, "forceReverify", False)
-            run_sync = _strict_bool(payload, "sync", False)
-            res = replay_bounty_or_dag(
-                _item_repo(bid), idempotency_key=str(payload.get("idempotencyKey") or ""),
-                bounty_id=bid, force_reverify=force_reverify,
-                run_sync=run_sync, agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.OK, res)
-
-        if path.endswith("/annotations"):
-            bid = _sub_id(path, "/api/bounties/", "/annotations")
-            raw_line = payload.get("lineNumber")
-            if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
-                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_line_number", "message": "lineNumber must be an integer >= 1."})
-            res = add_bounty_annotation(
-                _item_repo(bid), bid, file_path=str(payload.get("filePath") or ""), line_number=raw_line,
-                side=str(payload.get("side") or "new"), comment=str(payload.get("comment") or ""),
-                hunk_header=str(payload.get("hunkHeader") or ""), code_anchor=str(payload.get("codeAnchor") or ""),
-                author=str(payload.get("author") or "human"), agent_lens_home=agent_lens_home,
-            )
-            return _json_response_no_cors(HTTPStatus.CREATED, res)
-
-        if path.endswith("/open"):
-            bid = _sub_id(path, "/api/bounties/", "/open")
-            res = open_bounty_in_antigravity(_item_repo(bid), bid, app_name=_opt_str(payload.get("appName")) or "Antigravity", agent_lens_home=agent_lens_home)
-            return _json_response_no_cors(HTTPStatus.OK, res)
-
-        if path.endswith("/impossible"):
-            bid = _sub_id(path, "/api/bounties/", "/impossible")
-            cleanup_worktree = _strict_bool(payload, "cleanupWorktree", True)
-            res = archive_impossible_bounty(_item_repo(bid), bid, cleanup_worktree=cleanup_worktree, agent_lens_home=agent_lens_home)
-            return _json_response_no_cors(HTTPStatus.OK, res)
-
-        return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"})
-    except BountyError as exc:
-        if _uses_no_cors_strict_policy(path, verb="POST"):
-            return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
-        return _bounty_error_response(exc, origin=origin)
-    finally:
-        if is_mutating:
-            _invalidate_bounty_post_caches()
-
-
 def _handle_manage_post(
     path: str, payload: Dict[str, Any], store: SessionStore,
     skill_manager: Optional[SkillManager], repo_path: Optional[pathlib.Path], origin: str,
@@ -972,97 +465,6 @@ def _handle_manage_post(
     return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
 
 
-def _handle_bounty_get(
-    path: str, query: Dict[str, List[str]], store: SessionStore, repo_path: Optional[pathlib.Path],
-    mock_only: bool, req_mock_state: str, agent_lens_home: Optional[pathlib.Path], origin: str,
-) -> Optional[Tuple[int, Dict[str, str], bytes]]:
-    req_repo = _q1(query, "repo").strip()
-    repo_display = str(repo_path) if repo_path is not None else "/mock/repo"
-
-    def _repo_or_default(allow_none: bool = False) -> Optional[pathlib.Path]:
-        if req_repo and req_repo.lower() != "all":
-            return _match_allowed_repo(req_repo, _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home))
-        return repo_path if allow_none else cached_resolve_repo_root(repo_path)
-
-    def _item_repo(bid: str) -> pathlib.Path:
-        return _resolve_bounty_target_repo(store, repo_path, bid, raw_repo=req_repo, agent_lens_home=agent_lens_home)
-
-    try:
-        if path == "/api/bounties/policy":
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_gate_policy_payload
-                return _json_response(HTTPStatus.OK, get_mock_gate_policy_payload(repo_path=repo_display), origin=origin)
-            return _json_response(HTTPStatus.OK, _cached_load_gate_policy(_repo_or_default()), origin=origin)  # type: ignore[arg-type]
-
-        if path == "/api/bounties/preflight":
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_preflight_payload
-                return _json_response(HTTPStatus.OK, get_mock_preflight_payload(repo_path=repo_display), origin=origin)
-            return _json_response(HTTPStatus.OK, doctor_preflight(_repo_or_default(allow_none=True), agent_lens_home=agent_lens_home), origin=origin)
-
-        if path == "/api/bounties/inbox":
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_inbox_payload
-                return _json_response_no_cors(HTTPStatus.OK, get_mock_inbox_payload(req_mock_state or "ready_race"))
-            if req_repo.lower() == "all":
-                return _json_response_no_cors(HTTPStatus.OK, get_multi_repo_attention_inbox(_resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home), agent_lens_home=agent_lens_home))
-            return _json_response_no_cors(HTTPStatus.OK, get_attention_inbox(_repo_or_default(), agent_lens_home=agent_lens_home))  # type: ignore[arg-type]
-
-        if path.startswith("/api/bounties/dag/"):
-            dag_id = _sub_id(path, "/api/bounties/dag/")
-            if mock_only:
-                return _json_response(HTTPStatus.OK, {"ok": True, "dagId": dag_id, "topologicalOrder": [], "nodes": [], "edges": []}, origin=origin)
-            return _json_response(HTTPStatus.OK, get_dag_bounties_status(_repo_or_default(), dag_id, agent_lens_home=agent_lens_home), origin=origin)  # type: ignore[arg-type]
-
-        if path == "/api/bounties":
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_bounties_payload
-                return _json_response(HTTPStatus.OK, get_mock_bounties_payload(req_mock_state or "ready_race", repo_path=repo_display, scope="all" if req_repo.lower() == "all" else "repo"), origin=origin)
-            allowed = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
-            if req_repo.lower() == "all":
-                return _json_response(HTTPStatus.OK, list_multi_repo_bounties_payload(allowed, default_repo=repo_path, agent_lens_home=agent_lens_home), origin=origin)
-            target = _match_allowed_repo(req_repo, allowed) if req_repo else cached_resolve_repo_root(repo_path)
-            return _json_response(HTTPStatus.OK, list_bounties_payload(target, agent_lens_home=agent_lens_home, allowed_repos=allowed), origin=origin)
-
-        if path.startswith("/api/bounties/") and "/artifacts/" in path[len("/api/bounties/") :]:
-            raw_id_part, rel_part = path[len("/api/bounties/") :].split("/artifacts/", 1)
-            bid, rel = unquote(raw_id_part).strip("/"), unquote(rel_part).lstrip("/")
-            sanitize_bounty_id(bid)
-            if mock_only:
-                bad = not rel or "\x00" in rel or "\\" in rel or rel.startswith("/") or ".." in rel.split("/") or not rel.endswith(".png")
-                return _json_response(HTTPStatus.BAD_REQUEST if bad else HTTPStatus.NOT_FOUND, {"ok": False, "error": "invalid_artifact_path" if bad else "artifact_not_found"}, origin=origin)
-            try:
-                data = resolve_artifact_file(_item_repo(bid), bid, rel, agent_lens_home=agent_lens_home).read_bytes()
-            except OSError:
-                return _json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "artifact_read_failed"}, origin=origin)
-            return int(HTTPStatus.OK), {**_cors_headers(origin), "Content-Type": "image/png", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Content-Length": str(len(data))}, data
-
-        if path.startswith("/api/bounties/") and path.endswith("/linkage"):
-            bid = _sub_id(path, "/api/bounties/", "/linkage")
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_linkage_payload
-                return _json_response(HTTPStatus.OK, get_mock_linkage_payload(bid), origin=origin)
-            return _json_response(HTTPStatus.OK, get_bounty_linkage(_item_repo(bid), bid, agent_lens_home=agent_lens_home), origin=origin)
-
-        if path.startswith("/api/bounties/") and path.endswith("/annotations"):
-            bid = _sub_id(path, "/api/bounties/", "/annotations")
-            if mock_only:
-                return _json_response(HTTPStatus.OK, {"ok": True, "bountyId": bid, "annotations": []}, origin=origin)
-            return _json_response(HTTPStatus.OK, list_bounty_annotations(_item_repo(bid), bid, agent_lens_home=agent_lens_home), origin=origin)
-
-        if path.startswith("/api/bounties/") and path.endswith("/inspect"):
-            bid = _sub_id(path, "/api/bounties/", "/inspect")
-            if mock_only:
-                from .bounty.mock_fixtures import get_mock_inspect_payload
-                return _json_response_no_cors(HTTPStatus.OK, get_mock_inspect_payload(bid, req_mock_state or None))
-            return _json_response_no_cors(HTTPStatus.OK, inspect_bounty(_item_repo(bid), bid, agent_lens_home=agent_lens_home))
-    except BountyError as exc:
-        if _uses_no_cors_strict_policy(path, verb="GET"):
-            return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
-        return _bounty_error_response(exc, origin=origin)
-    return None
-
-
 def dispatch_request(
     method: str, raw_path: str, store: SessionStore,
     static_dir: Optional[pathlib.Path] = None, origin: str = "", host: str = "",
@@ -1080,9 +482,8 @@ def dispatch_request(
     parsed = urlparse(raw_path)
     path, query = parsed.path, parse_qs(parsed.query)
     is_strict_opt2 = _is_strict_option2_path(path)
-    is_sensitive_bounty = _is_sensitive_bounty_path(path, verb=verb)
     is_sensitive_matter = _is_sensitive_matter_path(path, verb=verb)
-    is_no_cors_route = is_strict_opt2 or is_sensitive_bounty or is_sensitive_matter
+    is_no_cors_route = is_strict_opt2 or is_sensitive_matter
 
     if verb == "OPTIONS":
         if is_no_cors_route:
@@ -1091,10 +492,7 @@ def dispatch_request(
             return int(HTTPStatus.NO_CONTENT), {"Vary": "Origin", "Content-Length": "0"}, b""
         return int(HTTPStatus.NO_CONTENT), {**_cors_headers(origin), "Content-Length": "0"}, b""
 
-    if is_strict_opt2 or is_sensitive_matter or (
-        is_sensitive_bounty
-        and (bool(host) or bool(origin) or bool(sec_fetch_site) or bool(expected_local_token))
-    ):
+    if is_strict_opt2 or is_sensitive_matter:
         if not _is_strict_same_local_origin(
             host,
             origin,
@@ -1128,24 +526,10 @@ def dispatch_request(
                 return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"})
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"}, origin=origin)
 
-        if mock_only and path == "/api/bounties/bundle/preflight":
-            try:
-                repo_disp = str(repo_path) if repo_path is not None else "/mock/repo"
-                raw_def = str(payload.get("defaultRepo") or payload.get("repoPath") or _q1(query, "repo") or "").strip()
-                if raw_def.lower() == "all":
-                    raw_def = ""
-                report = preflight_bounty_bundle(
-                    str(payload.get("content") or ""), default_repo=raw_def or repo_disp,
-                    format_hint=str(payload.get("format") or "auto"),
-                    mock_repos=[{"repoPath": repo_disp, "repoName": pathlib.Path(repo_disp).name or "agent-lens"}, {"repoPath": "/mock/api-service", "repoName": "api-service"}],
-                )
-                return _json_response(HTTPStatus.OK, report, origin=origin)
-            except BountyError as exc:
-                return _bounty_error_response(exc, origin=origin)
         if mock_only and path == "/api/matters/import":
             try:
                 dry_run_mock = _strict_bool(payload, "dryRun", False)
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message})
             if dry_run_mock:
                 from .matter_ledger.sync import import_legacy_text
@@ -1200,7 +584,7 @@ def dispatch_request(
             try:
                 confirmed_flag = _strict_bool(payload, "confirmed", False)
                 dry_run_flag = _strict_bool(payload, "dryRun", True) if path == "/api/observer/install" else False
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message})
             if path == "/api/observer/install":
                 st, res_obj = plan_or_apply_observer_install(
@@ -1236,8 +620,6 @@ def dispatch_request(
             from .matter_ledger.http_api import handle_matters_post_api
             st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
             return _json_response_no_cors(st, res_obj)
-        if path == "/api/bounties" or path.startswith("/api/bounties/"):
-            return _handle_bounty_post(path, payload, query, store, repo_path, agent_lens_home, origin)
         return _handle_manage_post(path, payload, store, skill_manager, repo_path, origin)
 
     if verb != "GET":
@@ -1319,7 +701,7 @@ def dispatch_request(
 
     if path == "/api/conversations":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_conversations_payload
+            from .mock_fixtures import get_mock_conversations_payload
             result = get_mock_conversations_payload(
                 query=_q1(query, "q"),
                 app=_q1(query, "app"),
@@ -1339,11 +721,11 @@ def dispatch_request(
         inc_resolved = _q1(query, "includeResolved", "1").strip().lower() not in ("0", "false", "no")
         if path == "/api/matters":
             if mock_only:
-                from .bounty.mock_fixtures import get_mock_matters_payload
+                from .mock_fixtures import get_mock_matters_payload
                 try:
                     return _json_response(HTTPStatus.OK, get_mock_matters_payload(req_mock_state or None, include_resolved=inc_resolved), origin=origin)
-                except BountyError as exc:
-                    return _bounty_error_response(exc, origin=origin)
+                except LensApiError as exc:
+                    return _api_error_response(exc, origin=origin)
             from .matter_ledger.http_api import list_matters_api_payload
             return _json_response(HTTPStatus.OK, list_matters_api_payload(home_dir=store.home_dir, include_resolved=inc_resolved), origin=origin)
         if path == "/api/matters/playbooks":
@@ -1364,31 +746,26 @@ def dispatch_request(
             q_str = _q1(query, "q").strip()
             code_str = _q1(query, "code").strip() or None
             if mock_only:
-                from .bounty.mock_fixtures import get_mock_matters_discover_payload
+                from .mock_fixtures import get_mock_matters_discover_payload
                 try:
                     return _json_response(HTTPStatus.OK, get_mock_matters_discover_payload(q_str, req_mock_state or None), origin=origin)
-                except BountyError as exc:
-                    return _bounty_error_response(exc, origin=origin)
+                except LensApiError as exc:
+                    return _api_error_response(exc, origin=origin)
             from .matter_ledger.http_api import discover_matters_api_payload
             return _json_response(HTTPStatus.OK, discover_matters_api_payload(q_str, matter_code=code_str, home_dir=store.home_dir), origin=origin)
         code_seg = _sub_id(path, "/api/matters/")
         if not code_seg or "/" in code_seg:
             return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_matter_detail_payload
+            from .mock_fixtures import get_mock_matter_detail_payload
             try:
                 st_m, body_m = get_mock_matter_detail_payload(code_seg, req_mock_state or None)
                 return _json_response(st_m, body_m, origin=origin)
-            except BountyError as exc:
-                return _bounty_error_response(exc, origin=origin)
+            except LensApiError as exc:
+                return _api_error_response(exc, origin=origin)
         from .matter_ledger.http_api import get_matter_detail_api_payload
         st_d, body_d = get_matter_detail_api_payload(code_seg, home_dir=store.home_dir)
         return _json_response(st_d, body_d, origin=origin)
-
-    if path == "/api/bounties" or path.startswith("/api/bounties/"):
-        bounty_resp = _handle_bounty_get(path, query, store, repo_path, mock_only, req_mock_state, agent_lens_home, origin)
-        if bounty_resp is not None:
-            return bounty_resp
 
     if path == "/api/activity/preview" and not mock_only:
         from .activity import recent_exchange
@@ -1400,7 +777,7 @@ def dispatch_request(
 
     if path == "/api/usage":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_usage_payload
+            from .mock_fixtures import get_mock_usage_payload
             try:
                 return _json_response_no_cors(
                     HTTPStatus.OK,
@@ -1410,7 +787,7 @@ def dispatch_request(
                         agent=_q1(query, "agent"),
                     ),
                 )
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .usage_stats import get_usage_dashboard
         return _json_response_no_cors(
@@ -1434,13 +811,13 @@ def dispatch_request(
         start_d = _q1(query, "date") or _q1(query, "start")
         end_d = _q1(query, "endDate") or _q1(query, "end")
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_usage_day_payload
+            from .mock_fixtures import get_mock_usage_day_payload
             try:
                 return _json_response_no_cors(
                     HTTPStatus.OK,
                     get_mock_usage_day_payload(start_d or "2026-12-25", end_d, req_mock_state or "ready_race"),
                 )
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .usage_stats import get_usage_day_drilldown
         res_day = get_usage_day_drilldown(
@@ -1456,13 +833,13 @@ def dispatch_request(
 
     if path == "/api/usage/summary":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_usage_summary_payload
+            from .mock_fixtures import get_mock_usage_summary_payload
             try:
                 return _json_response_no_cors(
                     HTTPStatus.OK,
                     get_mock_usage_summary_payload(req_mock_state or "ready_race"),
                 )
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .usage_stats import get_usage_summary
         return _json_response_no_cors(
@@ -1476,16 +853,15 @@ def dispatch_request(
 
     if path == "/api/attention":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_attention_payload
+            from .mock_fixtures import get_mock_attention_payload
             try:
                 return _json_response_no_cors(HTTPStatus.OK, get_mock_attention_payload(req_mock_state or "ready_race"))
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .attention import build_attention_projection
-        allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
         return _json_response_no_cors(
             HTTPStatus.OK,
-            build_attention_projection(store, allowed_repos=allowed_repos, agent_lens_home=agent_lens_home),
+            build_attention_projection(store, agent_lens_home=agent_lens_home),
         )
 
     if path == "/api/postmortem/draft":
@@ -1493,29 +869,17 @@ def dispatch_request(
         target_id = _q1(query, "id").strip()
         if not target_id:
             return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_id"})
-        if kind not in ("session", "bounty"):
+        if kind != "session":
             return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_postmortem_kind"})
-        if kind == "session" and not is_valid_session_id(target_id):
+        if not is_valid_session_id(target_id):
             return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"})
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_postmortem_draft_payload
+            from .mock_fixtures import get_mock_postmortem_draft_payload
             try:
                 return _json_response_no_cors(HTTPStatus.OK, get_mock_postmortem_draft_payload(kind, target_id))
-            except BountyError as exc:
+            except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
-        from .postmortem import build_bounty_postmortem_draft, build_session_postmortem_draft
-        if kind == "bounty":
-            from .bounty.attention_read import read_bounty_postmortem_source
-            allowed_repos = _resolve_allowed_bounty_repos(store, repo_path, agent_lens_home=agent_lens_home)
-            st_pm, pm_src, pm_err = read_bounty_postmortem_source(
-                allowed_repos,
-                target_id,
-                raw_repo=_q1(query, "repo").strip(),
-                agent_lens_home=agent_lens_home,
-            )
-            if st_pm != 200 or pm_src is None:
-                return _json_response_no_cors(st_pm, {"ok": False, "error": pm_err or "bounty_not_found"})
-            return _json_response_no_cors(HTTPStatus.OK, build_bounty_postmortem_draft(pm_src))
+        from .postmortem import build_session_postmortem_draft
         detail = store.get_session_detail(target_id, repo_path=repo_path, agent_lens_home=agent_lens_home, _no_copy=True)
         if detail is None:
             return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
@@ -1523,21 +887,21 @@ def dispatch_request(
 
     if path == "/api/observer/status":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_observer_status_payload
+            from .mock_fixtures import get_mock_observer_status_payload
             return _json_response_no_cors(HTTPStatus.OK, get_mock_observer_status_payload())
         from .observer_config import get_observer_status
         return _json_response_no_cors(HTTPStatus.OK, get_observer_status(store.home_dir, agent_lens_home=agent_lens_home))
 
     if path == "/api/bridge/capabilities":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_bridge_capabilities_payload
+            from .mock_fixtures import get_mock_bridge_capabilities_payload
             return _json_response_no_cors(HTTPStatus.OK, get_mock_bridge_capabilities_payload())
         from .bridge import probe_bridge_capabilities
         return _json_response_no_cors(HTTPStatus.OK, probe_bridge_capabilities(include_panes=_q1(query, "panes", "1") != "0"))
 
     if path == "/api/bridge/snapshot":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_bridge_snapshot_payload
+            from .mock_fixtures import get_mock_bridge_snapshot_payload
             return _json_response_no_cors(HTTPStatus.OK, get_mock_bridge_snapshot_payload(_q1(query, "paneId") or "%1"))
         from .bridge import capture_tmux_snapshot
         st, body_obj = capture_tmux_snapshot(
@@ -1551,23 +915,22 @@ def dispatch_request(
         raw_limit = _q1(query, "limit")
         inc_sys = _q1(query, "includeSystem", "0").strip().lower() in ("1", "true", "yes")
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_snapshot_payload
+            from .mock_fixtures import get_mock_snapshot_payload
             try:
                 return _json_response(HTTPStatus.OK, get_mock_snapshot_payload(req_mock_state or None, limit=_int_or(raw_limit, None), include_system=inc_sys), origin=origin)
-            except BountyError as exc:
-                return _bounty_error_response(exc, origin=origin)
+            except LensApiError as exc:
+                return _api_error_response(exc, origin=origin)
         cfg = load_settings(home_dir=store.home_dir)
         return _json_response(HTTPStatus.OK, store.get_snapshot(
             limit=_int_or(raw_limit, cfg.snapshot_sessions) or cfg.snapshot_sessions,
             include_system=inc_sys, repo_path=repo_path, agent_lens_home=agent_lens_home,
             worktree_filter=_q1(query, "worktree").strip() or None,
-            bounty_filter=_q1(query, "bounty").strip() or None,
             session_filter=_q1(query, "session").strip() or None, _no_copy=True,
         ), origin=origin)
 
     if path == "/api/manage/inventory":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_manage_inventory_payload
+            from .mock_fixtures import get_mock_manage_inventory_payload
             return _json_response(HTTPStatus.OK, get_mock_manage_inventory_payload(), origin=origin)
         manager = _make_manager(store, skill_manager)
         global_baseline = scan_global_baseline(home_dir=store.home_dir, gemini_dir=store.gemini_dir, global_agents_dir=store.global_agents_dir, code_root=store.code_root)
@@ -1604,7 +967,7 @@ def dispatch_request(
 
     if path == "/api/bundle/export":
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_bundle_export_payload
+            from .mock_fixtures import get_mock_bundle_export_payload
             return _json_response(HTTPStatus.OK, get_mock_bundle_export_payload(), origin=origin)
         workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
         return _json_response(HTTPStatus.OK, _make_manager(store, skill_manager).export_bundle(workspaces), origin=origin)
@@ -1614,7 +977,7 @@ def dispatch_request(
         if not is_valid_session_id(sid):
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"}, origin=origin)
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_session_detail_payload
+            from .mock_fixtures import get_mock_session_detail_payload
             detail = get_mock_session_detail_payload(sid)
         else:
             detail = store.get_session_detail(sid, repo_path=repo_path, agent_lens_home=agent_lens_home, _no_copy=True)
@@ -1627,7 +990,7 @@ def dispatch_request(
         raw_lines = _q1(query, "lines")
         start_line = max(1, _int_or(_q1(query, "startLine") or _q1(query, "offset"), 1) or 1)
         if mock_only:
-            from .bounty.mock_fixtures import get_mock_preview_payload
+            from .mock_fixtures import get_mock_preview_payload
             st, body_obj = get_mock_preview_payload(target_path, max_lines=_int_or(raw_lines, 100) or 100, start_line=start_line)
         else:
             cfg = load_settings(home_dir=store.home_dir)
@@ -1745,13 +1108,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif not args.mock_only:
         try:
             repo_p = resolve_repo_root(pathlib.Path.cwd())
-        except BountyError:
+        except LensApiError:
             repo_p = None
-
-    if not os.environ.get("AGENT_LENS_RUNNER_CMD", "").strip():
-        default_runner = REPO_ROOT / "scripts" / "bounty_runner.sh"
-        if default_runner.is_file():
-            os.environ["AGENT_LENS_RUNNER_CMD"] = str(default_runner)
 
     store = SessionStore(home_dir=cfg.home_dir, code_root=cfg.code_root, global_agents_dir=agents_p, gemini_dir=gemini_p)
     manager = SkillManager(home_dir=cfg.home_dir, code_root=cfg.code_root, global_agents_dir=agents_p, gemini_dir=gemini_p, store_dir=cfg.store_dir, backup_root=cfg.backup_root)

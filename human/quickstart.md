@@ -19,10 +19,6 @@ Default API and development ports are 4318 and 5173. The launcher can select fre
 
 Overview opens **Recent work** by default. Switch to **Overview → Activity** (`/?view=activity`) to inspect attention triage, select a recent session, and use the arrow buttons or drag the trace to check a call. Open Sessions and choose Sync to populate the searchable archive. Link a useful turn to a matter. In Config, check the selected project before editing. Click `?` in the top bar for the in-app Guide (`/guide`).
 
-## Tasks
-
-Open Tasks at `/tasks` (from Overview, the in-app Guide, or directly by URL). Run `./scripts/backread doctor --repo /path/to/repo` to inspect execution prerequisites. Review the target repository's verification command and protected paths. Run `./scripts/backread preflight plan.md` to check a plan without launching it. Use `./scripts/backread import plan.md --dry-run` to preview an import. [Example plan](../.agents/skills/bounty-author/SKILL.md)
-
 ## Git checks
 
 Run `./scripts/install_hooks.sh` in a checkout to install or update the repository hooks. The installer backs up its previous hooks and refuses to replace unrelated hooks or custom hook paths. The checks use local web dependencies and `ast-grep`.
@@ -33,9 +29,9 @@ Run `./scripts/install_hooks.sh` in a checkout to install or update the reposito
 | Push | Build the proposed trees and run broader regression tests. Identical trees are checked once. |
 | Merge or host release | Run `./.harness/merge_gate.sh` with the complete test suite and browser smoke checks. |
 
-Local checks read the staged tree. Ordinary unstaged edits stay out of the check. Protected paths are also checked for unstaged or untracked changes. A task cannot grant itself an exemption by staging a protected edit.
+Local checks read the staged tree. Ordinary unstaged edits stay out of the check. Protected paths are also checked for unstaged or untracked changes. Non-interactive or automated runs cannot grant themselves an exemption by staging a protected edit.
 
-For a merge commit, the hooks check the proposed result. A manual retry with `MERGE_HEAD` also requires full verification. Standard fast-forwards use Git’s prepared reference updates. They need a Git version with the `reference-transaction` hook. A Git host or another checkout needs its own enforcement. When loopback, OS sandboxing or browser automation is unavailable, full acceptance remains incomplete and blocks delivery. See `.gate_artifacts/last_gate_report.json`. Local checks leave that report intact.
+For a merge commit, the hooks check the proposed result. A manual retry with `MERGE_HEAD` also requires full verification. Standard fast-forwards use Git’s prepared reference updates. They need a Git version with the `reference-transaction` hook. A Git host or another checkout needs its own enforcement. When loopback binding or browser automation is unavailable, full acceptance remains incomplete and blocks delivery. See `.gate_artifacts/last_gate_report.json`. Local checks leave that report intact.
 
 ## Standalone installation
 
@@ -43,6 +39,6 @@ For a merge commit, the hooks check the proposed result. A manual retry with `ME
 
 | Capability | Source checkout (`./scripts/backread`) | Installed host (`host/bin/backread`) | Notes |
 | --- | --- | --- | --- |
-| Workbench (`serve`), `recent`, `usage`, `matters`, `sync-sessions`, `replay`, task CLI | Yes | Yes | Installed host serves prebuilt `web/dist` without Node.js. |
+| Workbench (`serve`), `profile`, `recent`, `usage`, `matters`, `sync-sessions`, `replay` | Yes | Yes | Installed host serves prebuilt `web/dist` without Node.js. |
 | Native menu bar (`menubar`) | Yes | Yes | Requires macOS 14+ and `swiftc` (`xcode-select --install`). `Backread Menu Bar.command` is checkout-only. |
 | `--mock-only`, `release:host`, `./.harness/merge_gate.sh` | Yes | No | Source-checkout only (mock fixtures and acceptance harness are excluded from releases). |

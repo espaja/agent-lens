@@ -3,8 +3,9 @@ import type { Paired } from "../paired";
 
 const translated = {
   "common.brand": "Backread",
-  "common.nav.bounties": "概览",
-  "common.nav.tasks": "任务",
+  "common.topbar.aria": "Backread 导航",
+  "common.topbar.navAria": "工作区视图",
+  "common.nav.overview": "概览",
   "common.nav.matters": "事项",
   "common.nav.sessions": "会话",
   "common.nav.manage": "配置",

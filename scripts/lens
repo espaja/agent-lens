@@ -63,7 +63,4 @@ case "${1:-}" in
     set -- serve "$@"
     ;;
 esac
-if [ -z "${AGENT_LENS_RUNNER_CMD:-}" ] && [ -x "${ROOT_DIR}/scripts/bounty_runner.sh" ]; then
-  export AGENT_LENS_RUNNER_CMD="$(cd -P "$ROOT_DIR" && pwd)/scripts/bounty_runner.sh"
-fi
-exec python3 -B -m lens_data.bounty "$@"
+exec "${LENS_PYTHON:-python3}" -B -m lens_data.cli "$@"

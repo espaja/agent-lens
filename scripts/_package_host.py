@@ -21,7 +21,7 @@ def stage_host(root: Path, host: Path) -> None:
     shutil.copytree(root / "macos", host / "macos", ignore=ignore)
     (host / "scripts").mkdir()
     (host / "bin").mkdir()
-    for name in ("lens", "dev.sh", "release_host.sh", "bounty_runner.sh", "menubar.sh"):
+    for name in ("lens", "dev.sh", "release_host.sh", "menubar.sh"):
         target = host / "scripts" / name
         shutil.copy2(root / "scripts" / name, target)
         target.chmod(0o755)
@@ -29,7 +29,7 @@ def stage_host(root: Path, host: Path) -> None:
         shutil.copy2(host / "scripts/lens", host / "bin" / command)
     (host / "scripts/backread").symlink_to("lens")
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    for probe_args in (["replay", "--help"], ["menubar", "--help"]):
+    for probe_args in (["replay", "--help"], ["menubar", "--help"], ["serve", "--help"], ["profile", "--help"]):
         subprocess.run([str(host / "bin/backread"), *probe_args], cwd=host,
                        env=clean_env, stdout=subprocess.DEVNULL, check=True)
 

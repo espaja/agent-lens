@@ -1,5 +1,3 @@
-import type { BountyMetrics, BountyMode, BountyStatus } from "./bounty";
-
 export type CommandRiskLevel = "safe" | "exec" | "write" | "danger" | "unknown";
 export type CommandParseStatus = "complete" | "partial" | "unparsed";
 
@@ -66,7 +64,7 @@ export interface LiveObservationItem {
 
 export interface AttentionItem {
   compositeKey: string;
-  kind: "bounty" | "session" | "live_observation";
+  kind: "session" | "live_observation";
   id: string;
   revision: string;
   agent: string;
@@ -75,11 +73,7 @@ export interface AttentionItem {
   repoId?: string;
   repoPath?: string;
   repoName?: string;
-  bountyId?: string;
-  matterCode?: string | null;
   attentionId?: string;
-  bountyStatus?: BountyStatus;
-  mode?: BountyMode;
   category?: string;
   ruleId?: string;
   sessionId?: string | null;
@@ -113,10 +107,8 @@ export interface AttentionProjectionResponse {
     totalAttention: number;
     total: number;
   };
-  metrics: BountyMetrics;
   workspaces: Array<{ id: string; label: string }>;
   sourceStatus: {
-    bounty: { available: boolean; error: string };
     activity: { available: boolean; error: string };
     liveInbox: {
       available: boolean;
@@ -142,7 +134,7 @@ export interface PostmortemCitation {
 export interface PostmortemDraftResponse {
   ok: boolean;
   readOnlyPreview: boolean;
-  subjectKind: "session" | "bounty";
+  subjectKind: "session";
   subjectId: string;
   workspaceLabel: string;
   frictionTitle: string;
