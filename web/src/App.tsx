@@ -21,6 +21,9 @@ const MattersView = lazy(() =>
 const ReplayView = lazy(() =>
   import("./components/ReplayView").then((module) => ({ default: module.ReplayView })),
 );
+const IntakeView = lazy(() =>
+  import("./components/intake/IntakeView").then((module) => ({ default: module.IntakeView })),
+);
 const ConversationArchive = lazy(() =>
   import("./components/ConversationArchive").then((module) => ({ default: module.ConversationArchive })),
 );
@@ -87,6 +90,7 @@ function buildRouteUrl(
     reading?: { ref: string; revision: string };
     turn?: number | null;
     matterCode?: string | null;
+    matterView?: "intake" | null;
   },
 ): string {
   const params = new URLSearchParams();
@@ -103,6 +107,7 @@ function buildRouteUrl(
       params.set("turn", String(Math.floor(opts.turn)));
     }
   } else if (route === "matters") {
+    add("view", opts.matterView);
     add("matter", opts.matterCode);
   }
   add("mockState", opts.mockState);
@@ -243,6 +248,7 @@ export function App() {
         reading?: { ref: string; revision: string };
         turn?: number | null;
         matterCode?: string | null;
+        matterView?: "intake" | null;
       },
     ) => {
       const nextUrl = buildRouteUrl(route, { mockState, lang: langParam, ...opts });
@@ -324,12 +330,15 @@ export function App() {
           {activeRoute === "matters" &&
             (new URLSearchParams(loc.search).has("replay") && !mockState ? (
               <ReplayView onExit={() => navigate("matters")} />
+            ) : new URLSearchParams(loc.search).get("view") === "intake" ? (
+              <IntakeView mockState={mockState} onExitToMatters={() => navigate("matters")} />
             ) : (
               <MattersView
                 mockState={mockState}
                 initialMatterCode={matterFilter}
                 onClearInitialMatter={() => navigate("matters")}
                 onSelectMatter={(matterCode) => navigate("matters", { matterCode })}
+                onOpenIntake={() => navigate("matters", { matterView: "intake" })}
                 onJumpToSessionTurn={(sessionId, turnIndex) =>
                   navigate("sessions", { sessionId, turn: turnIndex ?? null })
                 }

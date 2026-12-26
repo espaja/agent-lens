@@ -1,0 +1,123 @@
+import type {
+  IntakeEvaluateRequest,
+  IntakeEvaluateResponse,
+  IntakeEvaluationItem,
+  IntakeEvaluationsResponse,
+  IntakeProjectItem,
+  IntakeProjectsResponse,
+  IntakeStatusResponse,
+  IntakeWakeupItem,
+} from "../types/intake";
+import { appendMockStateParam, parseErrorFields, readUrlMockState } from "./client";
+
+export class IntakeApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "IntakeApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function withMock(base: string, mockState?: string | null): string {
+  const active = mockState === undefined ? readUrlMockState() : mockState;
+  return appendMockStateParam(base, active);
+}
+
+async function parseJson<T>(res: Response): Promise<T> {
+  let parsed: unknown = null;
+  try {
+    parsed = await res.json();
+  } catch (err) {
+    if (!res.ok) {
+      throw new IntakeApiError(`Request failed (HTTP ${res.status})`, res.status);
+    }
+    throw new IntakeApiError(
+      `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      res.status,
+      "invalid_json",
+    );
+  }
+  if (!res.ok) {
+    const { code, serverMessage } = parseErrorFields(parsed);
+    throw new IntakeApiError(
+      serverMessage || code || `Request failed (HTTP ${res.status})`,
+      res.status,
+      code,
+    );
+  }
+  return parsed as T;
+}
+
+/** Direct uncached GET (`cache: "no-store"`) — live profile hashes and wakeups never use client cache. */
+async function getNoStore<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {
+    method: "GET",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  return parseJson<T>(res);
+}
+
+async function postNoStore<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    cache: "no-store",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  return parseJson<T>(res);
+}
+
+export const fetchIntakeProjects = (opts?: { mockState?: string | null; signal?: AbortSignal }) =>
+  getNoStore<IntakeProjectsResponse>(withMock("/api/intake/projects", opts?.mockState), opts?.signal);
+
+export const fetchIntakeEvaluations = (opts?: {
+  projectId?: string;
+  status?: string;
+  q?: string;
+  mockState?: string | null;
+  signal?: AbortSignal;
+}) => {
+  const params = new URLSearchParams();
+  if (opts?.projectId) params.set("projectId", opts.projectId);
+  if (opts?.status && opts.status !== "ALL") params.set("status", opts.status);
+  if (opts?.q?.trim()) params.set("q", opts.q.trim());
+  const qs = params.toString();
+  const base = qs ? `/api/intake/evaluations?${qs}` : "/api/intake/evaluations";
+  return getNoStore<IntakeEvaluationsResponse>(withMock(base, opts?.mockState), opts?.signal);
+};
+
+export const fetchIntakeEvaluationDetail = (
+  evaluationId: string,
+  opts?: { mockState?: string | null; signal?: AbortSignal },
+) =>
+  getNoStore<{ ok: boolean; evaluation: IntakeEvaluationItem }>(
+    withMock(`/api/intake/evaluations/${encodeURIComponent(evaluationId)}`, opts?.mockState),
+    opts?.signal,
+  );
+
+export const registerIntakeProject = (repoRootPath: string, signal?: AbortSignal) =>
+  postNoStore<{ ok: boolean; project: IntakeProjectItem; wakeups: IntakeWakeupItem[] }>(
+    "/api/intake/projects/register",
+    { repo_root_path: repoRootPath },
+    signal,
+  );
+
+export const evaluateIntake = (payload: IntakeEvaluateRequest, signal?: AbortSignal) =>
+  postNoStore<IntakeEvaluateResponse>("/api/intake/evaluate", payload, signal);
+
+export const updateIntakeStatus = (
+  evaluationId: string,
+  status: "ADOPTED" | "ARCHIVED_REJECTED" | "DEFERRED",
+  signal?: AbortSignal,
+) =>
+  postNoStore<IntakeStatusResponse>(
+    `/api/intake/evaluations/${encodeURIComponent(evaluationId)}/status`,
+    { status },
+    signal,
+  );

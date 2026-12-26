@@ -7,6 +7,7 @@ import "./styles/controls.css";
 import "./styles/manage.css";
 import "./styles/tactile.css";
 import "./styles/matters.css";
+import "./styles/intake.css";
 import "./styles/overview.css";
 import "./styles/attention.css";
 import "./styles/usage.css";

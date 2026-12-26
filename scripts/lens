@@ -37,9 +37,10 @@ if [ -z "${LENS_PYTHON:-}" ] && [ -x /opt/homebrew/bin/python3 ]; then
 fi
 
 case "${1:-}" in
-  goal|recent|replay|write-card|sync-sessions|usage)
+  goal|intake|recent|replay|write-card|sync-sessions|usage)
     case "$1" in
       goal) module=lens_data.goals.cli ;;
+      intake) module=lens_data.intake.cli ;;
       recent) module=lens_data.recent_work ;;
       replay) module=lens_data.matter_ledger.replay ;;
       write-card) module=lens_data.matter_ledger.card ;;

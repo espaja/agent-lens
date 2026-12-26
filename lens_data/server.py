@@ -224,7 +224,12 @@ def _parse_matter_goal_route(path: str) -> Optional[Tuple[str, str]]:
 
 
 def _is_strict_option2_path(path: str) -> bool:
-    return path in _STRICT_OPTION2_EXACT_PATHS or _parse_matter_goal_route(path) is not None
+    return (
+        path in _STRICT_OPTION2_EXACT_PATHS
+        or path == "/api/intake"
+        or path.startswith("/api/intake/")
+        or _parse_matter_goal_route(path) is not None
+    )
 
 
 def _is_sensitive_matter_path(path: str, verb: str = "") -> bool:
@@ -645,6 +650,18 @@ def dispatch_request(
                 cwd=str(payload.get("cwd") or ""),
             )
             return _json_response_no_cors(st, res_obj)
+        if path == "/api/intake" or path.startswith("/api/intake/"):
+            from .intake.http_api import handle_intake_post
+            st, res_obj = handle_intake_post(
+                path,
+                payload,
+                home_dir=store.home_dir,
+                code_root=store.code_root,
+                gemini_dir=store.gemini_dir,
+                repo_path=repo_path,
+                agent_lens_home=agent_lens_home,
+            )
+            return _json_response_no_cors(st, res_obj)
         if path == "/api/matters" or path.startswith("/api/matters/"):
             goal_route = _parse_matter_goal_route(path)
             if goal_route is not None:
@@ -833,6 +850,24 @@ def dispatch_request(
                         system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
                         sid=_q1(query, "id"), turn=_int_or(_q1(query, "turn"), 1) or 1)
         return _json_response(HTTPStatus.OK, result, origin=origin)
+
+    if path == "/api/intake" or path.startswith("/api/intake/"):
+        if mock_only:
+            from .mock_fixtures import get_mock_intake_payload
+            st_i, body_i = get_mock_intake_payload(path, query, mock_state=req_mock_state or None)
+            return _json_response_no_cors(st_i, body_i)
+        from .intake.http_api import handle_intake_get
+        st_i, body_i = handle_intake_get(
+            path,
+            query,
+            home_dir=store.home_dir,
+            code_root=store.code_root,
+            gemini_dir=store.gemini_dir,
+            repo_path=repo_path,
+            agent_lens_home=agent_lens_home,
+            host=host or f"{DEFAULT_HOST}:{DEFAULT_PORT}",
+        )
+        return _json_response_no_cors(st_i, body_i)
 
     if path == "/api/matters" or path.startswith("/api/matters/"):
         inc_resolved = _q1(query, "includeResolved", "1").strip().lower() not in ("0", "false", "no")

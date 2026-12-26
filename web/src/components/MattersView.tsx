@@ -29,6 +29,7 @@ import {
   PinOff,
   Plus,
   RotateCcw,
+  Scale,
   X,
 } from "lucide-react";
 import { localized, matterError as formatErrorMessage } from "../utils/matterCopy";
@@ -80,6 +81,7 @@ export interface MattersViewProps {
   initialMatterCode?: string | null;
   onClearInitialMatter?: () => void;
   onSelectMatter?: (code: string) => void;
+  onOpenIntake?: () => void;
   onJumpToSessionTurn?: (sessionId: string, turnIndex?: number | null) => void;
 }
 
@@ -310,6 +312,7 @@ export function MattersView({
   initialMatterCode,
   onClearInitialMatter,
   onSelectMatter,
+  onOpenIntake,
   onJumpToSessionTurn,
 }: MattersViewProps) {
   const locale = useLocale();
@@ -2171,12 +2174,29 @@ export function MattersView({
             </div>
           )}
 
-          {!mockState && (
-            <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
-              <History size={15} aria-hidden="true" />
-              <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
+          <div className="mt-rail-sublinks">
+            <a
+              className="replay-link"
+              data-action="open-intake"
+              href={`/matters?view=intake${mockState ? `&mockState=${encodeURIComponent(mockState)}` : ""}&lang=${locale}`}
+              onClick={(e) => {
+                if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                if (onOpenIntake) {
+                  e.preventDefault();
+                  onOpenIntake();
+                }
+              }}
+            >
+              <Scale size={15} aria-hidden="true" />
+              <span>{t("intake.nav.openIntake", undefined, locale)}</span>
             </a>
-          )}
+            {!mockState && (
+              <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
+                <History size={15} aria-hidden="true" />
+                <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
+              </a>
+            )}
+          </div>
           {showNewStepInput && (
             <div className="mt-create-extra" data-slot="matters-create-extra">
               <div className="mt-create-toggle-row">

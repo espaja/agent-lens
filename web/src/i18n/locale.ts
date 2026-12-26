@@ -8,6 +8,8 @@ import { GOALS_EN } from "./dict/goals.en";
 import { GOALS_ZH_CN } from "./dict/goals.zh-CN";
 import { GUIDE_EN } from "./dict/guide.en";
 import { GUIDE_ZH_CN } from "./dict/guide.zh-CN";
+import { INTAKE_EN } from "./dict/intake.en";
+import { INTAKE_ZH_CN } from "./dict/intake.zh-CN";
 import { MANAGE_EN } from "./dict/manage.en";
 import { MANAGE_ZH_CN } from "./dict/manage.zh-CN";
 import { MATTERS_EN } from "./dict/matters.en";
@@ -22,8 +24,8 @@ export const DEFAULT_LOCALE: Locale = "en";
 export const LOCALE_STORAGE_KEY = "tp-lens-locale";
 
 const DICTIONARIES: Record<Locale, Record<string, string>> = {
-  en: { ...COMMON_EN, ...ATTENTION_EN, ...GOALS_EN, ...MATTERS_EN, ...SESSIONS_EN, ...MANAGE_EN, ...GUIDE_EN, ...USAGE_EN },
-  "zh-CN": { ...COMMON_ZH_CN, ...ATTENTION_ZH_CN, ...GOALS_ZH_CN, ...MATTERS_ZH_CN, ...SESSIONS_ZH_CN, ...MANAGE_ZH_CN, ...GUIDE_ZH_CN, ...USAGE_ZH_CN },
+  en: { ...COMMON_EN, ...ATTENTION_EN, ...GOALS_EN, ...INTAKE_EN, ...MATTERS_EN, ...SESSIONS_EN, ...MANAGE_EN, ...GUIDE_EN, ...USAGE_EN },
+  "zh-CN": { ...COMMON_ZH_CN, ...ATTENTION_ZH_CN, ...GOALS_ZH_CN, ...INTAKE_ZH_CN, ...MATTERS_ZH_CN, ...SESSIONS_ZH_CN, ...MANAGE_ZH_CN, ...GUIDE_ZH_CN, ...USAGE_ZH_CN },
 };
 
 export function normalizeLocale(raw: string | null | undefined): Locale | null {

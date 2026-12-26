@@ -31,7 +31,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         prog="backread",
         description="Backread local workbench and session profiler.",
         epilog=(
-            "Also available: goal, recent, usage, menubar, sync-sessions, matters, "
+            "Also available: goal, intake, recent, usage, menubar, sync-sessions, matters, "
             "write-card, replay, release:host. Run a command with --help for details."
         ),
     )

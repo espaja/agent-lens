@@ -2079,3 +2079,230 @@ def get_mock_matter_side_effects_payload(
         ],
         "providerCoverage": provider_cov,
     }
+
+
+def get_mock_intake_payload(
+    path: str,
+    query: Mapping[str, List[str]],
+    *,
+    mock_state: Optional[str] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Deterministic --mock-only fixtures for the Absorption Adjudicator UI."""
+    from .intake.http_api import build_bookmarklet_href
+
+    empty = (mock_state or "").strip().lower() == "empty"
+    profile_obj: Dict[str, Any] = {
+        "project_id": "backread-demo",
+        "repo_root_path": "/mock/backread-demo",
+        "source_file": ".backread.yaml",
+        "positioning": "Local-first workbench for adversarial absorption review of external solutions",
+        "stack_constraints": [
+            "Python 3 stdlib backend with local SQLite FTS5 persistence",
+            "React 19 + TypeScript static frontend served on localhost",
+        ],
+        "architecture_redlines": [
+            "Strictly read-only toward all evaluated local target repositories",
+            "No headless browser runtime (Playwright/Puppeteer) or untrusted git clone hooks",
+            "Copyleft (GPL/AGPL) or unlicensed repos allow clean-room behavioral specs only",
+        ],
+        "non_goals": [
+            "Multi-tenant SaaS or distributed crawling clusters",
+            "Autonomous code execution inside downstream repositories",
+        ],
+        "current_baseline": [
+            "Read-only local workspace scanning and Matter/Goal decision ledgers",
+            "Stdlib HTTP fetch and HTML extraction with 24k-char source budgeting",
+        ],
+        "pain_ledger": [
+            {"id": "P1", "summary": "README-only evaluation misses real source skeleton and unit-test verification"},
+            {"id": "P2", "summary": "Impulse refactors lack a default-reject ledger with deferred revisit wakeups"},
+            {"id": "P3", "summary": "Short social links and anti-bot challenge pages waste model tokens"},
+        ],
+        "profile_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "canonical_yaml": "project_id: backread-demo\npositioning: Local-first workbench\n",
+    }
+
+    evaluations: List[Dict[str, Any]] = [] if empty else [
+        {
+            "evaluation_id": "ev_mock_f3_agpl",
+            "source_fingerprint": "fp_mock_f3",
+            "project_id": "backread-demo",
+            "profile_hash": profile_obj["profile_hash"],
+            "normalized_focus_hint": "anti-bot challenge heuristic",
+            "input_url": "https://github.com/mock-org/heavy-bookmark-suite",
+            "canonical_url": "https://github.com/mock-org/heavy-bookmark-suite",
+            "source_type": "repo",
+            "fetch_depth": "tree_and_core_files",
+            "license_spdx": "AGPL-3.0-only",
+            "clean_room_only": True,
+            "focus_hint": "Inspect only the static anti-bot blank-page heuristic detector; ignore Docker search & Chrome stack",
+            "extracted_snapshot": "## [REPO_META]\nrepo: mock-org/heavy-bookmark-suite | license: AGPL-3.0-only\n",
+            "verdict": "PARTIAL",
+            "absorption_level": "L2_PATTERN_PORT",
+            "matched_pain_ids": ["P3"],
+            "evidence_confidence": "VERIFIED_BY_CODE",
+            "extracted_essence": "Static anti-bot guard combining text density, challenge phrases, and DOM node ratios.",
+            "archive_tldr": "Port the static anti-bot blank-page heuristic as a clean-room behavior spec to solve P3; exclude Docker and Chrome stack.",
+            "revisit_trigger": None,
+            "verdict_payload": {
+                "verdict": "PARTIAL",
+                "absorption_level": "L2_PATTERN_PORT",
+                "matched_pain_ids": ["P3"],
+                "evidence_confidence": "VERIFIED_BY_CODE",
+                "extracted_essence": "Static anti-bot guard combining text density, challenge phrases, and DOM node ratios.",
+                "adversarial_critique": {
+                    "value_proof": "Directly resolves P3 by short-circuiting Cloudflare/login challenge pages before LLM calls.",
+                    "cost_and_conflict": "Repository is AGPL-3.0-only with heavy Meilisearch + Chrome runtime; cannot adopt as dependency.",
+                    "blind_spots": "Heuristic thresholds need calibration against short technical release notes.",
+                },
+                "prior_comparison": None,
+                "revisit_trigger": None,
+                "archive_tldr": "Port the static anti-bot blank-page heuristic as a clean-room behavior spec to solve P3; exclude Docker and Chrome stack.",
+                "handoff_contract": {
+                    "absorbed_scope": "Clean-room static quality gate checking text length, challenge phrases, and paragraph density before inference.",
+                    "excluded_scope": "Exclude Meilisearch, Docker services, headless browser screenshots, and any source code snippets from the AGPL repo.",
+                    "acceptance_invariants": [
+                        "Anti-bot challenge pages under 1500 chars persist as NEEDS_PASTE with 0 LLM calls.",
+                        "Long technical articles discussing anti-bot headers do not false-trigger.",
+                    ],
+                    "agent_prompt": "Implement a clean-room static quality gate for fetched HTML text that flags anti-bot or login walls as NEEDS_PASTE with zero model calls while avoiding false positives on long technical articles. Exclude all external containers, headless browsers, and upstream source excerpts.",
+                },
+            },
+            "handoff_contract": {
+                "absorbed_scope": "Clean-room static quality gate checking text length, challenge phrases, and paragraph density before inference.",
+                "excluded_scope": "Exclude Meilisearch, Docker services, headless browser screenshots, and any source code snippets from the AGPL repo.",
+                "acceptance_invariants": [
+                    "Anti-bot challenge pages under 1500 chars persist as NEEDS_PASTE with 0 LLM calls.",
+                    "Long technical articles discussing anti-bot headers do not false-trigger.",
+                ],
+                "agent_prompt": "Implement a clean-room static quality gate for fetched HTML text that flags anti-bot or login walls as NEEDS_PASTE with zero model calls while avoiding false positives on long technical articles. Exclude all external containers, headless browsers, and upstream source excerpts.",
+            },
+            "status": "PENDING_HANDOFF",
+            "model_used": "codex:default",
+            "created_at": "2026-12-25T10:00:00Z",
+            "updated_at": "2026-12-25T10:00:00Z",
+        },
+        {
+            "evaluation_id": "ev_mock_f4_defer",
+            "source_fingerprint": "fp_mock_f4",
+            "project_id": "backread-demo",
+            "profile_hash": profile_obj["profile_hash"],
+            "normalized_focus_hint": "",
+            "input_url": "https://blog.example.com/hybrid-hnsw-bm25-sharding",
+            "canonical_url": "https://blog.example.com/hybrid-hnsw-bm25-sharding",
+            "source_type": "article",
+            "fetch_depth": "full_article",
+            "license_spdx": "UNKNOWN",
+            "clean_room_only": False,
+            "focus_hint": None,
+            "extracted_snapshot": "Hybrid HNSW + BM25 sharding architecture for >100k local documents...",
+            "verdict": "SKIP_DEFER",
+            "absorption_level": "NONE",
+            "matched_pain_ids": [],
+            "evidence_confidence": "CONCEPTUAL",
+            "extracted_essence": "Sharded HNSW + BM25 hybrid retrieval with incremental quantization for 100k+ local records.",
+            "archive_tldr": "Sound mechanism but premature for current single-machine SQLite FTS5 scale; defer until archive exceeds 100k entries.",
+            "revisit_trigger": "Re-evaluate when local archive exceeds 100,000 entries and SQLite FTS5 p95 latency exceeds 150ms.",
+            "verdict_payload": {
+                "verdict": "SKIP_DEFER",
+                "absorption_level": "NONE",
+                "matched_pain_ids": [],
+                "evidence_confidence": "CONCEPTUAL",
+                "extracted_essence": "Sharded HNSW + BM25 hybrid retrieval with incremental quantization for 100k+ local records.",
+                "adversarial_critique": {
+                    "value_proof": "Solid memory bounds and write-amplification benchmarks for large-scale semantic recall.",
+                    "cost_and_conflict": "Adds vector index lifecycle complexity unnecessary at current local archive scale.",
+                    "blind_spots": "No benchmark below 50k items where pure SQLite FTS5 already completes in milliseconds.",
+                },
+                "prior_comparison": None,
+                "revisit_trigger": "Re-evaluate when local archive exceeds 100,000 entries and SQLite FTS5 p95 latency exceeds 150ms.",
+                "archive_tldr": "Sound mechanism but premature for current single-machine SQLite FTS5 scale; defer until archive exceeds 100k entries.",
+                "handoff_contract": None,
+            },
+            "handoff_contract": None,
+            "status": "DEFERRED",
+            "model_used": "codex:default",
+            "created_at": "2026-12-25T09:15:00Z",
+            "updated_at": "2026-12-25T09:15:00Z",
+        },
+        {
+            "evaluation_id": "ev_mock_f6_paste",
+            "source_fingerprint": "fp_mock_f6",
+            "project_id": "backread-demo",
+            "profile_hash": profile_obj["profile_hash"],
+            "normalized_focus_hint": "",
+            "input_url": "https://protected.example.com/post",
+            "canonical_url": "https://protected.example.com/post",
+            "source_type": "article",
+            "fetch_depth": "insufficient",
+            "license_spdx": "UNKNOWN",
+            "clean_room_only": False,
+            "focus_hint": None,
+            "extracted_snapshot": "Just a moment... Enable JavaScript and cookies to continue.",
+            "verdict": None,
+            "absorption_level": None,
+            "matched_pain_ids": [],
+            "evidence_confidence": None,
+            "extracted_essence": "",
+            "archive_tldr": "Blocked by anti-bot or login wall signature. Please paste full article text.",
+            "revisit_trigger": None,
+            "verdict_payload": None,
+            "handoff_contract": None,
+            "status": "NEEDS_PASTE",
+            "model_used": "",
+            "created_at": "2026-12-25T08:40:00Z",
+            "updated_at": "2026-12-25T08:40:00Z",
+        },
+    ]
+
+    caps = {
+        "defaultProvider": "codex",
+        "codexAvailable": True,
+        "codexModel": None,
+        "openaiConfigured": False,
+        "openaiBaseUrl": "https://api.openai.com/v1",
+        "openaiModel": "gpt-4.1-mini",
+    }
+    bm = build_bookmarklet_href("127.0.0.1:4318")
+
+    if path == "/api/intake/config":
+        return 200, {"ok": True, "capabilities": caps, "bookmarkletHref": bm}
+    if path == "/api/intake/projects":
+        projs = [] if empty else [
+            {
+                "project_id": profile_obj["project_id"],
+                "repo_root_path": profile_obj["repo_root_path"],
+                "last_profile_hash": profile_obj["profile_hash"],
+                "changed_pain_ids": [],
+                "updated_at": "2026-12-25T10:00:00Z",
+                "profile": profile_obj,
+                "profile_error": None,
+                "profile_changed": False,
+                "wakeups": [],
+            }
+        ]
+        return 200, {
+            "ok": True,
+            "projects": projs,
+            "discovered": [],
+            "wakeups": [],
+            "capabilities": caps,
+            "bookmarkletHref": bm,
+        }
+    if path == "/api/intake/evaluations":
+        counts = {
+            "NEEDS_PASTE": sum(1 for e in evaluations if e["status"] == "NEEDS_PASTE"),
+            "PENDING_HANDOFF": sum(1 for e in evaluations if e["status"] == "PENDING_HANDOFF"),
+            "ADOPTED": sum(1 for e in evaluations if e["status"] == "ADOPTED"),
+            "ARCHIVED_COVERED": sum(1 for e in evaluations if e["status"] == "ARCHIVED_COVERED"),
+            "DEFERRED": sum(1 for e in evaluations if e["status"] == "DEFERRED"),
+            "ARCHIVED_REJECTED": sum(1 for e in evaluations if e["status"] == "ARCHIVED_REJECTED"),
+        }
+        return 200, {"ok": True, "evaluations": evaluations, "counts": counts, "wakeups": []}
+    if path.startswith("/api/intake/evaluations/"):
+        ev_id = path[len("/api/intake/evaluations/") :].strip()
+        for e in evaluations:
+            if e["evaluation_id"] == ev_id:
+                return 200, {"ok": True, "evaluation": e}
+        return 404, {"ok": False, "error": "evaluation_not_found"}
+    return 404, {"ok": False, "error": "unknown_intake_endpoint"}
