@@ -267,6 +267,9 @@ button:disabled {
   margin: 0;
   font-size: var(--text-title);
   font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  text-wrap: balance;
   color: var(--text-primary);
 }
 
@@ -368,9 +371,14 @@ button:disabled {
   font-family: var(--font-mono);
   font-size: var(--text-caption);
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--tracking-kicker);
   text-transform: uppercase;
   color: var(--text-muted);
+}
+
+:lang(zh) .tp-inspector-label {
+  font-family: var(--font-sans);
+  text-transform: none;
 }
 
 .tp-popover-meta {

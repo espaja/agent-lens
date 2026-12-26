@@ -375,8 +375,9 @@
   margin: 0;
   font-size: var(--text-display);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: var(--tracking-display);
   line-height: var(--leading-tight);
+  text-wrap: balance;
   color: var(--text-primary);
 }
 
@@ -673,8 +674,13 @@
   font-family: var(--font-mono);
   font-size: var(--text-caption);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: var(--tracking-kicker);
   color: var(--text-muted);
+}
+
+:lang(zh) .tp-inspector-label {
+  font-family: var(--font-sans);
+  text-transform: none;
 }
 
 .tp-popover-meta {

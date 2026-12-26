@@ -49,8 +49,8 @@ export function formatCountdown(seconds: number | null | undefined, locale: Loca
   const d = Math.floor(seconds / 86400);
   const h = Math.floor((seconds % 86400) / 3600);
   const m = Math.floor((seconds % 3600) / 60);
-  if (d > 0) return zh ? `${d}天 ${h}小时` : `${d}d ${h}h`;
-  if (h > 0) return zh ? `${h}小时 ${m}分` : `${h}h ${m}m`;
+  if (d > 0) return zh ? `${d}天\u00A0${h}小时` : `${d}d\u00A0${h}h`;
+  if (h > 0) return zh ? `${h}小时\u00A0${m}分` : `${h}h\u00A0${m}m`;
   return zh ? `${Math.max(1, m)}分钟` : `${Math.max(1, m)}m`;
 }
 

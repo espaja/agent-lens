@@ -176,11 +176,11 @@
 }
 .rp h1 {
   font-size: var(--text-display);
-  line-height: 1.4;
-  letter-spacing: -0.02em;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-display);
   font-weight: 600;
   margin: 10px 0 18px;
-  text-wrap: pretty;
+  text-wrap: balance;
 }
 .rp-history {
   display: flex;
@@ -200,14 +200,16 @@
   cursor: pointer;
 }
 .rp-points {
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
   padding-left: 21px;
-  line-height: 1.8;
+  line-height: var(--leading-relaxed);
   margin: 28px 0;
 }
 .rp-points li {
   padding-left: 4px;
   margin: 0 0 18px;
+  text-wrap: pretty;
 }
 .rp-points li::marker {
   font-size: var(--text-caption);
@@ -252,8 +254,11 @@
   border-bottom: 1px solid var(--line);
 }
 .rp-row p {
+  max-width: var(--measure-prose);
   margin: 4px 0 12px;
   font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
+  text-wrap: pretty;
 }
 .rp-row div {
   color: var(--muted);
@@ -282,9 +287,11 @@
   overflow-wrap: anywhere;
 }
 .rp-source {
+  max-width: var(--measure-prose);
   overflow-wrap: anywhere;
   white-space: pre-line;
-  line-height: 1.8;
+  line-height: var(--leading-relaxed);
+  text-wrap: pretty;
 }
 .rp .rp-shade {
   display: none;

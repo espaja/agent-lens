@@ -217,13 +217,19 @@
   margin: 0;
   font-size: var(--text-title);
   font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  text-wrap: balance;
   color: var(--text-primary);
 }
 
 .br-evidence-detail {
+  max-width: var(--measure-prose);
   color: var(--text-secondary);
   font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .br-evidence-warn {
@@ -594,13 +600,17 @@
   gap: var(--space-1);
   font-size: var(--text-title);
   font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
   color: var(--text-primary);
 }
 
 .br-observer-sub {
   margin: var(--space-1) 0 0;
   font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
   color: var(--text-muted);
+  text-wrap: pretty;
 }
 
 .br-observer-notice {
@@ -679,7 +689,9 @@
 .br-observer-note {
   margin: 0;
   font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
   color: var(--text-secondary);
+  text-wrap: pretty;
   flex: 1;
 }
 

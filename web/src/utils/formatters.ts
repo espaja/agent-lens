@@ -1,6 +1,6 @@
 export function plural(n: number, singular: string, pluralForm?: string): string {
   const count = Number.isFinite(n) ? n : 0;
-  return `${count} ${Math.abs(count) === 1 ? singular : (pluralForm ?? `${singular}s`)}`;
+  return `${count}\u00A0${Math.abs(count) === 1 ? singular : (pluralForm ?? `${singular}s`)}`;
 }
 
 export function cleanMarkdownLinks(text: string): string {

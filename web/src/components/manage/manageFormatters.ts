@@ -15,7 +15,7 @@ export const DEFAULT_AGENT_CAPABILITIES: AgentCapability[] = [
 ];
 
 export const resolveAgentCapabilities = (caps?: AgentCapability[]): AgentCapability[] => Array.isArray(caps) && caps.length > 0 ? caps : DEFAULT_AGENT_CAPABILITIES;
-const locCount = (n: number, en: string, zh: string) => getLocale() === "zh-CN" ? `${n} ${zh}` : plural(n, en);
+const locCount = (n: number, en: string, zh: string) => getLocale() === "zh-CN" ? `${n}\u00A0${zh}` : plural(n, en);
 export const formatWorkspaceCount = (n: number) => locCount(n, "workspace", "个工作区");
 export const formatSubdirCount = (n: number) => locCount(n, "subdir", "个子目录");
 export const formatMountCount = (n: number) => locCount(n, "mount", "处挂载");

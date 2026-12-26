@@ -12,18 +12,20 @@
 .br-overview h1 {
   font-size: var(--text-display);
   font-weight: 650;
-  letter-spacing: -0.035em;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-display);
 }
 .br-overview h2 {
   font-size: var(--text-title);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
 }
 .br-overview h3 {
   font-size: var(--text-title);
-  line-height: 1.38;
+  line-height: var(--leading-tight);
   margin: 11px 0 18px;
-  letter-spacing: -0.02em;
+  letter-spacing: var(--tracking-title);
   overflow-wrap: anywhere;
 }
 .br-overview button {
@@ -217,8 +219,10 @@
   white-space: pre-wrap;
 }
 .br-exchange p {
+  max-width: var(--measure-prose);
   margin-top: var(--space-1);
   line-height: var(--leading-relaxed);
+  text-wrap: pretty;
 }
 .br-exchange p + strong {
   display: block;

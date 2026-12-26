@@ -347,7 +347,7 @@
   padding: var(--space-4) var(--space-2) var(--space-6);
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-5);
   overscroll-behavior: contain;
 }
 
@@ -357,7 +357,7 @@
 }
 
 .mt-group-label {
-  padding: 0 var(--space-3) var(--space-2);
+  padding: 0 var(--space-3) var(--space-1);
   font-size: var(--text-caption);
   font-weight: 550;
   color: var(--text-muted);
@@ -547,11 +547,11 @@
   max-width: 100%;
   font-size: var(--text-display);
   font-weight: 600;
-  letter-spacing: -0.025em;
+  letter-spacing: var(--tracking-display);
   line-height: var(--leading-tight);
   color: var(--text-primary);
   overflow-wrap: anywhere;
-  text-wrap: pretty;
+  text-wrap: balance;
 }
 
 .mt-hero-meta-row {
@@ -574,16 +574,20 @@
 
 .mt-lead-prose {
   margin: var(--space-1) 0 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
+  text-wrap: pretty;
 }
 
 .mt-done-line {
   margin: 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-caption);
   line-height: var(--leading-normal);
   color: var(--text-secondary);
+  text-wrap: pretty;
 }
 
 /* Shape-Adaptive Intelligent UI Primitives */
@@ -612,15 +616,19 @@
   margin: 0;
   font-size: var(--text-title);
   font-weight: 600;
-  line-height: var(--leading-normal);
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
   color: var(--text-primary);
+  text-wrap: balance;
 }
 
 .mt-ui-context {
   margin: 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
+  text-wrap: pretty;
 }
 
 .mt-ui-stale-note {
@@ -807,6 +815,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  margin-top: var(--space-3);
 }
 
 .mt-briefing-stack {
@@ -818,11 +827,36 @@
 .mt-briefing-card {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-1);
   padding: var(--space-4) var(--space-5);
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-hairline);
   background: var(--surface-canvas);
+}
+
+.mt-briefing-card > .mt-section-head {
+  margin-bottom: var(--space-1);
+}
+
+.mt-briefing-card > .mt-ui-context {
+  margin-top: 2px;
+}
+
+.mt-briefing-card > .mt-ui-headline {
+  margin-top: var(--space-2);
+  font-size: var(--text-body);
+  font-weight: 550;
+  line-height: var(--leading-normal);
+  letter-spacing: 0;
+  text-wrap: pretty;
+}
+
+.mt-briefing-card > .mt-ui-checklist {
+  margin-top: var(--space-2);
+}
+
+.mt-briefing-card > .chat-tools {
+  margin-top: var(--space-3);
 }
 
 .mt-briefing-title-btn {
@@ -837,6 +871,8 @@
   font-size: var(--text-title);
   font-weight: 600;
   line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  text-wrap: balance;
   color: var(--text-primary);
   cursor: pointer;
 }
@@ -941,19 +977,12 @@
   font-size: var(--text-caption);
 }
 
-.mt-hairline {
-  width: 100%;
-  height: 1px;
-  border: 0;
-  margin: 0;
-  background: var(--border-hairline);
-}
-
 /* Compact Chronological Stepper */
 .mt-progress-section {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  margin-top: var(--space-3);
 }
 
 .mt-section-head {
@@ -968,6 +997,9 @@
   margin: 0;
   font-size: var(--text-title);
   font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  text-wrap: balance;
   color: var(--text-primary);
 }
 
@@ -1040,10 +1072,12 @@
 
 .mt-step-detail {
   margin: 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
   line-height: var(--leading-relaxed);
   color: var(--text-secondary);
   word-break: break-word;
+  text-wrap: pretty;
 }
 
 .mt-step-meta {
@@ -1455,15 +1489,19 @@
   margin: 0;
   font-size: var(--text-display);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-display);
+  text-wrap: balance;
   color: var(--text-primary);
 }
 
 .mt-calm-hint {
   margin: 0;
-  max-width: 420px;
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
   color: var(--text-secondary);
+  text-wrap: pretty;
 }
 
 .mt-original {
@@ -1748,21 +1786,34 @@
 
 .chat-prose :is(h1, h2, h3, h4, h5, h6) {
   font-size: var(--text-title);
-  margin: 1.2em 0 0.4em;
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  margin: 1.5em 0 0.4em;
+  text-wrap: balance;
+}
+
+.chat-prose :is(h1, h2) {
+  font-weight: 650;
+  margin-top: 1.75em;
 }
 
 .chat-prose p {
-  margin: 0 0 0.8em;
+  max-width: var(--measure-prose);
+  margin: 0 0 0.85em;
   white-space: pre-line;
+  text-wrap: pretty;
 }
 
 .chat-prose :is(ul, ol) {
+  max-width: var(--measure-prose);
   padding-left: 1.5em;
   margin: 0.6em 0;
 }
 
 .chat-prose li {
   margin: 0.3em 0;
+  text-wrap: pretty;
 }
 
 .chat-prose a {
@@ -1780,14 +1831,28 @@
 
 .chat-prose pre {
   max-width: 100%;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--surface-code);
+  border: 1px solid var(--border-hairline);
+  line-height: var(--leading-normal);
+  overflow-x: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+.chat-prose pre code {
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+}
+
 .chat-prose blockquote {
+  max-width: var(--measure-prose);
   margin: var(--space-2) 0;
   padding-left: var(--space-4);
   border-left: 2px solid var(--border-subtle);
+  text-wrap: pretty;
 }
 
 .chat-table {
@@ -2046,6 +2111,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  margin-top: var(--space-3);
 }
 
 .mt-review-actions {
@@ -2122,6 +2188,8 @@
   font-size: var(--text-title);
   font-weight: 600;
   line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
+  text-wrap: balance;
 }
 
 .mt-dialog-body {
@@ -2564,6 +2632,8 @@
   gap: 6px;
   font-size: var(--text-title);
   font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-title);
   color: var(--text-primary);
 }
 
@@ -2723,10 +2793,12 @@
 
 .mt-goal-parsed-val {
   margin: 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-body);
   color: var(--text-primary);
   line-height: var(--leading-relaxed);
   overflow-wrap: anywhere;
+  text-wrap: pretty;
 }
 
 .mt-goal-parsed-list {

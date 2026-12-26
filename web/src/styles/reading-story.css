@@ -30,7 +30,9 @@
   font-weight: 600;
 }
 .story {
-  font: var(--text-body)/1.65 var(--font-sans);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
   color: var(--text-primary);
   overflow-wrap: anywhere;
   text-align: left;
@@ -99,11 +101,11 @@
   margin-left: 8px;
 }
 .story-chapter {
-  padding-block: 0 32px;
+  padding-block: 0 var(--space-10);
 }
 .story-chapter + .story-chapter {
-  padding-top: 24px;
-  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--border-hairline);
 }
 .story-chapter > header,
 .story-work > header {
@@ -119,29 +121,36 @@
   text-underline-offset: 4px;
 }
 .story-chapter h2 {
+  margin: 0;
   font-size: var(--text-display);
-  letter-spacing: -0.02em;
+  line-height: var(--leading-tight);
+  letter-spacing: var(--tracking-display);
   font-weight: 650;
+  text-wrap: balance;
   outline-offset: 5px;
   scroll-margin-top: 22px;
 }
 .story .story-lede {
+  max-width: var(--measure-prose);
   font-size: var(--text-title);
-  line-height: 1.7;
+  line-height: var(--leading-relaxed);
   color: var(--text-secondary);
-  margin: 3px 0 4px;
+  margin: var(--space-1) 0 var(--space-4);
+  text-wrap: pretty;
 }
 .story-work {
-  padding-block: 18px;
+  padding-block: var(--space-5);
 }
 .story-work + .story-work {
-  border-top: 1px solid var(--border-hairline);
+  margin-top: var(--space-2);
 }
 .story-work h3 {
   margin: 0;
-  letter-spacing: 0;
+  letter-spacing: var(--tracking-title);
+  line-height: var(--leading-tight);
   font-weight: 630;
   font-size: var(--text-title);
+  text-wrap: balance;
 }
 .story-work > header {
   margin-bottom: var(--space-2);
@@ -236,9 +245,11 @@
   color: var(--text-secondary);
 }
 .story-excerpt p {
+  max-width: var(--measure-prose);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: var(--space-3) 0;
+  text-wrap: pretty;
 }
 .story-excerpt b {
   display: block;
@@ -265,8 +276,10 @@
 }
 .story-fact > p {
   margin: 0;
+  max-width: var(--measure-prose);
   font-size: var(--text-title);
-  line-height: 1.72;
+  line-height: var(--leading-relaxed);
+  text-wrap: pretty;
 }
 .story-now .story-kind {
   display: none;
@@ -294,8 +307,10 @@
   color: var(--text-secondary);
 }
 .story-work .story-unavailable {
+  max-width: var(--measure-prose);
   margin: 0 0 8px;
   font-size: var(--text-body);
+  text-wrap: pretty;
 }
 .story-Compare,
 .story-Steps {
@@ -336,10 +351,11 @@
   margin-top: var(--space-2);
 }
 .story-event p {
+  max-width: var(--measure-prose);
   text-wrap: pretty;
   font-size: var(--text-body);
   color: var(--text-secondary);
-  line-height: 1.7;
+  line-height: var(--leading-relaxed);
 }
 .story-refs {
   gap: 0 3px;

@@ -77,6 +77,7 @@ export function BountyTopBar({
             <button
               key={loc}
               type="button"
+              lang={loc}
               data-locale-btn={loc}
               aria-pressed={locale === loc}
               className={`bh-locale-btn${locale === loc ? " is-active" : ""}`}

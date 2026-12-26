@@ -3499,8 +3499,6 @@ export function MattersView({
                       );
                     })()}
 
-                    <hr className="mt-hairline" />
-
                     <div className="mt-review-panel" data-slot="matter-review-panel">
                       <div className="mt-section-head">
                         <h2 className="mt-section-heading">{t("matters.review.title", undefined, locale)}</h2>
@@ -3678,8 +3676,6 @@ export function MattersView({
                     </div>
                   </form>
                 )}
-
-                <hr className="mt-hairline" />
 
                 {/* Compact Chronological Context History */}
                 <section className="mt-progress-section" data-slot="matter-progress-stepper">

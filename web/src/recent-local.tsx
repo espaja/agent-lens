@@ -24,6 +24,7 @@ function LocalOverview() {
         <small>{zh ? "本机快照" : "Local snapshot"}</small>
         <button
           id="language"
+          lang={zh ? "en" : "zh-CN"}
           onClick={() => {
             setZh(!zh);
             document.documentElement.lang = zh ? "en" : "zh-CN";

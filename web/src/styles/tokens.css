@@ -13,10 +13,14 @@
   --text-title: 15px;
   --text-display: 20px;
 
-  /* Line Heights */
-  --leading-tight: 1.3;
+  /* Line Heights & Optical Tracking */
+  --leading-tight: 1.28;
   --leading-normal: 1.5;
-  --leading-relaxed: 1.6;
+  --leading-relaxed: 1.62;
+  --tracking-display: -0.025em;
+  --tracking-title: -0.015em;
+  --tracking-kicker: 0.08em;
+  --measure-prose: 65ch;
 
   /* Canonical Radii */
   --radius-sm: 6px;
@@ -271,9 +275,35 @@ body,
   font-family: var(--font-sans);
   font-size: var(--text-body);
   line-height: var(--leading-normal);
+  font-kerning: normal;
+  font-optical-sizing: auto;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   font-variant-numeric: tabular-nums;
+  text-autospace: normal;
+  hanging-punctuation: first allow-end last;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+:root:lang(zh) {
+  --leading-normal: 1.56;
+  --leading-relaxed: 1.72;
+  --tracking-display: -0.01em;
+  --tracking-title: 0em;
+  --tracking-kicker: 0.02em;
+  --measure-prose: 40ic;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+}
+
+p,
+blockquote {
+  text-wrap: pretty;
 }
 
 button,
@@ -286,6 +316,11 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+input,
+textarea {
+  text-autospace: no-autospace;
+}
+
 code,
 pre,
 kbd,
@@ -293,6 +328,11 @@ kbd,
 .tp-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  text-autospace: no-autospace;
+}
+
+:where(p, li, dd, blockquote) > code {
+  font-size: 0.9em;
 }
 
 .tabular-nums {
