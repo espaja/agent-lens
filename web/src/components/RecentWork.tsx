@@ -1,6 +1,5 @@
 import { createContext, useContext } from "react";
 import { useLocale, type Locale } from "../i18n/locale";
-import "../styles/recent-work.css";
 
 export const ReadingLocale = createContext<Locale | null>(null);
 export function useReadingLocale() {

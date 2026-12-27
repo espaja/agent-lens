@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { ArrowUpRight, Gauge, Radio } from "lucide-react";
 import { t, type Locale } from "../../i18n/locale";
 import type { UsageCurrency, UsageLiveSession, UsageLiveSummary } from "../../types/usage";
@@ -29,7 +29,7 @@ function ageLabel(ageSeconds: number, locale: Locale): string {
   return t("usage.live.ageMin", { n: Math.floor(ageSeconds / 60) }, locale);
 }
 
-export function UsageLiveStrip({
+export const UsageLiveStrip = memo(function UsageLiveStrip({
   liveSummary,
   liveSessions = [],
   currency,
@@ -124,4 +124,4 @@ export function UsageLiveStrip({
       )}
     </section>
   );
-}
+});

@@ -2,46 +2,94 @@
 
 from __future__ import annotations
 
-import argparse
-import fnmatch
-import hmac
-import ipaddress
 import json
-import logging
-import mimetypes
 import os
 import pathlib
-import secrets
 import socket
-import sqlite3
+import socketserver
 import sys
 import threading
 import time
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+import zlib
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .config_scanner import invalidate_config_scanner_cache, scan_global_baseline, scan_workspaces
 from .errors import LensApiError
-from .runtime_paths import resolve_agent_lens_home, resolve_repo_root
-from .schema import to_file_url
-from .session_store import SessionStore, cached_run_audit, invalidate_session_store_caches, is_valid_session_id
-from .settings import DEFAULT_SETTINGS, load_settings
-from .skill_manager import SkillManager, invalidate_manage_inventory_cache
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .session_store import SessionStore
+    from .skill_manager import SkillManager
+
+
+class HTTPStatus:
+    OK = 200
+    NO_CONTENT = 204
+    NOT_MODIFIED = 304
+    BAD_REQUEST = 400
+    FORBIDDEN = 403
+    NOT_FOUND = 404
+    METHOD_NOT_ALLOWED = 405
+    CONFLICT = 409
+    REQUEST_ENTITY_TOO_LARGE = 413
+    URI_TOO_LONG = 414
+    UNSUPPORTED_MEDIA_TYPE = 415
+    REQUEST_HEADER_FIELDS_TOO_LARGE = 431
+    INTERNAL_SERVER_ERROR = 500
+    NOT_IMPLEMENTED = 501
+
+
+_STATUS_PHRASES: Dict[int, str] = {
+    200: "OK",
+    204: "No Content",
+    304: "Not Modified",
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    409: "Conflict",
+    413: "Payload Too Large",
+    414: "URI Too Long",
+    415: "Unsupported Media Type",
+    431: "Request Header Fields Too Large",
+    500: "Internal Server Error",
+    501: "Not Implemented",
+}
+
+_LOGGER: Any = None
 _SERVER_CACHE_LOCK = threading.Lock()
-_STATIC_FILE_CACHE: Dict[str, Tuple[int, int, str, bytes]] = {}
-_RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[bytes]]]] = {}
-_MAX_STATIC_CACHE_ENTRIES = 128
+_STATIC_FILE_CACHE: Dict[str, Tuple[Any, ...]] = {}
+_MANIFEST_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
+_RECENT_WORK_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[Dict[str, Any]]]]] = {}
+_MANAGE_BASE_INFLIGHT: Dict[Tuple[Any, ...], Tuple[threading.Event, List[Optional[Tuple[Any, ...]]]]] = {}
+_MAX_STATIC_CACHE_ENTRIES = 256
 
-DEFAULT_HOST = DEFAULT_SETTINGS["server"]["host"]
-DEFAULT_PORT = DEFAULT_SETTINGS["server"]["port"]
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 4318
 MAX_POST_BODY_BYTES = 1024 * 1024
 MAX_INSPECT_POST_BODY_BYTES = 16 * 1024 * 1024
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_STATIC_DIR = REPO_ROOT / "web" / "dist"
+
+_STATIC_MIME_TYPES: Dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".wasm": "application/wasm",
+}
 
 _SECRET_NAME_PATTERNS = (
     ".env", ".env.*", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_rsa.*", "id_ed25519", "id_ed25519.*",
@@ -52,10 +100,131 @@ _BLOCKED_DIR_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
 _BINARY_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".pb", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".tar", ".wasm"}
 
 
+def _get_logger() -> Any:
+    global _LOGGER
+    if _LOGGER is None:
+        import logging
+        _LOGGER = logging.getLogger(__name__)
+    return _LOGGER
+
+
+def _get_sqlite_error() -> type:
+    import sqlite3
+    return sqlite3.Error
+
+
+def urlparse(url: str) -> Any:
+    from urllib.parse import urlparse as _up
+    return _up(url)
+
+
+def parse_qs(qs: str) -> Dict[str, List[str]]:
+    from urllib.parse import parse_qs as _pqs
+    return _pqs(qs)
+
+
+def unquote(text: str) -> str:
+    if "%" not in text:
+        return text
+    from urllib.parse import unquote as _uq
+    return _uq(text)
+
+
+def _split_path_query(raw_path: str) -> Tuple[str, Dict[str, List[str]]]:
+    if raw_path.startswith("/") and "?" not in raw_path and "#" not in raw_path:
+        return raw_path, {}
+    parsed = urlparse(raw_path)
+    return parsed.path or "/", parse_qs(parsed.query) if parsed.query else {}
+
+
+def load_settings(*args: Any, **kwargs: Any) -> Any:
+    from .settings import load_settings as _ls
+    return _ls(*args, **kwargs)
+
+
+def scan_workspaces(*args: Any, **kwargs: Any) -> Any:
+    from .config_scanner import scan_workspaces as _sw
+    return _sw(*args, **kwargs)
+
+
+def scan_global_baseline(*args: Any, **kwargs: Any) -> Any:
+    from .config_scanner import scan_global_baseline as _sgb
+    return _sgb(*args, **kwargs)
+
+
+def cached_run_audit(*args: Any, **kwargs: Any) -> Any:
+    from .session_store import cached_run_audit as _cra
+    return _cra(*args, **kwargs)
+
+
+def is_valid_session_id(sid: str) -> bool:
+    from .session_store import is_valid_session_id as _iv
+    return _iv(sid)
+
+
+def to_file_url(path: pathlib.Path) -> str:
+    from .schema import to_file_url as _tfu
+    return _tfu(path)
+
+
+def resolve_agent_lens_home(agent_lens_home: Optional[pathlib.Path] = None) -> pathlib.Path:
+    from .runtime_paths import resolve_agent_lens_home as _ralh
+    return _ralh(agent_lens_home)
+
+
+def resolve_repo_root(repo: Any = None) -> pathlib.Path:
+    from .runtime_paths import resolve_repo_root as _rrr
+    return _rrr(repo)
+
+
 def _invalidate_manage_post_caches() -> None:
+    from . import audit as audit_mod
+    from .config_scanner import invalidate_config_scanner_cache
+    from .session_store import invalidate_session_store_caches
+    from .skill_manager import invalidate_manage_inventory_cache
+
     invalidate_config_scanner_cache()
+    inv_audit = getattr(audit_mod, "invalidate_audit_cache", None)
+    if callable(inv_audit):
+        inv_audit()
     invalidate_manage_inventory_cache()
     invalidate_session_store_caches()
+
+
+class _LazySessionStore:
+    """Defer importing heavy session_store dependencies until first store method call."""
+
+    def __init__(
+        self,
+        *,
+        home_dir: pathlib.Path,
+        code_root: pathlib.Path,
+        global_agents_dir: pathlib.Path,
+        gemini_dir: pathlib.Path,
+    ) -> None:
+        self.home_dir = home_dir
+        self.code_root = code_root
+        self.global_agents_dir = global_agents_dir
+        self.gemini_dir = gemini_dir
+        self._lock = threading.Lock()
+        self._real: Optional[Any] = None
+
+    def _ensure(self) -> Any:
+        if self._real is None:
+            with self._lock:
+                if self._real is None:
+                    from .session_store import SessionStore as _SessionStore
+
+                    self._real = _SessionStore(
+                        home_dir=self.home_dir,
+                        code_root=self.code_root,
+                        global_agents_dir=self.global_agents_dir,
+                        gemini_dir=self.gemini_dir,
+                    )
+        return self._real
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ensure(), name)
 
 
 def _is_within_root(target_real: str, root_real: str) -> bool:
@@ -68,6 +237,8 @@ def _is_within_root(target_real: str, root_real: str) -> bool:
 def _is_secret_path(path_obj: pathlib.Path) -> bool:
     if any(p.lower() in _BLOCKED_DIR_PARTS for p in path_obj.parts):
         return True
+    import fnmatch
+
     name_low = path_obj.name.lower()
     return any(fnmatch.fnmatch(name_low, pat) for pat in _SECRET_NAME_PATTERNS)
 
@@ -193,6 +364,12 @@ _STRICT_OPTION2_EXACT_PATHS = frozenset({
     "/api/usage/day",
     "/api/usage/summary",
     "/api/usage/pricing",
+    "/api/checkup",
+    "/api/checkup/run",
+    "/api/checkup/suppress",
+    "/api/checkup/unsuppress",
+    "/api/checkup/handoff",
+    "/api/workspace-artifacts",
 })
 
 
@@ -249,8 +426,10 @@ def _is_loopback_peer(client_address: str) -> bool:
     raw = str(client_address or "").strip()
     if not raw:
         return False
-    if raw.lower() == "localhost":
+    if raw in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or raw.lower() == "localhost":
         return True
+    import ipaddress
+
     try:
         ip = ipaddress.ip_address(raw)
         if getattr(ip, "ipv4_mapped", None) is not None:
@@ -314,11 +493,11 @@ def _is_strict_same_local_origin(
             return False
         return p.netloc.lower() == host.strip().lower()
     if require_origin_for_mutation:
-        return bool(
-            expected_local_token
-            and local_token
-            and hmac.compare_digest(str(local_token), str(expected_local_token))
-        )
+        if not (expected_local_token and local_token):
+            return False
+        import hmac
+
+        return hmac.compare_digest(str(local_token), str(expected_local_token))
     return True
 
 
@@ -360,7 +539,210 @@ def _api_error_response(exc: LensApiError, origin: str = "") -> Tuple[int, Dict[
     return _json_response(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra}, origin=origin)
 
 
-def _static_response(req_path: str, static_dir: Optional[pathlib.Path], origin: str = "") -> Tuple[int, Dict[str, str], bytes]:
+def _accepts_gzip(accept_encoding: str) -> bool:
+    if not accept_encoding:
+        return False
+    low = accept_encoding.lower()
+    if "gzip" not in low:
+        return False
+    for part in low.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        segs = tok.split(";")
+        enc = segs[0].strip()
+        if enc != "gzip":
+            continue
+        q = 1.0
+        for param in segs[1:]:
+            p = param.strip()
+            if p.startswith("q="):
+                try:
+                    q = float(p[2:].strip())
+                except ValueError:
+                    q = 0.0
+        return q > 0.0
+    return False
+
+
+def _gzip_bytes(data: bytes, level: int = 1) -> bytes:
+    comp = zlib.compressobj(level, zlib.DEFLATED, 31)
+    return comp.compress(data) + comp.flush()
+
+
+def _merge_vary(primary: str, extra: str = "") -> str:
+    seen: List[str] = []
+    seen_low: set = set()
+    for raw in (primary, extra):
+        if not raw:
+            continue
+        for part in raw.split(","):
+            tok = part.strip()
+            if tok and tok.lower() not in seen_low:
+                seen.append(tok)
+                seen_low.add(tok.lower())
+    return ", ".join(seen)
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for part in raw.split(","):
+        cand = part.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:]
+        if cand == target:
+            return True
+    return False
+
+
+def _guess_content_type(path_str: str) -> str:
+    ext = os.path.splitext(path_str)[1].lower()
+    fast = _STATIC_MIME_TYPES.get(ext)
+    if fast is not None:
+        return fast
+    import mimetypes
+
+    ctype = mimetypes.guess_type(path_str)[0] or "application/octet-stream"
+    if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+        ctype = f"{ctype}; charset=utf-8"
+    return ctype
+
+
+def _is_compressible_ctype(ctype: str) -> bool:
+    low = ctype.lower().split(";", 1)[0].strip()
+    return low.startswith("text/") or low in (
+        "application/javascript",
+        "text/javascript",
+        "application/json",
+        "image/svg+xml",
+        "application/xml",
+    )
+
+
+def _is_safe_asset_href(href: str) -> bool:
+    if not href.startswith("/assets/") or len(href) > 256 or ".." in href:
+        return False
+    for ch in href:
+        if not (ch.isalnum() or ch in "/._-"):
+            return False
+    return True
+
+
+def _load_vite_manifest(static_dir: pathlib.Path) -> Tuple[Tuple[int, int], Optional[Dict[str, Any]]]:
+    manifest_path = static_dir / ".vite" / "manifest.json"
+    m_str = str(manifest_path)
+    try:
+        st = os.stat(m_str)
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0), None
+    with _SERVER_CACHE_LOCK:
+        hit = _MANIFEST_CACHE.get(m_str)
+    if hit is not None and hit[:2] == sig:
+        return sig, hit[2]
+    try:
+        parsed = json.loads(manifest_path.read_bytes().decode("utf-8"))
+        manifest: Optional[Dict[str, Any]] = parsed if isinstance(parsed, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        manifest = None
+    with _SERVER_CACHE_LOCK:
+        if len(_MANIFEST_CACHE) >= 16:
+            _MANIFEST_CACHE.clear()
+        _MANIFEST_CACHE[m_str] = (sig[0], sig[1], manifest)
+    return sig, manifest
+
+
+def _route_manifest_entries(req_path: str, query: Mapping[str, List[str]]) -> Tuple[str, Tuple[str, ...]]:
+    clean = (req_path or "/").rstrip("/") or "/"
+    mock_state = _q1(query, "mockState").strip()
+    view = _q1(query, "view").strip()
+    if clean == "/matters" or clean.startswith("/matters/"):
+        if "replay" in query and not mock_state:
+            return "matters:replay", ("src/components/ReplayView.tsx",)
+        if view == "intake":
+            return "matters:intake", ("src/components/intake/IntakeView.tsx",)
+        return "matters:default", ("src/components/MattersView.tsx",)
+    if clean == "/sessions" or clean.startswith("/sessions/"):
+        return "sessions", ("src/components/ConversationArchive.tsx",)
+    if clean == "/manage" or clean.startswith("/manage/"):
+        return "manage", ("src/components/ManageView.tsx",)
+    if clean == "/guide" or clean.startswith("/guide/"):
+        return "guide", ("src/components/GuideView.tsx",)
+    if view == "usage":
+        return "overview:usage", ("src/components/Overview.tsx", "src/components/usage/UsageDashboard.tsx")
+    if view == "activity" or mock_state:
+        return "overview:activity", ("src/components/Overview.tsx", "src/components/OverviewActivity.tsx")
+    return "overview:recent", ("src/components/Overview.tsx", "src/components/LiveRecent.tsx")
+
+
+def _collect_manifest_preload_hrefs(manifest: Dict[str, Any], entry_keys: Sequence[str]) -> List[str]:
+    visited: set = set()
+    hrefs: List[str] = []
+    seen_hrefs: set = set()
+
+    def _walk(key: str) -> None:
+        if key in visited:
+            return
+        visited.add(key)
+        entry = manifest.get(key)
+        if not isinstance(entry, dict):
+            return
+        for imp in entry.get("imports") or ():
+            if isinstance(imp, str):
+                _walk(imp)
+        file_rel = entry.get("file")
+        if isinstance(file_rel, str) and (file_rel.endswith(".js") or file_rel.endswith(".mjs")):
+            href = "/" + file_rel.lstrip("/")
+            if _is_safe_asset_href(href) and href not in seen_hrefs:
+                seen_hrefs.add(href)
+                hrefs.append(href)
+
+    for root_key in ("index.html", *entry_keys):
+        _walk(root_key)
+    return hrefs
+
+
+def _inject_modulepreload(raw_html: bytes, manifest: Optional[Dict[str, Any]], entry_keys: Sequence[str]) -> bytes:
+    if not manifest:
+        return raw_html
+    hrefs = _collect_manifest_preload_hrefs(manifest, entry_keys)
+    if not hrefs:
+        return raw_html
+    tags: List[str] = []
+    for href in hrefs:
+        h_bytes = href.encode("ascii")
+        if (
+            (b'href="' + h_bytes + b'"') in raw_html
+            or (b"href='" + h_bytes + b"'") in raw_html
+            or (b'src="' + h_bytes + b'"') in raw_html
+            or (b"src='" + h_bytes + b"'") in raw_html
+        ):
+            continue
+        tags.append(f'<link rel="modulepreload" crossorigin href="{href}" />')
+    if not tags:
+        return raw_html
+    inject_bytes = ("\n    " + "\n    ".join(tags) + "\n  ").encode("utf-8")
+    low = raw_html.lower()
+    idx = low.find(b"</head>")
+    if idx < 0:
+        return raw_html
+    return raw_html[:idx] + inject_bytes + raw_html[idx:]
+
+
+def _static_response(
+    req_path: str,
+    static_dir: Optional[pathlib.Path],
+    origin: str = "",
+    query: Optional[Mapping[str, List[str]]] = None,
+    *,
+    accept_gzip: bool = False,
+    if_none_match: str = "",
+) -> Tuple[int, Dict[str, str], bytes]:
     if static_dir is None or not static_dir.is_dir():
         return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "static_dist_not_built", "hint": "Run cd web && npm run build or use Vite dev server"}, origin=origin)
     root_real = os.path.realpath(str(static_dir))
@@ -380,34 +762,263 @@ def _static_response(req_path: str, static_dir: Optional[pathlib.Path], origin: 
         sig = (int(st.st_mtime_ns), int(st.st_size))
     except OSError:
         return _json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "static_read_failed"}, origin=origin)
+
+    is_index = target.name == "index.html"
+    assets_root = os.path.join(root_real, "assets")
+    is_hashed_asset = (not is_index) and _is_within_root(target_str, assets_root)
+
+    if is_index:
+        manifest_sig, manifest = _load_vite_manifest(static_dir)
+        route_bucket, entry_keys = _route_manifest_entries(req_path, query or {})
+        cache_key = f"{target_str}\x00{route_bucket}"
+        cache_sig = (sig[0], sig[1], manifest_sig[0], manifest_sig[1])
+        with _SERVER_CACHE_LOCK:
+            hit = _STATIC_FILE_CACHE.get(cache_key)
+        if hit is not None and hit[0] == cache_sig:
+            ctype, data, gz_data = hit[1], hit[2], hit[3]
+        else:
+            try:
+                raw_html = target.read_bytes()
+            except OSError:
+                return _json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "static_read_failed"}, origin=origin)
+            ctype = "text/html; charset=utf-8"
+            data = _inject_modulepreload(raw_html, manifest, entry_keys)
+            gz_cand = _gzip_bytes(data, level=6) if len(data) > 256 else None
+            gz_data = gz_cand if (gz_cand is not None and len(gz_cand) < len(data)) else None
+            with _SERVER_CACHE_LOCK:
+                if len(_STATIC_FILE_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
+                    _STATIC_FILE_CACHE.clear()
+                _STATIC_FILE_CACHE[cache_key] = (cache_sig, ctype, data, gz_data)
+        use_gz = bool(accept_gzip and gz_data is not None)
+        out_bytes = gz_data if use_gz else data
+        assert out_bytes is not None
+        headers: Dict[str, str] = {
+            "Content-Type": ctype,
+            "Cache-Control": "no-cache",
+            "Vary": "Accept-Encoding",
+            "Content-Length": str(len(out_bytes)),
+        }
+        if use_gz:
+            headers["Content-Encoding"] = "gzip"
+        return int(HTTPStatus.OK), headers, out_bytes
+
     with _SERVER_CACHE_LOCK:
         hit = _STATIC_FILE_CACHE.get(target_str)
-    if hit is not None and hit[:2] == sig:
-        ctype, data = hit[2], hit[3]
+    if hit is not None and hit[0] == sig:
+        ctype, data, gz_data = hit[1], hit[2], hit[3]
     else:
         try:
             data = target.read_bytes()
         except OSError:
             return _json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "static_read_failed"}, origin=origin)
-        ctype = mimetypes.guess_type(target_str)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
-            ctype = f"{ctype}; charset=utf-8"
+        ctype = _guess_content_type(target_str)
+        gz_data = None
+        if _is_compressible_ctype(ctype) and 256 < len(data) <= 4 * 1024 * 1024:
+            gz_cand = _gzip_bytes(data, level=6)
+            if len(gz_cand) < len(data):
+                gz_data = gz_cand
         if len(data) <= 4 * 1024 * 1024:
             with _SERVER_CACHE_LOCK:
                 if len(_STATIC_FILE_CACHE) >= _MAX_STATIC_CACHE_ENTRIES:
                     _STATIC_FILE_CACHE.clear()
-                _STATIC_FILE_CACHE[target_str] = (sig[0], sig[1], ctype, data)
-    headers = {"Content-Type": ctype, "Content-Length": str(len(data))}
-    if target.name == "index.html":
-        headers["Cache-Control"] = "no-cache"
-    return int(HTTPStatus.OK), headers, data
+                _STATIC_FILE_CACHE[target_str] = (sig, ctype, data, gz_data)
+
+    use_gz = bool(accept_gzip and gz_data is not None)
+    if is_hashed_asset:
+        etag = f'"{sig[0]:x}-{sig[1]:x}-gz"' if use_gz else f'"{sig[0]:x}-{sig[1]:x}"'
+        if if_none_match and _etag_matches(if_none_match, etag):
+            return int(HTTPStatus.NOT_MODIFIED), {
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "ETag": etag,
+                "Vary": "Accept-Encoding",
+            }, b""
+        out_bytes = gz_data if use_gz else data
+        assert out_bytes is not None
+        headers = {
+            "Content-Type": ctype,
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "ETag": etag,
+            "Vary": "Accept-Encoding",
+            "Content-Length": str(len(out_bytes)),
+        }
+        if use_gz:
+            headers["Content-Encoding"] = "gzip"
+        return int(HTTPStatus.OK), headers, out_bytes
+
+    out_bytes = gz_data if use_gz else data
+    assert out_bytes is not None
+    headers = {
+        "Content-Type": ctype,
+        "Vary": "Accept-Encoding",
+        "Content-Length": str(len(out_bytes)),
+    }
+    if use_gz:
+        headers["Content-Encoding"] = "gzip"
+    return int(HTTPStatus.OK), headers, out_bytes
 
 
-def _make_manager(store: SessionStore, skill_manager: Optional[SkillManager]) -> SkillManager:
+def _overview_singleflight(home_dir: pathlib.Path) -> Dict[str, Any]:
+    """Coalesce concurrent in-flight reading_context.overview calls (no post-completion TTL cache)."""
+    from . import reading_context
+
+    flight_key = (str(home_dir),)
+    is_owner = False
+    wait_ev: Optional[threading.Event] = None
+    flight_slot: Optional[List[Optional[Dict[str, Any]]]] = None
+    with _SERVER_CACHE_LOCK:
+        existing = _RECENT_WORK_INFLIGHT.get(flight_key)
+        if existing is None:
+            wait_ev = threading.Event()
+            flight_slot = [None]
+            _RECENT_WORK_INFLIGHT[flight_key] = (wait_ev, flight_slot)
+            is_owner = True
+        else:
+            wait_ev, flight_slot = existing
+    if not is_owner and wait_ev is not None and flight_slot is not None:
+        wait_ev.wait(timeout=8.0)
+        if flight_slot[0] is not None:
+            return flight_slot[0]
+    try:
+        result = reading_context.overview(home_dir)
+        if is_owner and flight_slot is not None:
+            flight_slot[0] = result
+        return result
+    finally:
+        if is_owner:
+            with _SERVER_CACHE_LOCK:
+                done_rw = _RECENT_WORK_INFLIGHT.pop(flight_key, None)
+            if done_rw is not None:
+                done_rw[0].set()
+
+
+def _get_manage_base_context(
+    store: SessionStore,
+    skill_manager: Optional[SkillManager],
+    repo_path: Optional[pathlib.Path],
+) -> Tuple[Any, Any, Any]:
+    """Coalesce concurrent in-flight Stage 1 + Stage 2 base inventory builds (no post-completion cache)."""
+    flight_key = (id(store), str(store.home_dir), str(repo_path or ""), id(skill_manager) if skill_manager is not None else 0)
+    is_owner = False
+    wait_ev: Optional[threading.Event] = None
+    flight_slot: Optional[List[Optional[Tuple[Any, ...]]]] = None
+    with _SERVER_CACHE_LOCK:
+        existing = _MANAGE_BASE_INFLIGHT.get(flight_key)
+        if existing is None:
+            wait_ev = threading.Event()
+            flight_slot = [None]
+            _MANAGE_BASE_INFLIGHT[flight_key] = (wait_ev, flight_slot)
+            is_owner = True
+        else:
+            wait_ev, flight_slot = existing
+    if not is_owner and wait_ev is not None and flight_slot is not None:
+        wait_ev.wait(timeout=15.0)
+        if flight_slot[0] is not None:
+            return flight_slot[0]
+    try:
+        manager = _make_manager(store, skill_manager)
+        global_baseline = scan_global_baseline(home_dir=store.home_dir, gemini_dir=store.gemini_dir, global_agents_dir=store.global_agents_dir, code_root=store.code_root)
+        workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
+        findings = cached_run_audit(home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir, gemini_dir=store.gemini_dir, workspaces=workspaces)
+        base_inv = manager.get_manage_inventory(workspaces, global_baseline, findings, _no_copy=True)
+        res = (manager, workspaces, base_inv)
+        if is_owner and flight_slot is not None:
+            flight_slot[0] = res
+        return res
+    finally:
+        if is_owner:
+            with _SERVER_CACHE_LOCK:
+                done_mb = _MANAGE_BASE_INFLIGHT.pop(flight_key, None)
+            if done_mb is not None:
+                done_mb[0].set()
+
+
+def _extract_manage_telemetry_delta(
+    store: SessionStore,
+    workspaces: Sequence[Any],
+    base_inv: Mapping[str, Any],
+    repo_path: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    from . import skill_manager as skill_manager_mod
+
+    helper = getattr(skill_manager_mod, "get_manage_usage_telemetry", None)
+    if callable(helper):
+        return helper(store, workspaces, base_inv, default_repo_path=repo_path)
+
+    from .schema import slugify_id
+
+    known_slugs = [str(sk.get("slug") or "") for sk in (base_inv.get("skills") or ()) if sk.get("slug")]
+    mcp_aliases: Dict[str, str] = {}
+    for m in base_inv.get("mcpServers") or ():
+        if not isinstance(m, dict):
+            continue
+        canon = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+        if not canon:
+            continue
+        p_own = str(m.get("pluginName") or "").strip().lower()
+        for cand in (canon, canon.replace("-", "_"), canon.replace("_", "-"), p_own, p_own.replace("-", "_")):
+            if cand:
+                mcp_aliases[cand] = canon
+    usage_tel = store.get_config_usage_telemetry(workspaces, known_skill_slugs=known_slugs, mcp_server_aliases=mcp_aliases)
+    empty_u = {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}
+    total_s = int(usage_tel.get("totalSessions") or 0)
+    running_s = int(usage_tel.get("runningSessions") or 0)
+    ws_tel = usage_tel.get("workspaces") if isinstance(usage_tel.get("workspaces"), dict) else {}
+    sk_tel = usage_tel.get("skills") if isinstance(usage_tel.get("skills"), dict) else {}
+    mcp_tel = usage_tel.get("mcp") if isinstance(usage_tel.get("mcp"), dict) else {}
+
+    ws_out: Dict[str, Dict[str, Any]] = {}
+    for w in base_inv.get("workspaces") or ():
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        wt = ws_tel.get(wid)
+        wt_d = wt if isinstance(wt, dict) else {}
+        ws_out[wid] = {
+            "sessionCount": int(wt_d.get("sessionCount") or 0),
+            "runningSessionCount": int(wt_d.get("runningSessionCount") or 0),
+            "lastActiveIso": str(wt_d.get("lastActiveIso") or ""),
+        }
+    skills_by_id: Dict[str, Dict[str, Any]] = {}
+    for sk in base_inv.get("skills") or ():
+        sk_id = str(sk.get("id") or "")
+        slug = str(sk.get("slug") or "")
+        u_sk = sk_tel.get(slug.lower()) or sk_tel.get(slugify_id(slug)) or dict(empty_u)
+        if sk_id:
+            skills_by_id[sk_id] = u_sk
+    mcp_by_id: Dict[str, Dict[str, Any]] = {}
+    for m in base_inv.get("mcpServers") or ():
+        m_id = str(m.get("id") or "")
+        srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+        p_owner = str(m.get("pluginName") or "").strip().lower()
+        u_m = (
+            mcp_tel.get(srv_name)
+            or mcp_tel.get(slugify_id(srv_name))
+            or mcp_tel.get(srv_name.replace("-", "_"))
+            or (mcp_tel.get(p_owner) if p_owner else None)
+            or (mcp_tel.get(slugify_id(p_owner)) if p_owner else None)
+            or dict(empty_u)
+        )
+        if m_id:
+            mcp_by_id[m_id] = u_m
+    return {
+        "totalSessions": total_s,
+        "runningSessions": running_s,
+        "usageTelemetry": {"totalSessions": total_s, "runningSessions": running_s},
+        "workspaces": ws_out,
+        "skills": sk_tel,
+        "skillsById": skills_by_id,
+        "mcp": mcp_tel,
+        "mcpById": mcp_by_id,
+    }
+
+
+def _make_manager(store: SessionStore, skill_manager: Optional[SkillManager]) -> Any:
     if skill_manager is not None:
         return skill_manager
+    from .skill_manager import SkillManager as _SkillManager
+
     cfg = load_settings(home_dir=store.home_dir, cli_overrides={"code_root": store.code_root})
-    return SkillManager(
+    return _SkillManager(
         home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir,
         gemini_dir=store.gemini_dir, store_dir=cfg.store_dir, backup_root=cfg.backup_root,
     )
@@ -421,7 +1032,7 @@ def _str_list(val: Any) -> Optional[List[str]]:
     return [x.strip() for x in val if isinstance(x, str) and x.strip()] if isinstance(val, list) else None
 
 
-def _q1(query: Dict[str, List[str]], key: str, default: str = "") -> str:
+def _q1(query: Mapping[str, List[str]], key: str, default: str = "") -> str:
     return (query.get(key) or [default])[0]
 
 
@@ -513,8 +1124,7 @@ def dispatch_request(
         return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "non_loopback_client_forbidden"})
 
     verb = method.upper()
-    parsed = urlparse(raw_path)
-    path, query = parsed.path, parse_qs(parsed.query)
+    path, query = _split_path_query(raw_path)
     is_strict_opt2 = _is_strict_option2_path(path)
     is_sensitive_matter = _is_sensitive_matter_path(path, verb=verb)
     is_no_cors_route = is_strict_opt2 or is_sensitive_matter
@@ -597,6 +1207,10 @@ def dispatch_request(
                     code_err = getattr(exc, "code", "ERR_IMPORT_PARSE")
                     msg_err = getattr(exc, "message", str(exc))
                     return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": code_err, "message": msg_err})
+        if path == "/api/checkup/handoff" and mock_only:
+            from .mock_fixtures import get_mock_checkup_handoff_payload
+            raw_keys = payload.get("findingKeys") if isinstance(payload.get("findingKeys"), list) else []
+            return _json_response_no_cors(HTTPStatus.OK, get_mock_checkup_handoff_payload([str(x) for x in raw_keys]))
         if mock_only and path.startswith("/api/"):
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."})
@@ -650,6 +1264,51 @@ def dispatch_request(
                 cwd=str(payload.get("cwd") or ""),
             )
             return _json_response_no_cors(st, res_obj)
+        if path == "/api/checkup/run":
+            from .checkup.engine import run_checkup
+            raw_days = payload.get("days", 14.0)
+            try:
+                eff_days = max(1.0, min(90.0, float(raw_days)))
+            except (TypeError, ValueError):
+                eff_days = 14.0
+            workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
+            res_chk = run_checkup(
+                home_dir=store.home_dir,
+                code_root=store.code_root,
+                global_agents_dir=store.global_agents_dir,
+                gemini_dir=store.gemini_dir,
+                agent_lens_home=agent_lens_home,
+                workspaces=workspaces,
+                days=eff_days,
+                save=True,
+            )
+            return _json_response_no_cors(HTTPStatus.OK, res_chk)
+        if path == "/api/checkup/suppress":
+            from .checkup.engine import suppress_checkup_finding
+            fkey = str(payload.get("findingKey") or "").strip()
+            if not fkey:
+                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_finding_key", "message": "findingKey is required."})
+            reason = str(payload.get("reason") or "").strip()
+            try:
+                ttl_days = max(1.0, min(180.0, float(payload.get("ttlDays", 14.0))))
+            except (TypeError, ValueError):
+                ttl_days = 14.0
+            res_sup = suppress_checkup_finding(agent_lens_home, finding_key=fkey, reason=reason, ttl_days=ttl_days)
+            return _json_response_no_cors(HTTPStatus.OK if res_sup.get("ok") else HTTPStatus.NOT_FOUND, res_sup)
+        if path == "/api/checkup/unsuppress":
+            from .checkup.engine import unsuppress_checkup_finding
+            fkey = str(payload.get("findingKey") or "").strip()
+            if not fkey:
+                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing_finding_key", "message": "findingKey is required."})
+            res_unsup = unsuppress_checkup_finding(agent_lens_home, finding_key=fkey)
+            return _json_response_no_cors(HTTPStatus.OK, res_unsup)
+        if path == "/api/checkup/handoff":
+            from .checkup.engine import verify_and_build_handoff
+            raw_keys = payload.get("findingKeys")
+            if not isinstance(raw_keys, list) or not raw_keys:
+                return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "no_findings_selected", "message": "findingKeys must be a non-empty list."})
+            res_ho = verify_and_build_handoff(agent_lens_home, [str(k) for k in raw_keys if isinstance(k, str) and k.strip()])
+            return _json_response_no_cors(HTTPStatus.OK if res_ho.get("ok") else HTTPStatus.BAD_REQUEST, res_ho)
         if path == "/api/intake" or path.startswith("/api/intake/"):
             from .intake.http_api import handle_intake_post
             st, res_obj = handle_intake_post(
@@ -754,6 +1413,8 @@ def dispatch_request(
             from .matter_ledger.http_api import handle_matters_post_api
             st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
             return _json_response_no_cors(st, res_obj)
+        if path == "/api/workspace-artifacts":
+            return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
         return _handle_manage_post(path, payload, store, skill_manager, repo_path, origin)
 
     if verb != "GET":
@@ -773,63 +1434,56 @@ def dispatch_request(
             return _json_response(HTTPStatus.NOT_FOUND, {"error": "offline_only"}, origin=origin)
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
             return _json_response(HTTPStatus.FORBIDDEN, {"error": "local_only"})
-        from .reading_context import conversation, overview
+        sqlite_err = _get_sqlite_error()
         try:
             if path.endswith("/session"):
                 if not host or (origin and urlparse(origin).netloc.lower() != host.lower()):
                     return _json_response(HTTPStatus.FORBIDDEN, {"error": "local_only"})
+                from .reading_context import conversation
+
                 result = conversation(store.home_dir, revision=_q1(query, "revision"), token=_q1(query, "ref"),
                                       sid=_q1(query, "id"), turn=int(_q1(query, "turn")))
                 return _json_response(HTTPStatus.OK, result, origin=origin)
             else:
                 view_mode = _q1(query, "view")
-                flight_key = (id(store), str(store.home_dir), view_mode)
-                is_owner = False
-                wait_ev: Optional[threading.Event] = None
-                flight_slot: Optional[List[Optional[bytes]]] = None
-                with _SERVER_CACHE_LOCK:
-                    existing = _RECENT_WORK_INFLIGHT.get(flight_key)
-                    if existing is None:
-                        wait_ev = threading.Event()
-                        flight_slot = [None]
-                        _RECENT_WORK_INFLIGHT[flight_key] = (wait_ev, flight_slot)
-                        is_owner = True
-                    else:
-                        wait_ev, flight_slot = existing
-                if not is_owner and wait_ev is not None and flight_slot is not None:
-                    wait_ev.wait(timeout=8.0)
-                    if flight_slot[0] is not None:
-                        return _json_bytes_response(HTTPStatus.OK, flight_slot[0], origin=origin)
-                try:
-                    result = overview(store.home_dir)
-                    if view_mode == "reading":
-                        # Only the source page needs transcript bodies.
-                        for row in result["evidence"].values():
-                            row.pop("question", None)
-                            row.pop("answer", None)
-                    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    if is_owner and flight_slot is not None:
-                        flight_slot[0] = encoded
-                    return _json_bytes_response(HTTPStatus.OK, encoded, origin=origin)
-                finally:
-                    if is_owner:
-                        with _SERVER_CACHE_LOCK:
-                            done_rw = _RECENT_WORK_INFLIGHT.pop(flight_key, None)
-                        if done_rw is not None:
-                            done_rw[0].set()
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                result = _overview_singleflight(store.home_dir)
+                if view_mode == "reading" and isinstance(result.get("evidence"), dict):
+                    # Only the source page needs transcript bodies; never mutate the shared dict in place.
+                    stripped_ev = {
+                        k: ({rk: rv for rk, rv in row.items() if rk not in ("question", "answer")} if isinstance(row, dict) else row)
+                        for k, row in result["evidence"].items()
+                    }
+                    out_payload = {**result, "evidence": stripped_ev}
+                else:
+                    out_payload = result
+                encoded = json.dumps(out_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                return _json_bytes_response(HTTPStatus.OK, encoded, origin=origin)
+        except (OSError, ValueError, TypeError, KeyError, sqlite_err):
             return _json_response(HTTPStatus.CONFLICT, {"error": "recent_work_unavailable"}, origin=origin)
 
     if path in ("/api/replay", "/api/replay/links", "/api/replay/source") and not mock_only:
-        from .matter_ledger.replay import cited_source, published, session_links
+        from .matter_ledger import replay as replay_mod
+
+        sqlite_err = _get_sqlite_error()
         try:
             if path == "/api/replay/source":
-                text = cited_source(store.home_dir, _q1(query, "hash"), int(_q1(query, "ref")))
+                text = replay_mod.cited_source(store.home_dir, _q1(query, "hash"), int(_q1(query, "ref")))
                 return _json_response(HTTPStatus.OK, {"text": text}, origin=origin)
             if path == "/api/replay/links":
-                return _json_response(HTTPStatus.OK, {"links": session_links(store.home_dir)}, origin=origin)
-            replay = published(store.home_dir, _q1(query, "engine"))
-        except (ValueError, OSError, KeyError, sqlite3.Error):
+                links_bytes_fn = getattr(replay_mod, "session_links_json_bytes", None)
+                if callable(links_bytes_fn):
+                    raw_links = links_bytes_fn(store.home_dir)
+                    if isinstance(raw_links, (bytes, bytearray)):
+                        return _json_bytes_response(HTTPStatus.OK, bytes(raw_links), origin=origin)
+                return _json_response(HTTPStatus.OK, {"links": replay_mod.session_links(store.home_dir)}, origin=origin)
+            engine_q = _q1(query, "engine")
+            pub_bytes_fn = getattr(replay_mod, "published_json_bytes", None)
+            if callable(pub_bytes_fn):
+                raw_pub = pub_bytes_fn(store.home_dir, engine_q)
+                if isinstance(raw_pub, (bytes, bytearray)):
+                    return _json_bytes_response(HTTPStatus.OK, bytes(raw_pub), origin=origin)
+            replay = replay_mod.published(store.home_dir, engine_q)
+        except (ValueError, OSError, KeyError, sqlite_err):
             return _json_response(HTTPStatus.CONFLICT, {"error": "invalid_replay"}, origin=origin)
         return _json_response(HTTPStatus.OK, {"replay": replay}, origin=origin)
 
@@ -1047,6 +1701,13 @@ def dispatch_request(
             ),
         )
 
+    if path == "/api/checkup":
+        if mock_only:
+            from .mock_fixtures import get_mock_checkup_payload
+            return _json_response_no_cors(HTTPStatus.OK, get_mock_checkup_payload(req_mock_state or None))
+        from .checkup.engine import load_checkup_view
+        return _json_response_no_cors(HTTPStatus.OK, load_checkup_view(agent_lens_home=agent_lens_home))
+
     if path == "/api/attention":
         if mock_only:
             from .mock_fixtures import get_mock_attention_payload
@@ -1128,11 +1789,7 @@ def dispatch_request(
         if mock_only:
             from .mock_fixtures import get_mock_manage_inventory_payload
             return _json_response(HTTPStatus.OK, get_mock_manage_inventory_payload(), origin=origin)
-        manager = _make_manager(store, skill_manager)
-        global_baseline = scan_global_baseline(home_dir=store.home_dir, gemini_dir=store.gemini_dir, global_agents_dir=store.global_agents_dir, code_root=store.code_root)
-        workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
-        findings = cached_run_audit(home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir, gemini_dir=store.gemini_dir, workspaces=workspaces)
-        base_inv = manager.get_manage_inventory(workspaces, global_baseline, findings, _no_copy=True)
+        manager, workspaces, base_inv = _get_manage_base_context(store, skill_manager, repo_path)
         if _q1(query, "usage") == "0":
             return _json_response(HTTPStatus.OK, manager.attach_usage_telemetry(
                 base_inv, None, _no_copy=True, default_repo_path=repo_path,
@@ -1161,6 +1818,56 @@ def dispatch_request(
             origin=origin,
         )
 
+    if path == "/api/manage/usage-telemetry":
+        if mock_only:
+            from .mock_fixtures import get_mock_manage_inventory_payload
+            inv_m = get_mock_manage_inventory_payload()
+            ut = inv_m.get("usageTelemetry") if isinstance(inv_m.get("usageTelemetry"), dict) else {}
+            empty_u = {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}
+            total_m = int(ut.get("totalSessions") or 0)
+            running_m = int(ut.get("runningSessions") or 0)
+            return _json_response(
+                HTTPStatus.OK,
+                {
+                    "totalSessions": total_m,
+                    "runningSessions": running_m,
+                    "usageTelemetry": {"totalSessions": total_m, "runningSessions": running_m},
+                    "workspaces": {
+                        str(w.get("id") or ""): {
+                            "sessionCount": int(w.get("sessionCount") or 0),
+                            "runningSessionCount": int(w.get("runningSessionCount") or 0),
+                            "lastActiveIso": str(w.get("lastActiveIso") or ""),
+                        }
+                        for w in (inv_m.get("workspaces") or ())
+                        if isinstance(w, dict) and w.get("id")
+                    },
+                    "skills": {
+                        str(sk.get("slug") or "").lower(): sk.get("usage") or dict(empty_u)
+                        for sk in (inv_m.get("skills") or ())
+                        if isinstance(sk, dict) and sk.get("slug")
+                    },
+                    "skillsById": {
+                        str(sk.get("id") or ""): sk.get("usage") or dict(empty_u)
+                        for sk in (inv_m.get("skills") or ())
+                        if isinstance(sk, dict) and sk.get("id")
+                    },
+                    "mcp": {
+                        str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower(): m.get("usage") or dict(empty_u)
+                        for m in (inv_m.get("mcpServers") or ())
+                        if isinstance(m, dict) and (m.get("name") or m.get("title"))
+                    },
+                    "mcpById": {
+                        str(m.get("id") or ""): m.get("usage") or dict(empty_u)
+                        for m in (inv_m.get("mcpServers") or ())
+                        if isinstance(m, dict) and m.get("id")
+                    },
+                },
+                origin=origin,
+            )
+        _manager, workspaces, base_inv = _get_manage_base_context(store, skill_manager, repo_path)
+        delta = _extract_manage_telemetry_delta(store, workspaces, base_inv, repo_path=repo_path)
+        return _json_response(HTTPStatus.OK, delta, origin=origin)
+
     if path == "/api/bundle/export":
         if mock_only:
             from .mock_fixtures import get_mock_bundle_export_payload
@@ -1181,6 +1888,78 @@ def dispatch_request(
             return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"}, origin=origin)
         return _json_response(HTTPStatus.OK, detail, origin=origin)
 
+    if path == "/api/workspace-artifacts":
+        raw_ws = _q1(query, "workspace").strip()
+        if mock_only:
+            return _json_response_no_cors(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "mockOnly": True,
+                    "present": False,
+                    "workspacePath": "",
+                    "artifactDir": "",
+                    "manifest": None,
+                    "tasks": [],
+                    "handoffs": [],
+                    "evidence": [],
+                    "correlation": {
+                        "ok": True,
+                        "linked": [],
+                        "observed": [],
+                        "candidates": [],
+                        "byTask": {},
+                        "summary": {
+                            "linkedCount": 0,
+                            "observedCount": 0,
+                            "attributedCount": 0,
+                            "candidateCount": 0,
+                            "byProvider": {},
+                            "candidateByProvider": {},
+                        },
+                    },
+                    "diagnostics": {
+                        "malformedLines": 0,
+                        "malformedDetails": [],
+                        "malformedEvidence": [],
+                        "symlinkRejections": [],
+                        "secretPathRejections": [],
+                        "tamperedEvidenceCount": 0,
+                        "untrustedProducerCount": 0,
+                        "errors": [],
+                        "warnings": [],
+                    },
+                },
+            )
+        if not raw_ws or "\x00" in raw_ws:
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_workspace_path"})
+        if not raw_ws.startswith("/"):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "absolute_path_required"})
+        if _is_secret_path(pathlib.Path(raw_ws)):
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "secret_path_blocked"})
+        try:
+            real_ws = os.path.realpath(raw_ws)
+            real_ws_path = pathlib.Path(real_ws)
+        except OSError:
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "unresolvable_workspace_path"})
+        if _is_secret_path(real_ws_path):
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "secret_path_blocked"})
+        allowed_roots = _allowed_preview_roots(store, skill_manager, repo_path, agent_lens_home)
+        if not any(_is_within_root(real_ws, r) for r in allowed_roots):
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "workspace_outside_allowlist"})
+        try:
+            if not real_ws_path.is_dir():
+                return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "workspace_not_found"})
+        except OSError:
+            return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "permission_denied"})
+        from .workspace_artifacts import build_workspace_artifacts_snapshot
+        snap = build_workspace_artifacts_snapshot(
+            real_ws_path,
+            home_dir=store.home_dir,
+            gemini_dir=store.gemini_dir,
+        )
+        return _json_response_no_cors(HTTPStatus.OK, snap)
+
     if path == "/api/preview":
         target_path = _q1(query, "path")
         raw_lines = _q1(query, "lines")
@@ -1195,12 +1974,50 @@ def dispatch_request(
 
     if path.startswith("/api/"):
         return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
-    return _static_response(path, static_dir=static_dir, origin=origin)
+    return _static_response(path, static_dir=static_dir, origin=origin, query=query)
 
 
-class LensHTTPServer(ThreadingHTTPServer):
+_SKILL_MANAGER_PREFIXES = (
+    "/api/manage/",
+    "/api/skills/",
+    "/api/hooks/",
+    "/api/rules/",
+    "/api/health/fix",
+    "/api/bundle/",
+    "/api/preview",
+    "/api/workspace-artifacts",
+)
+
+
+def _needs_skill_manager(req_path: str) -> bool:
+    return any(req_path.startswith(p) for p in _SKILL_MANAGER_PREFIXES)
+
+
+class _HTTPHeaders:
+    """Lightweight case-insensitive HTTP header container."""
+
+    __slots__ = ("_map",)
+
+    def __init__(self, pairs: Sequence[Tuple[str, str]] = ()) -> None:
+        self._map: Dict[str, str] = {}
+        for k, v in pairs:
+            lk = k.lower()
+            if lk in self._map:
+                self._map[lk] = f"{self._map[lk]}, {v}"
+            else:
+                self._map[lk] = v
+
+    def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        return self._map.get(key.lower(), default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._map
+
+
+class LensHTTPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(
         self, server_address: Tuple[str, int], store: SessionStore,
@@ -1210,44 +2027,364 @@ class LensHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.store, self.static_dir, self.skill_manager = store, static_dir, skill_manager
         self.repo_path, self.mock_only, self.agent_lens_home = repo_path, mock_only, agent_lens_home
-        self.local_client_token = os.environ.get("BACKREAD_LOCAL_TOKEN", "").strip() or secrets.token_hex(24)
+        self.local_client_token = os.environ.get("BACKREAD_LOCAL_TOKEN", "").strip() or os.urandom(24).hex()
+        self._init_lock = threading.Lock()
+        self._activity_lock = threading.Lock()
+        self._had_real_api_request = False
+        self._active_api_requests = 0
         super().__init__(server_address, LensRequestHandler)
+        self.server_name = str(self.server_address[0])
+        self.server_port = int(self.server_address[1])
+
+    def _begin_api_request(self) -> None:
+        with self._activity_lock:
+            self._had_real_api_request = True
+            self._active_api_requests += 1
+
+    def _end_api_request(self) -> None:
+        with self._activity_lock:
+            if self._active_api_requests > 0:
+                self._active_api_requests -= 1
+
+    def _has_active_api_requests(self) -> bool:
+        with self._activity_lock:
+            return self._active_api_requests > 0
+
+    def get_skill_manager(self) -> Any:
+        if self.skill_manager is None:
+            with self._init_lock:
+                if self.skill_manager is None:
+                    self.skill_manager = _make_manager(self.store, None)
+        return self.skill_manager
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)):
+            return
+        _get_logger().debug("Server connection error from %s: %s", client_address, exc)
 
 
-class LensRequestHandler(BaseHTTPRequestHandler):
+class LensRequestHandler(socketserver.StreamRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 15.0
+    rbufsize = 65536
+    wbufsize = 0
     server: LensHTTPServer
 
     def setup(self) -> None:
         super().setup()
+        self.connection.settimeout(self.timeout)
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             self.disable_nagle_algorithm = True
+        self.command = ""
+        self.path = "/"
+        self.request_version = "HTTP/1.1"
+        self.headers = _HTTPHeaders()
+        self.close_connection = True
 
-    def log_message(self, format: str, *args: Any) -> None:
-        if os.environ.get("AGENT_LENS_VERBOSE"):
-            super().log_message(format, *args)
-
-    def _write_dispatched(self, method: str, body: bytes = b"", body_too_large: bool = False) -> None:
-        client_ip = str(self.client_address[0]) if self.client_address else ""
-        status, headers, resp_body = dispatch_request(
-            method=method, raw_path=self.path, store=self.server.store, static_dir=self.server.static_dir,
-            origin=self.headers.get("Origin") or "", host=self.headers.get("Host") or "", body=body,
-            skill_manager=self.server.skill_manager, body_too_large=body_too_large,
-            repo_path=self.server.repo_path, mock_only=self.server.mock_only, agent_lens_home=self.server.agent_lens_home,
-            client_address=client_ip,
-            local_token=self.headers.get("X-Backread-Local-Token") or "",
-            expected_local_token=getattr(self.server, "local_client_token", ""),
-            sec_fetch_site=self.headers.get("Sec-Fetch-Site") or "",
-        )
-        self.send_response(status)
+    def _send_raw_response(self, status: int, headers: Mapping[str, str], body: bytes, *, send_body: bool = True) -> None:
+        phrase = _STATUS_PHRASES.get(int(status), "OK")
+        lines = [f"HTTP/1.1 {int(status)} {phrase}\r\n"]
+        has_conn = False
+        has_cl = False
         for k, v in headers.items():
-            self.send_header(k, v)
-        self.end_headers()
-        if resp_body:
-            self.wfile.write(resp_body)
+            kl = k.lower()
+            if kl == "connection":
+                has_conn = True
+            elif kl == "content-length":
+                has_cl = True
+            lines.append(f"{k}: {v}\r\n")
+        if not has_cl and int(status) not in (204, 304):
+            lines.append(f"Content-Length: {len(body)}\r\n")
+        if not has_conn:
+            lines.append("Connection: close\r\n" if self.close_connection else "Connection: keep-alive\r\n")
+        lines.append("\r\n")
+        head_bytes = "".join(lines).encode("latin-1")
+        if send_body and body and int(status) not in (204, 304):
+            self.connection.sendall(head_bytes + body)
+        else:
+            self.connection.sendall(head_bytes)
+
+    def _read_chunked_body(self, max_bytes: int) -> Tuple[bytes, bool]:
+        chunks: List[bytes] = []
+        total = 0
+        too_large = False
+        while True:
+            size_line = self.rfile.readline(1024)
+            if not size_line:
+                self.close_connection = True
+                break
+            raw_size = size_line.split(b";", 1)[0].strip()
+            try:
+                chunk_len = int(raw_size, 16)
+            except ValueError:
+                self.close_connection = True
+                return b"", False
+            if chunk_len == 0:
+                while True:
+                    trailer = self.rfile.readline(8192)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if total + chunk_len > max_bytes:
+                too_large = True
+                self.close_connection = True
+                break
+            data = self.rfile.read(chunk_len)
+            if len(data) < chunk_len:
+                self.close_connection = True
+                break
+            chunks.append(data)
+            total += chunk_len
+            _crlf = self.rfile.readline(4)
+        return (b"" if too_large else b"".join(chunks)), too_large
+
+    def _handle_one_request(self) -> None:
+        raw_line = self.rfile.readline(65537)
+        if not raw_line:
+            self.close_connection = True
+            return
+        if len(raw_line) > 65536:
+            self.close_connection = True
+            self._send_raw_response(
+                HTTPStatus.URI_TOO_LONG,
+                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                b'{"ok":false,"error":"uri_too_long"}',
+            )
+            return
+        req_line = raw_line.decode("iso-8859-1").rstrip("\r\n")
+        parts = req_line.split()
+        if len(parts) == 3:
+            method, target, version = parts
+            if version not in ("HTTP/1.1", "HTTP/1.0"):
+                self.close_connection = True
+                self._send_raw_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                    b'{"ok":false,"error":"invalid_http_version"}',
+                )
+                return
+        elif len(parts) == 2 and parts[0] == "GET":
+            method, target, version = parts[0], parts[1], "HTTP/0.9"
+        else:
+            self.close_connection = True
+            self._send_raw_response(
+                HTTPStatus.BAD_REQUEST,
+                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                b'{"ok":false,"error":"malformed_request_line"}',
+            )
+            return
+
+        hdr_pairs: List[Tuple[str, str]] = []
+        if version != "HTTP/0.9":
+            hdr_count = 0
+            while True:
+                hline = self.rfile.readline(65537)
+                if not hline or hline in (b"\r\n", b"\n"):
+                    break
+                if len(hline) > 65536:
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"header_too_large"}',
+                    )
+                    return
+                if hline[:1] in (b" ", b"\t"):
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.BAD_REQUEST,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"obs_fold_rejected"}',
+                    )
+                    return
+                hdr_count += 1
+                if hdr_count > 100:
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"too_many_headers"}',
+                    )
+                    return
+                decoded = hline.decode("iso-8859-1").rstrip("\r\n")
+                if ":" not in decoded:
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.BAD_REQUEST,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"malformed_header"}',
+                    )
+                    return
+                k, v = decoded.split(":", 1)
+                if not k or k != k.strip() or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in k):
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.BAD_REQUEST,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"invalid_header_name"}',
+                    )
+                    return
+                hdr_pairs.append((k, v.strip()))
+
+        self.headers = _HTTPHeaders(hdr_pairs)
+        if "transfer-encoding" in self.headers and "content-length" in self.headers:
+            self.close_connection = True
+            self._send_raw_response(
+                HTTPStatus.BAD_REQUEST,
+                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                b'{"ok":false,"error":"ambiguous_body_framing"}',
+            )
+            return
+
+        if not target.startswith("/"):
+            parsed_t = urlparse(target)
+            if parsed_t.scheme.lower() in ("http", "https") and parsed_t.netloc:
+                if not _is_localhost_host(parsed_t.netloc):
+                    self.close_connection = True
+                    self._send_raw_response(
+                        HTTPStatus.FORBIDDEN,
+                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                        b'{"ok":false,"error":"strict_local_origin_required"}',
+                    )
+                    return
+                norm_p = parsed_t.path or "/"
+                target = f"{norm_p}?{parsed_t.query}" if parsed_t.query else norm_p
+            elif not (method == "OPTIONS" and target == "*"):
+                self.close_connection = True
+                self._send_raw_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                    b'{"ok":false,"error":"invalid_request_target"}',
+                )
+                return
+
+        # HTTP methods are case-sensitive per RFC 9110 §9.1.
+        self.command = method
+        self.path = target
+        self.request_version = version
+        conn_hdr = (self.headers.get("connection") or "").lower()
+        if version == "HTTP/1.1":
+            self.close_connection = "close" in conn_hdr
+        elif version == "HTTP/1.0":
+            self.close_connection = "keep-alive" not in conn_hdr
+        else:
+            self.close_connection = True
+
+        if self.command == "GET":
+            self.do_GET()
+        elif self.command == "HEAD":
+            self.do_HEAD()
+        elif self.command == "POST":
+            self.do_POST()
+        elif self.command == "OPTIONS":
+            self.do_OPTIONS()
+        else:
+            self.close_connection = True
+            self._send_raw_response(
+                HTTPStatus.NOT_IMPLEMENTED,
+                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                b'{"ok":false,"error":"method_not_implemented"}',
+            )
+
+    def handle(self) -> None:
+        self.close_connection = False
+        try:
+            while not self.close_connection:
+                self._handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
+            return
+
+    def _write_dispatched(
+        self,
+        method: str,
+        body: bytes = b"",
+        body_too_large: bool = False,
+        *,
+        send_body: bool = True,
+    ) -> None:
+        try:
+            client_ip = str(self.client_address[0]) if self.client_address else ""
+            origin = self.headers.get("Origin") or ""
+            host = self.headers.get("Host") or ""
+            accept_enc = self.headers.get("Accept-Encoding") or ""
+            accept_gzip = _accepts_gzip(accept_enc)
+            if_none_match = self.headers.get("If-None-Match") or ""
+            req_path, req_query = _split_path_query(self.path)
+
+            if method in ("GET", "HEAD") and not req_path.startswith("/api/"):
+                if not _is_loopback_peer(client_ip):
+                    status, headers, resp_body = _json_response_no_cors(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "non_loopback_client_forbidden"},
+                    )
+                else:
+                    status, headers, resp_body = _static_response(
+                        req_path,
+                        static_dir=self.server.static_dir,
+                        origin=origin,
+                        query=req_query,
+                        accept_gzip=accept_gzip,
+                        if_none_match=if_none_match,
+                    )
+                self._send_raw_response(status, headers, resp_body, send_body=send_body and method != "HEAD")
+                return
+
+            is_tracked_api = req_path.startswith("/api/") and req_path != "/api/health"
+            if is_tracked_api:
+                self.server._begin_api_request()
+            try:
+                eff_sm = self.server.get_skill_manager() if _needs_skill_manager(req_path) else self.server.skill_manager
+                dispatch_method = "GET" if method == "HEAD" else method
+                status, headers, resp_body = dispatch_request(
+                    method=dispatch_method, raw_path=self.path, store=self.server.store, static_dir=self.server.static_dir,
+                    origin=origin, host=host, body=body,
+                    skill_manager=eff_sm, body_too_large=body_too_large,
+                    repo_path=self.server.repo_path, mock_only=self.server.mock_only, agent_lens_home=self.server.agent_lens_home,
+                    client_address=client_ip,
+                    local_token=self.headers.get("X-Backread-Local-Token") or "",
+                    expected_local_token=getattr(self.server, "local_client_token", ""),
+                    sec_fetch_site=self.headers.get("Sec-Fetch-Site") or "",
+                )
+            finally:
+                if is_tracked_api:
+                    self.server._end_api_request()
+            out_headers = dict(headers)
+            if req_path.startswith("/api/"):
+                ctype = out_headers.get("Content-Type", "").lower()
+                if "application/json" in ctype:
+                    out_headers["Cache-Control"] = "no-store"
+                    if _is_loopback_peer(client_ip):
+                        out_headers["Vary"] = _merge_vary("Origin", out_headers.get("Vary", ""))
+                    else:
+                        out_headers["Vary"] = _merge_vary("Accept-Encoding, Origin", out_headers.get("Vary", ""))
+                        if send_body and method != "HEAD" and accept_gzip and len(resp_body) > 1024:
+                            gz_body = _gzip_bytes(resp_body, level=1)
+                            if len(gz_body) < len(resp_body):
+                                resp_body = gz_body
+                                out_headers["Content-Encoding"] = "gzip"
+                                out_headers["Content-Length"] = str(len(gz_body))
+            self._send_raw_response(status, out_headers, resp_body, send_body=send_body and method != "HEAD")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            self.close_connection = True
+            return
+        except Exception as exc:
+            _get_logger().warning("Unhandled error handling %s %s: %s", method, self.path, exc, exc_info=True)
+            self.close_connection = True
+            err_body = b'{"ok":false,"error":"internal_server_error"}'
+            err_headers = {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "no-store",
+                "Vary": "Origin",
+                "Content-Length": str(len(err_body)),
+                "Connection": "close",
+            }
+            try:
+                self._send_raw_response(HTTPStatus.INTERNAL_SERVER_ERROR, err_headers, err_body, send_body=send_body and method != "HEAD")
+            except OSError as write_exc:
+                _get_logger().debug("Failed writing 500 fallback response: %s", write_exc)
 
     def do_OPTIONS(self) -> None:
         self._write_dispatched("OPTIONS")
@@ -1255,12 +2392,39 @@ class LensRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._write_dispatched("GET")
 
+    def do_HEAD(self) -> None:
+        self._write_dispatched("HEAD", send_body=False)
+
     def do_POST(self) -> None:
-        length = max(0, _int_or(self.headers.get("Content-Length") or "0", 0) or 0)
-        max_bytes = MAX_INSPECT_POST_BODY_BYTES if urlparse(self.path).path == "/api/skills/inspect" else MAX_POST_BODY_BYTES
+        req_path, _ = _split_path_query(self.path)
+        max_bytes = MAX_INSPECT_POST_BODY_BYTES if req_path == "/api/skills/inspect" else MAX_POST_BODY_BYTES
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            if (self.headers.get("Expect") or "").lower() == "100-continue":
+                self.connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            body, too_large = self._read_chunked_body(max_bytes)
+            self._write_dispatched("POST", body=body, body_too_large=too_large)
+            return
+        raw_cl = (self.headers.get("Content-Length") or "").strip()
+        if raw_cl:
+            parsed_cl = _int_or(raw_cl, None)
+            if parsed_cl is None or parsed_cl < 0:
+                self.close_connection = True
+                self._send_raw_response(
+                    HTTPStatus.BAD_REQUEST,
+                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
+                    b'{"ok":false,"error":"invalid_content_length"}',
+                )
+                return
+            length = parsed_cl
+        else:
+            length = 0
         if length > max_bytes:
+            self.close_connection = True
             self._write_dispatched("POST", body_too_large=True)
             return
+        if (self.headers.get("Expect") or "").lower() == "100-continue":
+            self.connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
         self._write_dispatched("POST", body=self.rfile.read(length) if length > 0 else b"")
 
 
@@ -1269,14 +2433,195 @@ def create_server(
     store: Optional[SessionStore] = None, skill_manager: Optional[SkillManager] = None,
     repo_path: Optional[pathlib.Path] = None, mock_only: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
 ) -> LensHTTPServer:
-    eff_store = store or SessionStore()
-    return LensHTTPServer((host, port), store=eff_store, static_dir=static_dir, skill_manager=_make_manager(eff_store, skill_manager), repo_path=repo_path, mock_only=mock_only, agent_lens_home=agent_lens_home)
+    if store is None:
+        from .session_store import SessionStore as _SessionStore
+
+        eff_store: Any = _SessionStore()
+    else:
+        eff_store = store
+    return LensHTTPServer((host, port), store=eff_store, static_dir=static_dir, skill_manager=skill_manager, repo_path=repo_path, mock_only=mock_only, agent_lens_home=agent_lens_home)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def _expand_home_fast(raw: Optional[str], home: pathlib.Path, fallback: str) -> pathlib.Path:
+    val = (raw or "").strip() or fallback
+    if val == "~":
+        return home
+    if val.startswith("~/"):
+        return home / val[2:]
+    return pathlib.Path(val).expanduser()
+
+
+def _pos_int_fast(val: Any, fallback: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return fallback
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return fallback
+    return n if 1 <= n <= 65535 else fallback
+
+
+def _fast_boot_settings(
+    *,
+    home_arg: Optional[str],
+    host_arg: Optional[str],
+    port_arg: Optional[int],
+    code_root_arg: Optional[str],
+) -> Tuple[pathlib.Path, str, int, pathlib.Path]:
+    """Read server boot fields directly without importing lens_data.settings/dataclasses/inspect."""
+    home = pathlib.Path(home_arg).expanduser() if home_arg else pathlib.Path.home()
+    file_cfg: Dict[str, Any] = {}
+    settings_path = home / ".config" / "agent-lens" / "settings.json"
+    try:
+        if settings_path.is_file():
+            loaded = json.loads(settings_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                file_cfg = loaded
+    except (OSError, ValueError):
+        file_cfg = {}
+    srv_c = file_cfg.get("server") if isinstance(file_cfg.get("server"), dict) else {}
+    paths_c = file_cfg.get("paths") if isinstance(file_cfg.get("paths"), dict) else {}
+    env_host = (os.environ.get("AGENT_LENS_HOST") or "").strip()
+    file_host = str(srv_c.get("host") or "").strip()
+    host = (host_arg or "").strip() or env_host or file_host or DEFAULT_HOST
+    file_port = _pos_int_fast(srv_c.get("port"), DEFAULT_PORT)
+    env_port = _pos_int_fast((os.environ.get("AGENT_LENS_PORT") or "").strip(), file_port)
+    port = 0 if port_arg == 0 else (_pos_int_fast(port_arg, env_port) if port_arg is not None else env_port)
+    code_root = _expand_home_fast(
+        code_root_arg or (os.environ.get("AGENT_LENS_CODE_ROOT") or "").strip() or (str(paths_c.get("codeRoot") or "") if paths_c else ""),
+        home,
+        "~/code",
+    )
+    return home, host, port, code_root
+
+
+def _resolve_repo_root_fast(raw_repo: Optional[str], mock_only: bool) -> Optional[pathlib.Path]:
+    if raw_repo:
+        if mock_only:
+            return pathlib.Path(raw_repo).expanduser()
+        probe = pathlib.Path(raw_repo).expanduser()
+        try:
+            if probe.is_dir():
+                git_entry = probe / ".git"
+                if git_entry.is_dir() and (git_entry / "HEAD").is_file():
+                    return pathlib.Path(os.path.realpath(str(probe)))
+        except OSError as exc:
+            _get_logger().debug("Fast repo root probe fell back for %s: %s", raw_repo, exc)
+        return resolve_repo_root(raw_repo)
+    if mock_only:
+        return None
+    try:
+        cur = pathlib.Path.cwd()
+        for cand in (cur, *cur.parents):
+            git_entry = cand / ".git"
+            if git_entry.is_dir() and (git_entry / "HEAD").is_file():
+                return pathlib.Path(os.path.realpath(str(cand)))
+            if git_entry.is_file():
+                break
+        return resolve_repo_root(cur)
+    except (LensApiError, OSError):
+        return None
+
+
+def _is_port_actively_listening(host: str, port: int) -> bool:
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    opts: Dict[str, Any] = {
+        "host": None,
+        "port": None,
+        "auto_port": False,
+        "repo": None,
+        "mock_only": False,
+        "reload": False,
+        "open_chrome": False,
+        "agent_lens_home": None,
+        "static_dir": str(DEFAULT_STATIC_DIR),
+        "home": None,
+        "code_root": None,
+        "store_dir": None,
+        "backup_root": None,
+        "agents_dir": None,
+        "gemini_dir": None,
+    }
+    value_flags = {
+        "--host": "host",
+        "--port": "port",
+        "--repo": "repo",
+        "--agent-lens-home": "agent_lens_home",
+        "--static-dir": "static_dir",
+        "--home": "home",
+        "--code-root": "code_root",
+        "--store-dir": "store_dir",
+        "--backup-root": "backup_root",
+        "--agents-dir": "agents_dir",
+        "--gemini-dir": "gemini_dir",
+        "--antigravity-dir": "gemini_dir",
+    }
+    bool_flags = {
+        "--auto-port": "auto_port",
+        "--mock-only": "mock_only",
+        "--reload": "reload",
+        "--open-chrome": "open_chrome",
+    }
+    use_argparse = False
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok in ("-h", "--help"):
+            use_argparse = True
+            break
+        if tok in bool_flags:
+            opts[bool_flags[tok]] = True
+            i += 1
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in value_flags:
+                dest = value_flags[flag]
+                if dest == "port":
+                    try:
+                        opts[dest] = int(val)
+                    except ValueError:
+                        use_argparse = True
+                        break
+                else:
+                    opts[dest] = val
+                i += 1
+                continue
+        if tok in value_flags and i + 1 < n:
+            dest = value_flags[tok]
+            val = raw_argv[i + 1]
+            if dest == "port":
+                try:
+                    opts[dest] = int(val)
+                except ValueError:
+                    use_argparse = True
+                    break
+            else:
+                opts[dest] = val
+            i += 2
+            continue
+        use_argparse = True
+        break
+
+    if not use_argparse:
+        return opts
+
+    import argparse
+
     ap = argparse.ArgumentParser(description="Backread local control plane & observability server.")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--auto-port", action="store_true", default=False)
     ap.add_argument("--repo", default=None)
     ap.add_argument("--mock-only", action="store_true", default=False)
     ap.add_argument("--reload", action="store_true", default=False)
@@ -1289,59 +2634,158 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--backup-root", default=None)
     ap.add_argument("--agents-dir", default=None)
     ap.add_argument("--gemini-dir", "--antigravity-dir", dest="gemini_dir", default=None)
-    args = ap.parse_args(argv)
+    return vars(ap.parse_args(raw_argv))
 
-    cfg = load_settings(
-        home_dir=pathlib.Path(args.home).expanduser() if args.home else None,
-        cli_overrides={"host": args.host, "port": None if args.port == 0 else args.port, "code_root": args.code_root, "store_dir": args.store_dir, "backup_root": args.backup_root},
-    )
-    agents_p = pathlib.Path(args.agents_dir).expanduser() if args.agents_dir else (cfg.home_dir / ".agents")
-    gemini_p = pathlib.Path(args.gemini_dir).expanduser() if args.gemini_dir else (cfg.home_dir / ".gemini")
 
-    repo_p: Optional[pathlib.Path] = None
-    if args.repo:
-        repo_p = pathlib.Path(args.repo).expanduser() if args.mock_only else resolve_repo_root(args.repo)
-    elif not args.mock_only:
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _parse_server_args(argv)
+    mock_only = bool(args["mock_only"])
+
+    if args["store_dir"] or args["backup_root"]:
+        cfg = load_settings(
+            home_dir=pathlib.Path(args["home"]).expanduser() if args["home"] else None,
+            cli_overrides={
+                "host": args["host"],
+                "port": None if args["port"] == 0 else args["port"],
+                "code_root": args["code_root"],
+                "store_dir": args["store_dir"],
+                "backup_root": args["backup_root"],
+            },
+        )
+        home_dir, host, port, code_root = cfg.home_dir, cfg.host, (0 if args["port"] == 0 else cfg.port), cfg.code_root
+        override_store_dir: Optional[pathlib.Path] = cfg.store_dir
+        override_backup_root: Optional[pathlib.Path] = cfg.backup_root
+    else:
+        home_dir, host, port, code_root = _fast_boot_settings(
+            home_arg=args["home"],
+            host_arg=args["host"],
+            port_arg=args["port"],
+            code_root_arg=args["code_root"],
+        )
+        override_store_dir = None
+        override_backup_root = None
+
+    agents_p = pathlib.Path(args["agents_dir"]).expanduser() if args["agents_dir"] else (home_dir / ".agents")
+    gemini_p = pathlib.Path(args["gemini_dir"]).expanduser() if args["gemini_dir"] else (home_dir / ".gemini")
+    repo_p = _resolve_repo_root_fast(args["repo"], mock_only)
+
+    store: Any = _LazySessionStore(home_dir=home_dir, code_root=code_root, global_agents_dir=agents_p, gemini_dir=gemini_p)
+    manager: Any = None
+    if override_store_dir is not None or override_backup_root is not None:
+        from .skill_manager import SkillManager as _SkillManager
+
+        manager = _SkillManager(
+            home_dir=home_dir, code_root=code_root, global_agents_dir=agents_p, gemini_dir=gemini_p,
+            store_dir=override_store_dir, backup_root=override_backup_root,
+        )
+
+    static_p = pathlib.Path(args["static_dir"]).expanduser() if args["static_dir"] else None
+    alh_p = pathlib.Path(args["agent_lens_home"]).expanduser() if args["agent_lens_home"] else None
+
+    httpd: Optional[LensHTTPServer] = None
+    if port == 0:
+        httpd = create_server(
+            host=host, port=0, static_dir=static_p, store=store, skill_manager=manager,
+            repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+        )
+    elif args["auto_port"]:
+        orig_port = port
+        for cand in range(orig_port, min(orig_port + 21, 65536)):
+            if _is_port_actively_listening(host, cand):
+                continue
+            try:
+                httpd = create_server(
+                    host=host, port=cand, static_dir=static_p, store=store, skill_manager=manager,
+                    repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+                )
+                if cand != orig_port:
+                    print(f"[backread] Port {orig_port} is already in use; using free API port {cand} for this session", flush=True)
+                break
+            except PermissionError:
+                sys.stderr.write("[backread] The current environment does not allow local HTTP listeners.\n")
+                return 4
+            except OSError:
+                continue
+        if httpd is None:
+            sys.stderr.write(f"[backread] Error: no free API port available near {host}:{orig_port}.\n")
+            return 1
+    else:
+        if _is_port_actively_listening(host, port):
+            sys.stderr.write(
+                f"[backread] Error: API port {host}:{port} is already in use. Stop the existing process or pass --port <free_port>.\n"
+            )
+            return 1
         try:
-            repo_p = resolve_repo_root(pathlib.Path.cwd())
-        except LensApiError:
-            repo_p = None
+            httpd = create_server(
+                host=host, port=port, static_dir=static_p, store=store, skill_manager=manager,
+                repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+            )
+        except PermissionError:
+            sys.stderr.write("[backread] The current environment does not allow local HTTP listeners.\n")
+            return 4
+        except OSError:
+            sys.stderr.write(
+                f"[backread] Error: API port {host}:{port} is already in use. Stop the existing process or pass --port <free_port>.\n"
+            )
+            return 1
 
-    store = SessionStore(home_dir=cfg.home_dir, code_root=cfg.code_root, global_agents_dir=agents_p, gemini_dir=gemini_p)
-    manager = SkillManager(home_dir=cfg.home_dir, code_root=cfg.code_root, global_agents_dir=agents_p, gemini_dir=gemini_p, store_dir=cfg.store_dir, backup_root=cfg.backup_root)
-    static_p = pathlib.Path(args.static_dir).expanduser() if args.static_dir else None
-    httpd = create_server(
-        host=cfg.host, port=0 if args.port == 0 else cfg.port, static_dir=static_p, store=store, skill_manager=manager,
-        repo_path=repo_p, mock_only=bool(args.mock_only),
-        agent_lens_home=pathlib.Path(args.agent_lens_home).expanduser() if args.agent_lens_home else None,
-    )
     actual_host, actual_port = httpd.server_address[:2]
     print(f"[backread] API server listening on http://{actual_host}:{actual_port}", flush=True)
-    if args.mock_only:
+    if mock_only:
         print("[backread] mode: mock-only (in-memory read-only fixtures)", flush=True)
     elif repo_p is not None:
         print(f"[backread] bound repo: {repo_p}", flush=True)
     if static_p and static_p.is_dir():
         print(f"[backread] serving static UI from {static_p}", flush=True)
 
-    if not args.mock_only and not os.environ.get("AGENT_LENS_NO_WARMUP"):
-        def _startup_warmup() -> None:
-            try:
-                from . import activity, reading_context
+    shutdown_event = threading.Event()
+
+    if not mock_only and os.environ.get("AGENT_LENS_NO_NATIVE", "").strip() != "1":
+        has_native_root = bool(os.environ.get("BACKREAD_NATIVE_DIR", "").strip()) or (home_dir / ".agent-lens").is_dir()
+        if has_native_root:
+            def _start_native_build() -> None:
+                if shutdown_event.wait(1.5):
+                    return
+                while httpd._has_active_api_requests():
+                    if shutdown_event.wait(0.2):
+                        return
                 try:
-                    reading_context.overview(store.home_dir)
+                    from . import _native
+                    fn = getattr(_native, "ensure_native_build_async", None)
+                    if callable(fn):
+                        fn(home_dir, mock_only=False)
+                except ImportError as exc:
+                    _get_logger().debug("Native accelerator module unavailable: %s", exc)
                 except Exception as exc:
-                    _LOGGER.debug("Startup warmup reading_context.overview skipped: %s", exc)
+                    _get_logger().debug("Background native build skipped: %s", exc)
+
+            threading.Thread(target=_start_native_build, name="lens-native-build", daemon=True).start()
+
+    if not mock_only and not os.environ.get("AGENT_LENS_NO_WARMUP"):
+        def _startup_warmup() -> None:
+            if shutdown_event.wait(1.5):
+                return
+            if httpd._had_real_api_request:
+                return
+            try:
                 try:
+                    _overview_singleflight(store.home_dir)
+                except Exception as exc:
+                    _get_logger().debug("Startup warmup reading_context.overview skipped: %s", exc)
+                if shutdown_event.is_set() or httpd._had_real_api_request:
+                    return
+                try:
+                    from . import activity
+
                     activity.recent_sessions(store)
                 except Exception as exc:
-                    _LOGGER.debug("Startup warmup activity.recent_sessions skipped: %s", exc)
+                    _get_logger().debug("Startup warmup activity.recent_sessions skipped: %s", exc)
             except Exception as exc:
-                _LOGGER.debug("Startup warmup import skipped: %s", exc)
+                _get_logger().debug("Startup warmup import skipped: %s", exc)
 
         threading.Thread(target=_startup_warmup, name="lens-startup-warmup", daemon=True).start()
 
-    if args.open_chrome and actual_host == "127.0.0.1" and sys.platform == "darwin":
+    if args["open_chrome"] and actual_host == "127.0.0.1" and sys.platform == "darwin":
         import subprocess
         url = f"http://127.0.0.1:{actual_port}/?lang=zh-CN"
         # Only open the port this process owns, after a successful bind.
@@ -1350,7 +2794,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (OSError, subprocess.SubprocessError):
             print(f"[backread] Open {url} in your browser.", flush=True)
     reload_triggered = [False]
-    if args.reload and argv is None:
+    if args["reload"] and argv is None:
         pkg_dir = pathlib.Path(__file__).resolve().parent
         def _snap() -> Dict[str, int]:
             out: Dict[str, int] = {}
@@ -1362,8 +2806,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return out
         init_mtimes = _snap()
         def _watch() -> None:
-            while not reload_triggered[0]:
-                time.sleep(1.0)
+            while not reload_triggered[0] and not shutdown_event.is_set():
+                if shutdown_event.wait(1.0):
+                    return
                 if _snap() != init_mtimes:
                     reload_triggered[0] = True
                     print("[backread] python change detected; reloading API server...", flush=True)
@@ -1376,6 +2821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\n[backread] shutting down.", flush=True)
     finally:
+        shutdown_event.set()
         httpd.server_close()
     if reload_triggered[0] and argv is None:
         os.execv(sys.executable, [sys.executable, "-m", "lens_data.server", *sys.argv[1:]])

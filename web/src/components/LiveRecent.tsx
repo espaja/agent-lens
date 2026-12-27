@@ -1,9 +1,13 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
+import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { useLocale } from "../i18n/locale";
+import { notifyRouteSettled } from "../routeRegistry";
 import type { Reading, OpenTurn } from "./RecentWork";
-const ReadingStory = lazy(() => import("./ReadingStory"));
+import ReadingStory from "./ReadingStory";
 
-export function LiveRecent({
+const RECENT_READING_URL = "/api/recent-work?view=reading";
+
+export const LiveRecent = memo(function LiveRecent({
   tick,
   jump,
   onBusy,
@@ -13,22 +17,41 @@ export function LiveRecent({
   onBusy: (busy: boolean) => void;
 }) {
   const zh = useLocale() === "zh-CN";
-  const [result, setResult] = useState<Reading | null>(null);
+  const mountNavTokenRef = useRef<number>(getNavToken());
+  const [bootData] = useState<Reading | null>(() =>
+    tick === 0 && !hasUrlMockStateParam()
+      ? consumeBootOrNavSync<Reading>(RECENT_READING_URL, mountNavTokenRef.current)
+      : null,
+  );
+  const [result, setResult] = useState<Reading | null>(bootData);
   const [error, setError] = useState(false);
-  const [reading, setReading] = useState(false);
-  useEffect(() => {
-    void import("./ReadingStory");
-    void import("./ReadingSurface");
-  }, []);
-  useEffect(() => {
+  const [reading, setReading] = useState(() => !bootData);
+  const skipInitialRef = useRef(Boolean(bootData));
+
+  useLayoutEffect(() => {
+    if (skipInitialRef.current) {
+      skipInitialRef.current = false;
+      onBusy(false);
+      notifyRouteSettled();
+      return;
+    }
     setReading(true);
     onBusy(true);
     const controller = new AbortController();
-    fetch("/api/recent-work?view=reading", { signal: controller.signal, cache: "no-store" })
-      .then((r) => {
-        if (!r.ok) throw Error("read");
-        return r.json();
-      })
+    const run = async () => {
+      if (tick === 0 && !hasUrlMockStateParam()) {
+        const booted = await consumeBootOrNav<Reading>(
+          RECENT_READING_URL,
+          controller.signal,
+          mountNavTokenRef.current,
+        );
+        if (booted) return booted;
+      }
+      const r = await fetch(RECENT_READING_URL, { signal: controller.signal, cache: "no-store" });
+      if (!r.ok) throw Error("read");
+      return (await r.json()) as Reading;
+    };
+    run()
       .then((d) => {
         if (!controller.signal.aborted) {
           setResult(d);
@@ -42,10 +65,12 @@ export function LiveRecent({
         if (!controller.signal.aborted) {
           setReading(false);
           onBusy(false);
+          notifyRouteSettled();
         }
       });
     return () => controller.abort();
   }, [tick, onBusy]);
+
   return (
     <>
       {reading && result && (
@@ -61,9 +86,7 @@ export function LiveRecent({
         </p>
       )}
       {result ? (
-        <Suspense fallback={<p role="status">{zh ? "正在打开近期工作…" : "Opening your work…"}</p>}>
-          <ReadingStory data={result} jump={jump} />
-        </Suspense>
+        <ReadingStory data={result} jump={jump} />
       ) : (
         !error && (
           <p role="status" className="rw-blank">
@@ -73,4 +96,6 @@ export function LiveRecent({
       )}
     </>
   );
-}
+});
+
+export default LiveRecent;

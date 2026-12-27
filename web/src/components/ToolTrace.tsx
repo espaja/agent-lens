@@ -4,6 +4,9 @@ import { fetchSnapshot } from "../api/client";
 import { useLocale } from "../i18n/locale";
 import type { MatterProfileItem } from "../types/matters";
 import type { SessionSummary } from "../types/lens";
+import { names, timeOf, when } from "../utils/timeLabels";
+
+export { names, timeOf, when };
 
 type Event = {
   key?: string;
@@ -33,37 +36,13 @@ export type OverviewProps = {
   mockState: string | null;
   onMatter: (code?: string) => void;
   onSession: (id?: string, diagnose?: boolean, event?: string, turn?: number, reading?: {ref: string; revision: string}) => void;
+  onOpenCheckup?: () => void;
 };
 
-export const names: Record<string, string> = {
-  codex: "Codex",
-  claude: "Claude",
-  pi: "Pi",
-  antigravity: "Antigravity",
-  "antigravity-cli": "Antigravity CLI",
-};
 export const agent = (s: Session) => names[s.sourceApp] || s.sourceApp;
 export const title = (s: Session) => s.title.replace(/^\[(Codex|Claude|Pi)\]\s*/i, "");
 export const needsReview = (s: Session) => ["failure", "interrupted"].includes(s.activity?.state || "");
 const failed = (e: Event) => !["returned", "unknown", "probe"].includes(e.result);
-
-export function timeOf(value: string, seconds = false) {
-  const date = new Date(value);
-  if (Number.isNaN(+date)) return "—";
-  return date.toTimeString().slice(0, seconds ? 8 : 5);
-}
-
-export function when(value: string, zh: boolean) {
-  const date = new Date(value);
-  if (Number.isNaN(+date)) return "—";
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) return timeOf(value);
-  return date.toLocaleDateString(zh ? "zh-CN" : "en", {
-    month: "short",
-    day: "numeric",
-    year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
-  });
-}
 
 export function stateLabel(s: Session, zh: boolean) {
   switch (s.activity?.state) {

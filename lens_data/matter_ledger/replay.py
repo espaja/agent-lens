@@ -9,10 +9,11 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 
 from ..schema import parse_iso_timestamp, scrub_sensitive_text
-from ..session_archive import read_messages, sources
 
 META = re.compile(
     r"agent[-_ ]?lens|matter[-_ ]?(?:sync|ledger)|人工回放|事项卡片|\bm-[a-f0-9]{4}\b|<system_reminder>|\bwrite-card\b",
@@ -47,6 +48,8 @@ def redact(text):
 
 def collect(home, project, until, inventory=None):
     """Admit text from the first project mention forward. Never match on future titles."""
+    from ..session_archive import read_messages, sources
+
     rows, stats, seen = [], collections.Counter(), set()
     for source in sources(home) if inventory is None else inventory:
         if (
@@ -481,20 +484,143 @@ def freeze(path, meta, items, changes, engine, *, gaps=None, windows=None, extra
     )
 
 
+_REPLAY_CACHE_LOCK = threading.Lock()
+_REPLAY_RUN_CACHE = {}
+_REPLAY_LINKS_CACHE = {}
+_REPLAY_PUBLISHED_CACHE = {}
+_MAX_REPLAY_CACHE_ENTRIES = 16
+_CANONICAL_ID_SID_RE = re.compile(rb'"id":(\d+),"sid":"([^"\\]+)"')
+
+
+def _parse_cache_module(home_path):
+    raw = os.environ.get("AGENT_LENS_NO_PARSE_CACHE", "").strip().lower()
+    if raw and raw not in ("0", "false", "no"):
+        return None
+    try:
+        cache_dir = home_path / ".agent-lens"
+        if cache_dir.is_symlink() or not cache_dir.is_dir():
+            return None
+    except OSError:
+        return None
+    from .. import parse_cache as _pc
+
+    return _pc
+
+
+def invalidate_replay_cache():
+    with _REPLAY_CACHE_LOCK:
+        _REPLAY_RUN_CACHE.clear()
+        _REPLAY_LINKS_CACHE.clear()
+        _REPLAY_PUBLISHED_CACHE.clear()
+
+
+def _single_file_stat_sig(path):
+    try:
+        st = os.stat(str(path))
+        return (int(st.st_mtime_ns), int(st.st_size), int(st.st_mode))
+    except OSError:
+        return None
+
+
+def _db_stat_sig(path, *, include_shm=True):
+    main = _single_file_stat_sig(path)
+    if main is None:
+        return None
+    p_str = str(path)
+    if include_shm:
+        return (
+            main,
+            _single_file_stat_sig(p_str + "-wal"),
+            _single_file_stat_sig(p_str + "-shm"),
+        )
+    return (main, _single_file_stat_sig(p_str + "-wal"))
+
+
+def _archive_db_path(home):
+    from .policy import resolve_xdg_paths
+
+    return Path(resolve_xdg_paths(dict(os.environ, HOME=str(home))).data_dir) / "conversations.db"
+
+
+def _read_run_verified_raw(path):
+    """Strictly read-only load & SHA-256 fingerprint verification of a frozen replay DB."""
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    db.text_factory = bytes
+    try:
+        row = db.execute("SELECT * FROM run").fetchone()
+        if row is None:
+            raise ValueError("Empty replay run table")
+        info_b, fp_b = row
+        pkt_bs = [r[0] for r in db.execute("SELECT payload FROM packets ORDER BY seq").fetchall()]
+        chg_bs = [r[0] for r in db.execute("SELECT payload FROM changes ORDER BY seq").fetchall()]
+    finally:
+        db.close()
+
+    fp_str = fp_b.decode("utf-8") if isinstance(fp_b, (bytes, bytearray)) else str(fp_b)
+    assembled = b"[" + info_b + b",[" + b",".join(pkt_bs) + b"],[" + b",".join(chg_bs) + b"]]"
+    fast_verified = hashlib.sha256(assembled).hexdigest() == fp_str
+    return info_b, fp_str, pkt_bs, chg_bs, assembled, fast_verified
+
+
+def _read_run_cached(path):
+    resolved = path.resolve()
+    sig = _db_stat_sig(resolved)
+    cache_key = str(resolved)
+    if sig is not None:
+        with _REPLAY_CACHE_LOCK:
+            hit = _REPLAY_RUN_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+
+    info_b, fp_str, pkt_bs, chg_bs, assembled, fast_verified = _read_run_verified_raw(resolved)
+    if fast_verified:
+        parsed = json.loads(assembled)
+        if not isinstance(parsed, list) or len(parsed) != 3:
+            raise ValueError("Replay fingerprint mismatch")
+        info, packets_, changes = parsed
+    else:
+        info = json.loads(info_b)
+        packets_ = [json.loads(r) for r in pkt_bs]
+        changes = [json.loads(r) for r in chg_bs]
+        if digest([info, packets_, changes]) != fp_str:
+            raise ValueError("Replay fingerprint mismatch")
+
+    run_obj = dict(info=info, hash=fp_str, packets=packets_, changes=changes)
+    if sig is not None:
+        # Store only verified, error-free runs with pre-serialized bytes for fast fresh cloning.
+        clone_bytes = json.dumps(run_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        with _REPLAY_CACHE_LOCK:
+            if len(_REPLAY_RUN_CACHE) >= _MAX_REPLAY_CACHE_ENTRIES:
+                _REPLAY_RUN_CACHE.clear()
+            _REPLAY_RUN_CACHE[cache_key] = (sig, run_obj, clone_bytes)
+    return run_obj
+
+
 def read_run(path):
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        info, fingerprint = db.execute("SELECT * FROM run").fetchone()
-        info = json.loads(info)
-        packets_, changes = [
-            [
-                json.loads(row[0])
-                for row in db.execute(f"SELECT payload FROM {table} ORDER BY seq")
-            ]
-            for table in ("packets", "changes")
-        ]
-    if digest([info, packets_, changes]) != fingerprint:
-        raise ValueError("Replay fingerprint mismatch")
-    return dict(info=info, hash=fingerprint, packets=packets_, changes=changes)
+    resolved = path.resolve()
+    sig = _db_stat_sig(resolved)
+    cache_key = str(resolved)
+    if sig is not None:
+        with _REPLAY_CACHE_LOCK:
+            hit = _REPLAY_RUN_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return json.loads(hit[2])
+    _read_run_cached(resolved)
+    with _REPLAY_CACHE_LOCK:
+        hit = _REPLAY_RUN_CACHE.get(cache_key)
+    if hit is not None and (sig is None or hit[0] == sig):
+        return json.loads(hit[2])
+    # Unlikely fallback if stat vanished right after read
+    info_b, fp_str, pkt_bs, chg_bs, assembled, fast_verified = _read_run_verified_raw(resolved)
+    if fast_verified:
+        info, packets_, changes = json.loads(assembled)
+    else:
+        info = json.loads(info_b)
+        packets_ = [json.loads(r) for r in pkt_bs]
+        changes = [json.loads(r) for r in chg_bs]
+        if digest([info, packets_, changes]) != fp_str:
+            raise ValueError("Replay fingerprint mismatch")
+    return dict(info=info, hash=fp_str, packets=packets_, changes=changes)
 
 
 def directory(home):
@@ -511,7 +637,7 @@ def cited_source(home, fingerprint, ref):
     from .goal_replay import extract
 
     root = directory(home)
-    run = read_run(root / "goals" / "result.sqlite")
+    run = _read_run_cached(root / "goals" / "result.sqlite")
     if run["hash"] != fingerprint or not any(
         point["ref"] == ref for c in run["changes"] for point in c["points"]
     ):
@@ -523,85 +649,250 @@ def cited_source(home, fingerprint, ref):
     return evidence[ref]
 
 
-def session_links(home):
-    """Only current displayed citations, never inferred ownership or retired facts."""
+def _extract_id_sid_fast(raw_bytes, needed_refs):
+    """Fast extraction of (id, sid) from canonical packet JSON bytes, with exact json.loads fallback."""
+    m = _CANONICAL_ID_SID_RE.search(raw_bytes, 0, 256)
+    if m is not None:
+        pid = int(m.group(1))
+        if pid not in needed_refs:
+            return None
+        return pid, m.group(2).decode("utf-8")
+    obj = json.loads(raw_bytes)
+    pid = obj["id"]
+    if pid not in needed_refs:
+        return None
+    return pid, obj["sid"]
+
+
+def _session_links_cached(home):
     path = directory(home) / "goals" / "result.sqlite"
     if not path.is_file():
-        return {}
-    run = read_run(path)
-    sources = {p["id"]: p["sid"] for p in run["packets"]}
-    latest = {c["id"]: c for c in run["changes"]}
-    groups = run["info"]["groups"]
-    members = {k for g in groups for k in g["members"]}
-    cards = [("g" + g["id"], g) for g in groups]
-    cards.extend((k, latest[k]) for k in run["info"]["active"] if k not in members)
+        return {}, b'{"links":{}}'
+    resolved = path.resolve()
+    sig = _db_stat_sig(resolved)
+    if sig is None:
+        return {}, b'{"links":{}}'
+    cache_key = str(resolved)
+    with _REPLAY_CACHE_LOCK:
+        hit = _REPLAY_LINKS_CACHE.get(cache_key)
+    if hit is not None and hit[0] == sig:
+        return hit[1], hit[2]
+
+    # Check persistent parse_cache (strictly opt-in via <home>/.agent-lens, off in --mock-only)
+    home_path = Path(home)
+    _pc = _parse_cache_module(home_path)
+    if _pc is not None:
+        pc_hit = _pc.cache_get(home_path, "replay_links_v1", "1", cache_key, sig)
+        if isinstance(pc_hit, dict):
+            resp_bytes = json.dumps({"links": pc_hit}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            with _REPLAY_CACHE_LOCK:
+                if len(_REPLAY_LINKS_CACHE) >= _MAX_REPLAY_CACHE_ENTRIES:
+                    _REPLAY_LINKS_CACHE.clear()
+                _REPLAY_LINKS_CACHE[cache_key] = (sig, pc_hit, resp_bytes)
+            return pc_hit, resp_bytes
+
+    # If the full run is already verified in memory, derive links directly without re-reading SQLite
+    with _REPLAY_CACHE_LOCK:
+        run_hit = _REPLAY_RUN_CACHE.get(cache_key)
+    if run_hit is not None and run_hit[0] == sig:
+        run = run_hit[1]
+        sources_map = {p["id"]: p["sid"] for p in run["packets"]}
+        latest = {c["id"]: c for c in run["changes"]}
+        groups = run["info"]["groups"]
+        members = {k for g in groups for k in g["members"]}
+        cards = [("g" + g["id"], g) for g in groups]
+        cards.extend((k, latest[k]) for k in run["info"]["active"] if k not in members)
+    else:
+        info_b, fp_str, pkt_bs, chg_bs, assembled, fast_verified = _read_run_verified_raw(resolved)
+        if fast_verified:
+            info = json.loads(info_b)
+            chgs = json.loads(b"[" + b",".join(chg_bs) + b"]")
+            latest = {c["id"]: c for c in chgs}
+            groups = info["groups"]
+            members = {k for g in groups for k in g["members"]}
+            cards = [("g" + g["id"], g) for g in groups]
+            cards.extend((k, latest[k]) for k in info["active"] if k not in members)
+            needed_refs = {pt["ref"] for _, card in cards for pt in card["points"]}
+            sources_map = {}
+            for raw_pkt in pkt_bs:
+                extracted = _extract_id_sid_fast(raw_pkt, needed_refs)
+                if extracted is not None:
+                    sources_map[extracted[0]] = extracted[1]
+        else:
+            info = json.loads(info_b)
+            packets_ = [json.loads(r) for r in pkt_bs]
+            chgs = [json.loads(r) for r in chg_bs]
+            if digest([info, packets_, chgs]) != fp_str:
+                raise ValueError("Replay fingerprint mismatch")
+            sources_map = {p["id"]: p["sid"] for p in packets_}
+            latest = {c["id"]: c for c in chgs}
+            groups = info["groups"]
+            members = {k for g in groups for k in g["members"]}
+            cards = [("g" + g["id"], g) for g in groups]
+            cards.extend((k, latest[k]) for k in info["active"] if k not in members)
+
     links = {}
     for key, card in cards:
-        for sid in {sources[p["ref"]] for p in card["points"]}:
+        for sid in {sources_map[p["ref"]] for p in card["points"]}:
             links.setdefault(sid, []).append(dict(id=key, title=card["title"]))
-    return links
+
+    resp_bytes = json.dumps({"links": links}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _REPLAY_CACHE_LOCK:
+        if len(_REPLAY_LINKS_CACHE) >= _MAX_REPLAY_CACHE_ENTRIES:
+            _REPLAY_LINKS_CACHE.clear()
+        _REPLAY_LINKS_CACHE[cache_key] = (sig, links, resp_bytes)
+    if _pc is not None:
+        _pc.cache_put(home_path, "replay_links_v1", "1", cache_key, sig, links)
+    return links, resp_bytes
 
 
-def published(home, engine=""):
+def session_links(home):
+    """Only current displayed citations, never inferred ownership or retired facts."""
+    links, _ = _session_links_cached(home)
+    return {sid: [dict(item) for item in items] for sid, items in links.items()}
+
+
+def session_links_json_bytes(home):
+    """Return pre-encoded UTF-8 JSON bytes for `{"links": ...}` (stat-validated)."""
+    _, resp_bytes = _session_links_cached(home)
+    return resp_bytes
+
+
+def _read_run_header_verified(path):
+    """Verify full SHA-256 fingerprint of a replay DB, parsing only `info` when canonical."""
+    resolved = path.resolve()
+    sig = _db_stat_sig(resolved)
+    cache_key = str(resolved)
+    if sig is not None:
+        with _REPLAY_CACHE_LOCK:
+            hit = _REPLAY_RUN_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]["info"], hit[1]["hash"]
+
+    info_b, fp_str, pkt_bs, chg_bs, assembled, fast_verified = _read_run_verified_raw(resolved)
+    if fast_verified:
+        return json.loads(info_b), fp_str
+    info = json.loads(info_b)
+    packets_ = [json.loads(r) for r in pkt_bs]
+    changes = [json.loads(r) for r in chg_bs]
+    if digest([info, packets_, changes]) != fp_str:
+        raise ValueError("Replay fingerprint mismatch")
+    return info, fp_str
+
+
+def _published_cached(home, engine=""):
     root = directory(home)
-    modes = [
-        key
-        for key, path in (
-            ("goals", root / "goals"),
-            ("strong", root / "strong"),
-            ("initial", root / "initial"),
-            ("local-goals", root / "local-goals"),
-            ("offline", root),
-        )
-        if (path / "result.sqlite").is_file()
-    ]
+    mode_specs = (
+        ("goals", root / "goals"),
+        ("strong", root / "strong"),
+        ("initial", root / "initial"),
+        ("local-goals", root / "local-goals"),
+        ("offline", root),
+    )
+    mode_sigs = []
+    modes = []
+    for key, mdir in mode_specs:
+        msig = _db_stat_sig(mdir / "result.sqlite")
+        mode_sigs.append((key, msig))
+        if msig is not None:
+            modes.append(key)
     if not modes:
-        return None
+        return None, None
     chosen = engine or modes[0]
     if chosen not in modes:
-        return None
+        return None, None
     folder = root if chosen == "offline" else root / chosen
     path = folder / "result.sqlite"
     if not path.is_file():
-        return None
-    result = read_run(path)
-    result["modes"] = modes
-    result["mode"] = chosen
+        return None, None
+
+    review = folder / "comparison.json"
+    prior_review = (root / "strong" / "comparison.json") if (chosen in ("goals", "local-goals") and "strong" in modes) else None
+    sa_mod = sys.modules.get("lens_data.session_archive")
+    lookup_fn = getattr(sa_mod, "lookup", None) if sa_mod is not None else None
+    lookup_id = id(lookup_fn) if lookup_fn is not None else 0
+    # Exclude -shm from conversations.db sig: SQLite updates -shm mtime on read-only opens.
+    archive_sig = _db_stat_sig(_archive_db_path(home), include_shm=False)
+
+    disk_sig = (
+        tuple(mode_sigs),
+        _single_file_stat_sig(review),
+        _single_file_stat_sig(prior_review) if prior_review is not None else None,
+        archive_sig,
+    )
+    pub_sig = (disk_sig, lookup_id)
+    cache_key = (str(root), chosen)
+    with _REPLAY_CACHE_LOCK:
+        hit = _REPLAY_PUBLISHED_CACHE.get(cache_key)
+    if hit is not None and hit[0] == pub_sig:
+        return hit[1], hit[2]
+
+    # Check persistent parse_cache (only if session_archive.lookup is not monkeypatched)
+    home_path = Path(home)
+    _pc = _parse_cache_module(home_path)
+    lookup_is_default = (lookup_fn is None) or (
+        getattr(lookup_fn, "__module__", "") == "lens_data.session_archive"
+        and getattr(lookup_fn, "__name__", "") == "lookup"
+    )
+    pc_key = f"{root}|{chosen}"
+    if _pc is not None and lookup_is_default:
+        pc_hit = _pc.cache_get(home_path, "replay_pub_v1", "1", pc_key, disk_sig)
+        if isinstance(pc_hit, str):
+            res_bytes = pc_hit.encode("utf-8")
+            resp_bytes = b'{"replay":' + res_bytes + b"}"
+            with _REPLAY_CACHE_LOCK:
+                if len(_REPLAY_PUBLISHED_CACHE) >= _MAX_REPLAY_CACHE_ENTRIES:
+                    _REPLAY_PUBLISHED_CACHE.clear()
+                _REPLAY_PUBLISHED_CACHE[cache_key] = (pub_sig, res_bytes, resp_bytes)
+            return res_bytes, resp_bytes
+
+    raw_run = _read_run_cached(path)
+    # Shallow/selective copy so _REPLAY_RUN_CACHE is never mutated
+    used = {p["ref"] for c in raw_run["changes"] for p in c["points"]}
+    changes_copy = [dict(c) for c in raw_run["changes"]]
+    packets_copy = [dict(p) for p in raw_run["packets"] if p["id"] in used]
+    result = {
+        "info": raw_run["info"],
+        "hash": raw_run["hash"],
+        "packets": packets_copy,
+        "changes": changes_copy,
+        "modes": list(modes),
+        "mode": chosen,
+    }
     # Evidence time and inference time differ. A model can see its whole batch.
     if chosen in ("strong", "goals", "initial"):
         from bisect import bisect_left
 
         windows = result["info"]["windows"]
         result["windows"] = windows
-        stamps = {p["id"]: p["ts"] for p in result["packets"]}
+        stamps = {p["id"]: p["ts"] for p in raw_run["packets"]}
         for change in result["changes"]:
             change["through"] = windows[bisect_left(windows, stamps[change["at"]])]
     # Keep unused source text off the UI endpoint.
-    used = {p["ref"] for c in result["changes"] for p in c["points"]}
-    result["packets"] = [p for p in result["packets"] if p["id"] in used]
     from ..session_archive import lookup
 
+    lookup_errored = False
     try:
         sessions = lookup(home, list({p["sid"] for p in result["packets"]}))
     except (sqlite3.Error, OSError):
         sessions = {}
+        lookup_errored = True
     for packet in result["packets"]:
         archived = sessions.get(packet["sid"].lower())
         packet["archived"] = bool(archived and 0 < packet["turn"] <= archived["turns"])
-    review = folder / "comparison.json"
     if review.is_file():
         comparison = json.loads(review.read_text())
         if comparison["hash"] == result["hash"]:
             result["comparison"] = comparison["topics"]
             if chosen in ("goals", "local-goals") and "strong" in modes:
                 prior = root / "strong"
-                old = read_run(prior / "result.sqlite")
+                old_info, old_hash = _read_run_header_verified(prior / "result.sqlite")
                 if (
-                    old["info"]["inputHash"] == result["info"]["inputHash"]
+                    old_info["inputHash"] == result["info"]["inputHash"]
                     and (prior / "comparison.json").is_file()
                 ):
                     previous = json.loads((prior / "comparison.json").read_text())
-                    if previous["hash"] == old["hash"]:
+                    if previous["hash"] == old_hash:
                         by_text = {
                             row["base"]: row
                             for topic in previous["topics"]
@@ -610,7 +901,33 @@ def published(home, engine=""):
                         for topic in result["comparison"]:
                             for row in topic["rows"]:
                                 row["previous"] = by_text.get(row["base"])
-    return result
+
+    res_str = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    res_bytes = res_str.encode("utf-8")
+    resp_bytes = b'{"replay":' + res_bytes + b"}"
+    if not lookup_errored:
+        final_lookup_id = id(lookup)
+        final_sig = (disk_sig, final_lookup_id)
+        with _REPLAY_CACHE_LOCK:
+            if len(_REPLAY_PUBLISHED_CACHE) >= _MAX_REPLAY_CACHE_ENTRIES:
+                _REPLAY_PUBLISHED_CACHE.clear()
+            _REPLAY_PUBLISHED_CACHE[cache_key] = (final_sig, res_bytes, resp_bytes)
+        if _pc is not None and getattr(lookup, "__module__", "") == "lens_data.session_archive" and getattr(lookup, "__name__", "") == "lookup":
+            _pc.cache_put(home_path, "replay_pub_v1", "1", pc_key, disk_sig, res_str)
+    return res_bytes, resp_bytes
+
+
+def published(home, engine=""):
+    res_bytes, _ = _published_cached(home, engine)
+    if res_bytes is None:
+        return None
+    return json.loads(res_bytes)
+
+
+def published_json_bytes(home, engine=""):
+    """Return pre-encoded UTF-8 JSON bytes for `{"replay": ...}` or `None` if unavailable."""
+    _, resp_bytes = _published_cached(home, engine)
+    return resp_bytes
 
 
 def main():

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { Activity, ChevronDown, ChevronUp, Coins, Database, Gauge, Layers } from "lucide-react";
 import { t, type Locale } from "../../i18n/locale";
 import type { UsageCurrency, UsageSummaryMetrics } from "../../types/usage";
@@ -13,7 +13,7 @@ export interface UsageSummaryCardsProps {
   locale: Locale;
 }
 
-export function UsageSummaryCards({
+export const UsageSummaryCards = memo(function UsageSummaryCards({
   summary,
   currency,
   exchangeRates,
@@ -160,4 +160,4 @@ export function UsageSummaryCards({
       </article>
     </section>
   );
-}
+});

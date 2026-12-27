@@ -318,6 +318,7 @@ const translated = {
   "sessions.archive.subject": "你想完成什么？",
   "sessions.archive.prompt": "你",
   "sessions.archive.noteOnly": "本机只保留了第一条提问。",
+  "sessions.archive.noTurns": "这条对话还没有可阅读的文字记录，可打开上方「运行详情」查看执行步骤。",
   "sessions.archive.summaryOnly": "这里只能读取 Trae CN 保存的摘要，无法查看逐字原文。",
   "sessions.archive.summaryCount": "{n} 条摘要",
   "sessions.archive.summaryNumber": "第 {turn} 条摘要",

@@ -1,32 +1,36 @@
 import { useSyncExternalStore } from "react";
 import type { ReadingArgs } from "./paired";
-import { ATTENTION_EN } from "./dict/attention.en";
-import { ATTENTION_ZH_CN } from "./dict/attention.zh-CN";
 import { COMMON_EN } from "./dict/common.en";
 import { COMMON_ZH_CN } from "./dict/common.zh-CN";
-import { GOALS_EN } from "./dict/goals.en";
-import { GOALS_ZH_CN } from "./dict/goals.zh-CN";
-import { GUIDE_EN } from "./dict/guide.en";
-import { GUIDE_ZH_CN } from "./dict/guide.zh-CN";
-import { INTAKE_EN } from "./dict/intake.en";
-import { INTAKE_ZH_CN } from "./dict/intake.zh-CN";
-import { MANAGE_EN } from "./dict/manage.en";
-import { MANAGE_ZH_CN } from "./dict/manage.zh-CN";
-import { MATTERS_EN } from "./dict/matters.en";
-import { MATTERS_ZH_CN } from "./dict/matters.zh-CN";
-import { SESSIONS_EN } from "./dict/sessions.en";
-import { SESSIONS_ZH_CN } from "./dict/sessions.zh-CN";
-import { USAGE_EN } from "./dict/usage.en";
-import { USAGE_ZH_CN } from "./dict/usage.zh-CN";
+import type { MATTERS_EN } from "./dict/matters.en";
+import type { SESSIONS_EN } from "./dict/sessions.en";
 
 export type Locale = "en" | "zh-CN";
 export const DEFAULT_LOCALE: Locale = "en";
 export const LOCALE_STORAGE_KEY = "tp-lens-locale";
 
 const DICTIONARIES: Record<Locale, Record<string, string>> = {
-  en: { ...COMMON_EN, ...ATTENTION_EN, ...GOALS_EN, ...INTAKE_EN, ...MATTERS_EN, ...SESSIONS_EN, ...MANAGE_EN, ...GUIDE_EN, ...USAGE_EN },
-  "zh-CN": { ...COMMON_ZH_CN, ...ATTENTION_ZH_CN, ...GOALS_ZH_CN, ...INTAKE_ZH_CN, ...MATTERS_ZH_CN, ...SESSIONS_ZH_CN, ...MANAGE_ZH_CN, ...GUIDE_ZH_CN, ...USAGE_ZH_CN },
+  en: { ...COMMON_EN },
+  "zh-CN": { ...COMMON_ZH_CN },
 };
+
+const registeredNamespaces = new Set<string>();
+
+/**
+ * Synchronously registers a paired EN + zh-CN dictionary domain at route-module
+ * evaluation time. Both locales are always registered together so EN <-> zh-CN
+ * toggles remain instant (0 ms, 0 network requests, full state preserved).
+ */
+export function registerDictionary(
+  namespace: string,
+  en: Record<string, string>,
+  zhCN: Record<string, string>,
+): void {
+  if (registeredNamespaces.has(namespace)) return;
+  registeredNamespaces.add(namespace);
+  Object.assign(DICTIONARIES.en, en);
+  Object.assign(DICTIONARIES["zh-CN"], zhCN);
+}
 
 export function normalizeLocale(raw: string | null | undefined): Locale | null {
   const cleaned = (raw || "").trim().toLowerCase();

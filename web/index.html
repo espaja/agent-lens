@@ -8,6 +8,91 @@
     <meta name="theme-color" content="#F3F1EB" />
     <link rel="icon" type="image/svg+xml" href="/backread.svg" />
     <title>Backread</title>
+    <script>
+      (function () {
+        try {
+          var p = new URLSearchParams(location.search);
+          if (p.has("mockState")) return;
+          var path = (location.pathname || "/").replace(/\/+$/, "") || "/";
+          var urls = [];
+          if (path === "/") {
+            var v = (p.get("view") || "").trim().toLowerCase();
+            if (v === "activity") {
+              urls = ["/api/matters"];
+            } else if (v !== "usage") {
+              urls = ["/api/recent-work?view=reading"];
+            }
+          } else if (path === "/matters" || path.indexOf("/matters/") === 0) {
+            if (!p.has("replay") && (p.get("view") || "").trim() !== "intake") {
+              urls = ["/api/matters", "/api/matters/playbooks"];
+            }
+          } else if (path === "/sessions" || path.indexOf("/sessions/") === 0) {
+            if ((p.get("diagnose") || "").trim() !== "1" && !(p.get("ref") || "").trim()) {
+              urls = [
+                "/api/conversations?q=&app=&system=0&offset=0",
+                "/api/matters",
+                "/api/replay/links",
+              ];
+            }
+          } else if (path === "/manage" || path.indexOf("/manage/") === 0) {
+            urls = ["/api/manage/inventory?usage=0"];
+          }
+          if (!urls.length) return;
+          var store = {};
+          var now = Date.now();
+          for (var i = 0; i < urls.length; i++) {
+            (function (u) {
+              var ac = typeof AbortController === "function" ? new AbortController() : null;
+              var entry = {
+                at: now,
+                ac: ac,
+                resolved: null,
+                p: null,
+              };
+              entry.p = fetch(u, {
+                headers: { Accept: "application/json" },
+                cache: "no-store",
+                signal: ac ? ac.signal : undefined,
+              }).then(
+                function (r) {
+                  if (r.status !== 200) {
+                    delete store[u];
+                    return null;
+                  }
+                  return r.json().then(
+                    function (d) {
+                      if (
+                        !d ||
+                        typeof d !== "object" ||
+                        d.ok === false ||
+                        (u === "/api/matters" && !Array.isArray(d.matters)) ||
+                        (u === "/api/matters/playbooks" && !Array.isArray(d.playbooks))
+                      ) {
+                        delete store[u];
+                        return null;
+                      }
+                      var ok = { ok: true, data: d };
+                      if (store[u] === entry) entry.resolved = ok;
+                      return ok;
+                    },
+                    function () {
+                      delete store[u];
+                      return null;
+                    },
+                  );
+                },
+                function () {
+                  delete store[u];
+                  return null;
+                },
+              );
+              store[u] = entry;
+            })(urls[i]);
+          }
+          window.__BR_BOOT = store;
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

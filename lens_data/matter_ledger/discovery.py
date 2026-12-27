@@ -540,6 +540,131 @@ def hydrate_linked_sessions(
     return hydrated
 
 
+def _collect_workspace_artifact_candidates(
+    candidate_repos: Sequence[Tuple[str, str]],
+    bound_repo_set: set[str],
+    kw_low: str,
+    eff_home: pathlib.Path,
+    seen_doc_paths: set[str],
+) -> List[Dict[str, Any]]:
+    """Read-only discovery of active `.agent-artifacts/` docs and verified evidence candidates."""
+    from ..workspace_artifacts import ARTIFACT_DIR_NAME, discover_workspace_artifacts
+
+    found: List[Dict[str, Any]] = []
+    for fp, ws_lbl in candidate_repos:
+        art_dir = os.path.join(fp, ARTIFACT_DIR_NAME)
+        if not os.path.isdir(art_dir) or os.path.islink(art_dir):
+            continue
+        is_bound = fp in bound_repo_set
+        repo_kw_hit = bool(kw_low) and (kw_low in fp.lower() or kw_low in ws_lbl.lower())
+        disc = discover_workspace_artifacts(fp, home_dir=eff_home)
+        if not disc.get("present"):
+            continue
+        manifest = disc.get("manifest") if isinstance(disc.get("manifest"), Mapping) else {}
+        active_tid = str(manifest.get("activeTaskId") or "").strip().lower()
+        tasks = list(disc.get("tasks") or ())
+
+        # Determine which tasks to surface (prioritize active task, or tasks matching query)
+        selected_tasks: List[Mapping[str, Any]] = []
+        for task in tasks:
+            tid = str(task.get("taskId") or "").strip().lower()
+            is_active = bool(task.get("isActive")) or (bool(active_tid) and tid == active_tid)
+            spec_title = str((task.get("spec") or {}).get("title") or "").lower()
+            plan_title = str((task.get("plan") or {}).get("title") or "").lower()
+            task_kw_hit = bool(kw_low) and (kw_low in tid or kw_low in spec_title or kw_low in plan_title)
+            if is_active or task_kw_hit or (is_bound and not active_tid):
+                selected_tasks.append(task)
+
+        repo_name = os.path.basename(fp.rstrip("/")) or ws_lbl or fp
+        selected_tids = {str(t.get("taskId") or "").strip().lower() for t in selected_tasks}
+
+        # 1. Active/matching task spec.md and plan.md
+        for task in selected_tasks:
+            tid = str(task.get("taskId") or "").strip()
+            for doc_key, fname in (("spec", "spec.md"), ("plan", "plan.md")):
+                doc_meta = task.get(doc_key)
+                if not isinstance(doc_meta, Mapping) or not doc_meta.get("exists"):
+                    continue
+                full_p = str(doc_meta.get("path") or "")
+                if not full_p or full_p in seen_doc_paths:
+                    continue
+                if not (is_bound or repo_kw_hit or (kw_low and (kw_low in tid.lower() or kw_low in fname or kw_low in str(doc_meta.get("title") or "").lower()))):
+                    continue
+                seen_doc_paths.add(full_p)
+                found.append(
+                    {
+                        "kind": "doc",
+                        "label": f"{tid}/{fname}",
+                        "path": full_p,
+                        "updatedDate": str(doc_meta.get("updatedAt") or "")[:10],
+                        "note": f"{repo_name}/{doc_meta.get('relPath') or f'{ARTIFACT_DIR_NAME}/tasks/{tid}/{fname}'}",
+                        "taskId": tid,
+                        "source": "workspace_artifacts",
+                    }
+                )
+
+        # 2. Append-only handoffs.jsonl
+        handoffs_path = str(disc.get("handoffsPath") or "")
+        if disc.get("handoffsPresent") and handoffs_path and handoffs_path not in seen_doc_paths:
+            ho_list = disc.get("handoffs") or ()
+            ho_kw_hit = bool(kw_low) and (
+                kw_low in "handoffs.jsonl"
+                or any(kw_low in str(h.get("taskId") or "").lower() or kw_low in str(h.get("summary") or "").lower() for h in ho_list)
+            )
+            if is_bound or repo_kw_hit or ho_kw_hit:
+                try:
+                    st_ho = os.stat(handoffs_path)
+                    dt_ho = datetime.datetime.fromtimestamp(st_ho.st_mtime).strftime("%Y-%m-%d")
+                except OSError:
+                    dt_ho = ""
+                seen_doc_paths.add(handoffs_path)
+                found.append(
+                    {
+                        "kind": "doc",
+                        "label": "handoffs.jsonl",
+                        "path": handoffs_path,
+                        "updatedDate": dt_ho,
+                        "note": f"{repo_name}/{ARTIFACT_DIR_NAME}/handoffs.jsonl ({len(ho_list)} entries)",
+                        "source": "workspace_artifacts",
+                    }
+                )
+
+        # 3. Verified script evidence JSON only (tampered/untrusted evidence is NEVER surfaced as verified!)
+        for ev in disc.get("evidence") or ():
+            if ev.get("integrityValid") is not True or ev.get("producerValid") is not True:
+                continue
+            ev_path = str(ev.get("path") or "")
+            if not ev_path or ev_path in seen_doc_paths:
+                continue
+            ev_tid = str(ev.get("taskId") or "").strip()
+            ev_run = str(ev.get("runId") or "").strip()
+            ev_kw_hit = bool(kw_low) and (
+                kw_low in ev_tid.lower()
+                or kw_low in ev_run.lower()
+                or kw_low in str(ev.get("commandStr") or "").lower()
+            )
+            in_selected = (not selected_tids) or (ev_tid.lower() in selected_tids)
+            if (is_bound and in_selected) or repo_kw_hit or ev_kw_hit:
+                seen_doc_paths.add(ev_path)
+                status_tag = "passed" if ev.get("passed") else "failed"
+                found.append(
+                    {
+                        "kind": "evidence",
+                        "label": f"{ev_tid}/{ev_run}.json" if ev_run else os.path.basename(ev_path),
+                        "path": ev_path,
+                        "updatedDate": str(ev.get("ts") or "")[:10],
+                        "note": f"{repo_name}/{ev.get('relPath') or f'{ARTIFACT_DIR_NAME}/evidence'} ({status_tag})",
+                        "taskId": ev_tid,
+                        "runId": ev_run,
+                        "passed": bool(ev.get("passed")),
+                        "integrityValid": True,
+                        "provenance": "script_evidence",
+                        "source": "workspace_artifacts",
+                    }
+                )
+    return found
+
+
 def discover_local_candidates(
     query: str,
     *,
@@ -602,6 +727,7 @@ def discover_local_candidates(
                     "venv",
                     "_openmontage-src",
                     "objects",
+                    ".agent-artifacts",
                 )
             ]
             in_bound_repo = any(norm_root == br or norm_root.startswith(br + "/") for br in bound_repo_set)
@@ -675,8 +801,17 @@ def discover_local_candidates(
             except (OSError, subprocess.SubprocessError):
                 branches_out = branches_out
 
+    artifact_docs = _collect_workspace_artifact_candidates(
+        candidate_repos,
+        bound_repo_set,
+        kw_low,
+        eff_home,
+        seen_doc_paths,
+    )
     docs_out.sort(key=lambda d: (0 if d["kind"] == "doc" else 1, d.get("updatedDate") or ""), reverse=False)
     docs_out.sort(key=lambda d: d.get("updatedDate") or "", reverse=True)
+    # Surface read-only workspace artifact candidates first so bound repos always expose spec/plan/handoffs/evidence
+    docs_out = [*artifact_docs, *docs_out]
 
     sessions_out: List[Dict[str, Any]] = []
     seen_sids: set[str] = set()

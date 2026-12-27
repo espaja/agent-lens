@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Flame, Gauge } from "lucide-react";
 import { t, type Locale } from "../../i18n/locale";
 import type { UsageBillingBlock, UsageCurrency, UsageQuotaItem } from "../../types/usage";
@@ -17,7 +18,7 @@ export interface UsageQuotaStripProps {
   locale: Locale;
 }
 
-export function UsageQuotaStrip({
+export const UsageQuotaStrip = memo(function UsageQuotaStrip({
   quotas,
   activeBlock,
   currency,
@@ -147,4 +148,4 @@ export function UsageQuotaStrip({
       </article>
     </section>
   );
-}
+});

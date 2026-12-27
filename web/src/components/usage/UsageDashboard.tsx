@@ -1,8 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import "../../i18n/registerUsage";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Command, RefreshCw } from "lucide-react";
+import {
+  consumeNavHandoff,
+  consumeNavHandoffSync,
+  getNavToken,
+  hasUrlMockStateParam,
+} from "../../api/bootFetch";
 import { ApiError } from "../../api/client";
 import { fetchUsageDashboard } from "../../api/usageClient";
 import { t, useLocale } from "../../i18n/locale";
+import { notifyRouteSettled, useRouteChunkState } from "../../routeRegistry";
 import type {
   UsageCurrency,
   UsageDashboardResponse,
@@ -10,7 +18,6 @@ import type {
   UsageMetricKey,
   UsageRangeKey,
 } from "../../types/usage";
-import { RequestDetailDrawer } from "./RequestDetailDrawer";
 import { UsageHeatmap } from "./UsageHeatmap";
 import { UsageLiveStrip } from "./UsageLiveStrip";
 import { UsageQuotaStrip } from "./UsageQuotaStrip";
@@ -18,9 +25,15 @@ import { UsageSummaryCards } from "./UsageSummaryCards";
 import { UsageTables, type UsageDetailTab } from "./UsageTables";
 import { UsageTrendChart } from "./UsageTrendChart";
 import { DateRangePicker } from "./primitives/DateRangePicker";
-import { UsageCommandPalette } from "./primitives/UsageCommandPalette";
 import { UsageToastStack, useUsageToasts } from "./primitives/UsageToastStack";
 import { formatCount } from "./format";
+
+const DEFAULT_EXCHANGE_RATES: Record<UsageCurrency, number> = {
+  USD: 1,
+  CNY: 7.25,
+  EUR: 0.92,
+  JPY: 152,
+};
 
 export interface UsageDashboardProps {
   mockState: string | null;
@@ -54,14 +67,24 @@ function readStoredPrefs(): StoredPrefs {
   }
 }
 
-export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps) {
+export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps) {
   const locale = useLocale();
   const initialPrefs = useRef<StoredPrefs>(readStoredPrefs()).current;
+  const mountNavTokenRef = useRef<number>(getNavToken());
   const { toasts, push: pushToast, dismiss: dismissToast } = useUsageToasts();
 
+  const [syncClickData] = useState<UsageDashboardResponse | null>(() => {
+    if (mockState || hasUrlMockStateParam()) return null;
+    const initRange = initialPrefs.range ?? "7d";
+    return consumeNavHandoffSync<UsageDashboardResponse>(
+      `/api/usage?range=${encodeURIComponent(initRange)}&limit=50`,
+      mountNavTokenRef.current,
+    );
+  });
+
   const [range, setRange] = useState<UsageRangeKey>(initialPrefs.range ?? "7d");
-  const [customStart, setCustomStart] = useState<string>("");
-  const [customEnd, setCustomEnd] = useState<string>("");
+  const [customStart, setCustomStart] = useState<string>(() => syncClickData?.startDate ?? "");
+  const [customEnd, setCustomEnd] = useState<string>(() => syncClickData?.endDate ?? "");
   const [agent, setAgent] = useState<string>("");
   const [model, setModel] = useState<string>("");
   const [workspace, setWorkspace] = useState<string>("");
@@ -71,12 +94,23 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
   const [logOffset, setLogOffset] = useState<number>(0);
   const [selectedLog, setSelectedLog] = useState<UsageLogItem | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
+  const {
+    Component: LazyRequestDetailDrawer,
+    error: drawerChunkError,
+    retry: retryDrawerChunk,
+  } = useRouteChunkState(selectedLog ? "usage-drawer" : null);
+  const {
+    Component: LazyUsageCommandPalette,
+    error: cmdkChunkError,
+    retry: retryCmdkChunk,
+  } = useRouteChunkState(cmdkOpen ? "usage-cmdk" : null);
 
-  const [data, setData] = useState<UsageDashboardResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [data, setData] = useState<UsageDashboardResponse | null>(syncClickData);
+  const [loading, setLoading] = useState<boolean>(() => !syncClickData);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState<number>(0);
+  const skipInitialFetchRef = useRef<boolean>(Boolean(syncClickData));
   const forceRefreshNextRef = useRef<boolean>(false);
   const announceSyncToastRef = useRef<boolean>(false);
 
@@ -109,22 +143,13 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Gentle 10s live polling while tab is visible so Live Sessions & RollingNumber KPIs tick smoothly
-  useEffect(() => {
-    if (mockState) return;
-    const id = window.setInterval(() => {
-      if (!document.hidden) {
-        setReloadTick((n) => n + 1);
-      }
-    }, LIVE_POLL_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [mockState]);
-
   const effectiveStart = range === "custom" ? customStart : "";
   const effectiveEnd = range === "custom" ? customEnd : "";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controller = new AbortController();
+    let pollTimer: number | undefined;
+    let visibilityListener: (() => void) | null = null;
     const shouldForce = forceRefreshNextRef.current;
     const wantToast = announceSyncToastRef.current;
     forceRefreshNextRef.current = false;
@@ -132,27 +157,99 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
     if (shouldForce) setSyncing(true);
     else if (!data) setLoading(true);
 
-    fetchUsageDashboard(
-      {
-        range,
-        start: effectiveStart || undefined,
-        end: effectiveEnd || undefined,
-        agent: agent || undefined,
-        model: model || undefined,
-        workspace: workspace || undefined,
-        limit: 50,
-        offset: logOffset,
-        refresh: shouldForce,
-        mockState,
-      },
-      controller.signal,
-    )
+    const scheduleNextPoll = () => {
+      if (controller.signal.aborted || mockState) return;
+      pollTimer = window.setTimeout(() => {
+        if (controller.signal.aborted) return;
+        if (!document.hidden) {
+          setReloadTick((n) => n + 1);
+        } else {
+          visibilityListener = () => {
+            if (!document.hidden && !controller.signal.aborted) {
+              if (visibilityListener) {
+                document.removeEventListener("visibilitychange", visibilityListener);
+                visibilityListener = null;
+              }
+              setReloadTick((n) => n + 1);
+            }
+          };
+          document.addEventListener("visibilitychange", visibilityListener);
+        }
+      }, LIVE_POLL_INTERVAL_MS);
+    };
+
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      notifyRouteSettled();
+      scheduleNextPoll();
+      return () => {
+        controller.abort();
+        if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+        if (visibilityListener) document.removeEventListener("visibilitychange", visibilityListener);
+      };
+    }
+
+    const canUseClickHandoff =
+      reloadTick === 0 &&
+      !shouldForce &&
+      !effectiveStart &&
+      !effectiveEnd &&
+      !agent &&
+      !model &&
+      !workspace &&
+      logOffset === 0 &&
+      !mockState &&
+      !hasUrlMockStateParam();
+
+    const initialUsageUrl = `/api/usage?range=${encodeURIComponent(range)}&limit=50`;
+    const reqPromise: Promise<UsageDashboardResponse> = canUseClickHandoff
+      ? consumeNavHandoff<UsageDashboardResponse>(
+          initialUsageUrl,
+          controller.signal,
+          mountNavTokenRef.current,
+        ).then(
+          (handed) =>
+            handed ??
+            fetchUsageDashboard(
+              {
+                range,
+                start: effectiveStart || undefined,
+                end: effectiveEnd || undefined,
+                agent: agent || undefined,
+                model: model || undefined,
+                workspace: workspace || undefined,
+                limit: 50,
+                offset: logOffset,
+                refresh: shouldForce,
+                mockState,
+              },
+              controller.signal,
+            ),
+        )
+      : fetchUsageDashboard(
+          {
+            range,
+            start: effectiveStart || undefined,
+            end: effectiveEnd || undefined,
+            agent: agent || undefined,
+            model: model || undefined,
+            workspace: workspace || undefined,
+            limit: 50,
+            offset: logOffset,
+            refresh: shouldForce,
+            mockState,
+          },
+          controller.signal,
+        );
+
+    reqPromise
       .then((res) => {
         if (!controller.signal.aborted) {
           setData(res);
           setError(null);
           setLoading(false);
           setSyncing(false);
+          notifyRouteSettled();
           if (!customStart) setCustomStart(res.startDate);
           if (!customEnd) setCustomEnd(res.endDate);
           if (wantToast) {
@@ -186,9 +283,16 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
             pushToast(t("usage.status.error", undefined, locale), { detail: msg, tone: "error" });
           }
         }
+      })
+      .finally(() => {
+        scheduleNextPoll();
       });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      if (visibilityListener) document.removeEventListener("visibilitychange", visibilityListener);
+    };
   }, [range, effectiveStart, effectiveEnd, agent, model, workspace, logOffset, mockState, reloadTick]);
 
   const handleManualSync = useCallback(() => {
@@ -220,7 +324,7 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
   }, [locale, pushToast]);
 
   const effectiveCurrency: UsageCurrency = currencyOverride ?? data?.currency ?? "USD";
-  const exchangeRates = data?.exchangeRates ?? { USD: 1, CNY: 7.25, EUR: 0.92, JPY: 152 };
+  const exchangeRates = data?.exchangeRates ?? DEFAULT_EXCHANGE_RATES;
 
   return (
     <div className="usg-shell" data-slot="usage-dashboard">
@@ -474,50 +578,70 @@ export function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps
             }}
           />
 
-          <RequestDetailDrawer
-            item={selectedLog}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
-            onClose={() => setSelectedLog(null)}
-            onOpenSession={onOpenSession}
-          />
+          {selectedLog &&
+            (LazyRequestDetailDrawer ? (
+              <LazyRequestDetailDrawer
+                item={selectedLog}
+                currency={effectiveCurrency}
+                exchangeRates={exchangeRates}
+                locale={locale}
+                onClose={() => setSelectedLog(null)}
+                onOpenSession={onOpenSession}
+              />
+            ) : drawerChunkError ? (
+              <div role="alert" className="usg-notice">
+                <span>{t("usage.status.error", undefined, locale)}</span>
+                <button type="button" className="usg-sync-btn" onClick={retryDrawerChunk}>
+                  {t("common.action.retry", undefined, locale)}
+                </button>
+              </div>
+            ) : null)}
 
-          <UsageCommandPalette
-            open={cmdkOpen}
-            onClose={() => setCmdkOpen(false)}
-            locale={locale}
-            liveSessions={data.liveSessions ?? []}
-            models={data.filterOptions.models}
-            workspaces={data.filterOptions.workspaces}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            onSelectRange={(rk) => {
-              setRange(rk);
-              setLogOffset(0);
-            }}
-            onSelectAgent={(ag) => {
-              setAgent(ag);
-              setLogOffset(0);
-            }}
-            onSelectModel={(m) => {
-              setModel(m);
-              setLogOffset(0);
-            }}
-            onSelectWorkspace={(wsId) => {
-              setWorkspace(wsId);
-              setLogOffset(0);
-            }}
-            onSelectMetric={setMetric}
-            onSelectCurrency={setCurrencyOverride}
-            onSync={handleManualSync}
-            onResetFilters={handleResetFilters}
-            onOpenSession={onOpenSession}
-          />
+          {cmdkOpen &&
+            (LazyUsageCommandPalette ? (
+              <LazyUsageCommandPalette
+                open={cmdkOpen}
+                onClose={() => setCmdkOpen(false)}
+                locale={locale}
+                liveSessions={data.liveSessions ?? []}
+                models={data.filterOptions.models}
+                workspaces={data.filterOptions.workspaces}
+                currency={effectiveCurrency}
+                exchangeRates={exchangeRates}
+                onSelectRange={(rk: UsageRangeKey) => {
+                  setRange(rk);
+                  setLogOffset(0);
+                }}
+                onSelectAgent={(ag: string) => {
+                  setAgent(ag);
+                  setLogOffset(0);
+                }}
+                onSelectModel={(m: string) => {
+                  setModel(m);
+                  setLogOffset(0);
+                }}
+                onSelectWorkspace={(wsId: string) => {
+                  setWorkspace(wsId);
+                  setLogOffset(0);
+                }}
+                onSelectMetric={setMetric}
+                onSelectCurrency={setCurrencyOverride}
+                onSync={handleManualSync}
+                onResetFilters={handleResetFilters}
+                onOpenSession={onOpenSession}
+              />
+            ) : cmdkChunkError ? (
+              <div role="alert" className="usg-notice">
+                <span>{t("usage.status.error", undefined, locale)}</span>
+                <button type="button" className="usg-sync-btn" onClick={retryCmdkChunk}>
+                  {t("common.action.retry", undefined, locale)}
+                </button>
+              </div>
+            ) : null)}
         </>
       ) : null}
 
       <UsageToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
-}
+});

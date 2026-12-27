@@ -17,9 +17,6 @@ const webPort =
 
 export default defineConfig({
   plugins: [react()],
-  // A2UI 0.19 traverses Zod 3 child-list metadata. Use the compatibility
-  // entry point shipped with the pinned Zod 4 package across the catalog.
-  resolve: { alias: [{ find: /^zod$/, replacement: "zod/v3" }] },
   server: {
     host: "127.0.0.1",
     port: webPort,
@@ -32,9 +29,31 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    manifest: true,
     sourcemap: false,
     rollupOptions: {
-      output: { manualChunks: { react: ["react", "react-dom", "react-dom/client"] } },
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("/node_modules/react/") ||
+            id.includes("/node_modules/react-dom/") ||
+            id.includes("/node_modules/scheduler/") ||
+            id.includes("/node_modules/lucide-react/") ||
+            id.includes("/src/components/ui/useDialogSurface") ||
+            id.includes("/src/components/ui/useRovingTabs") ||
+            id.includes("/src/components/manage/useClipboardCopy") ||
+            id.includes("/src/utils/timeLabels") ||
+            id.includes("/src/utils/matterCopy") ||
+            id.includes("/src/components/usage/format") ||
+            id.includes("/src/api/checkupClient") ||
+            id.includes("/src/api/attentionClient") ||
+            id.includes("/src/api/mattersClient")
+          ) {
+            return "react";
+          }
+          return undefined;
+        },
+      },
     },
   },
 });

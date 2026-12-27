@@ -1,13 +1,36 @@
-import "../styles/session-page.css";
+import "../i18n/registerSessions";
+import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
+import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { ApiError, createJsonHttpClient } from "../api/client";
 import { appendMatterTrace, bufferUnassignedTrace, fetchMatters, seedMatter } from "../api/mattersClient";
-import { t, useLocale, type Locale } from "../i18n/locale";
+import { loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
 import type { MatterProfileItem } from "../types/matters";
 import { localized, matterError } from "../utils/matterCopy";
-import { SessionsWorkspace, type SessionsWorkspaceProps } from "./SessionsWorkspace";
+import { formatMonthDayTime23, formatMonthDayYear } from "../utils/timeLabels";
+import type { SessionsWorkspaceProps } from "./SessionsWorkspace";
+
+registerDictionary(
+  "sessions-cross-route",
+  {
+    "matters.filter.unassigned": "Inbox",
+    "matters.action.save": "Save",
+    "matters.drawer.turnsCount": "{n} turns",
+    "matters.drawer.nextActionStepPrefix": "Next step",
+    "matters.notice.saved": "Saved",
+    "matters.drawer.noTurn": "Original turn unavailable",
+  },
+  {
+    "matters.filter.unassigned": "待归属",
+    "matters.action.save": "保存",
+    "matters.drawer.turnsCount": "{n} 轮",
+    "matters.drawer.nextActionStepPrefix": "下一步",
+    "matters.notice.saved": "已更新",
+    "matters.drawer.noTurn": "原轮次不可用",
+  },
+);
 
 type Chat = {
   system?: number;
@@ -40,11 +63,22 @@ type Thread = {
 };
 
 const ConversationText = lazy(() => import("./ConversationText"));
+const preloadConversationText = () => {
+  void import("./ConversationText").catch(() => undefined);
+};
 const service = createJsonHttpClient({
   strictJson: true,
   buildError: (status) => new ApiError("archive", { status }),
 });
 const endpoint = "/api/conversations";
+const INITIAL_ARCHIVE_URL = "/api/conversations?q=&app=&system=0&offset=0";
+function formatRowDate(ms: number, locale: Locale): string {
+  return formatMonthDayYear(new Date(ms), locale === "zh-CN");
+}
+
+function formatTurnTime(ms: number, locale: Locale): string {
+  return formatMonthDayTime23(new Date(ms), locale === "zh-CN");
+}
 
 function countOf(chat: Chat) {
   if (chat.turns === 1) return t(chat.summaries ? "sessions.archive.oneSummary" : "sessions.archive.oneTurn");
@@ -232,7 +266,7 @@ function LinkTurn({
   );
 }
 
-export function ConversationArchive(
+export const ConversationArchive = memo(function ConversationArchive(
   props: SessionsWorkspaceProps & {
     diagnose?: boolean;
     reading?: { ref: string; revision: string };
@@ -241,6 +275,7 @@ export function ConversationArchive(
   },
 ) {
   const locale = useLocale();
+  const mountNavTokenRef = useRef<number>(getNavToken());
   const [diagnostics, setDiagnostics] = useState(Boolean(props.diagnose));
   useEffect(() => setDiagnostics(Boolean(props.diagnose)), [props.diagnose, props.sessionFilter]);
   const [query, setQuery] = useState("");
@@ -248,7 +283,13 @@ export function ConversationArchive(
   const [app, setApp] = useState("");
   const [system, setSystem] = useState(false);
   const [offset, setOffset] = useState(0);
-  const [results, setResults] = useState<Results | null>(null);
+  const [bootResults] = useState<Results | null>(() =>
+    !props.mockState && !hasUrlMockStateParam() && !props.diagnose && !props.reading
+      ? consumeBootOrNavSync<Results>(INITIAL_ARCHIVE_URL, mountNavTokenRef.current)
+      : null,
+  );
+  const [results, setResults] = useState<Results | null>(bootResults);
+  const skipInitialListRef = useRef(Boolean(bootResults));
   const [selected, setSelected] = useState(props.sessionFilter ?? "");
   const [turn, setTurn] = useState(props.turnFilter ?? 1);
   const [thread, setThread] = useState<Thread | null>(null);
@@ -263,6 +304,12 @@ export function ConversationArchive(
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const legacy = Boolean(unsupported || props.mockState);
+  const needsWorkspace = legacy || diagnostics;
+  const {
+    Component: LazySessionsWorkspace,
+    error: workspaceChunkError,
+    retry: retryWorkspaceChunk,
+  } = useRouteChunkState(needsWorkspace ? "sessions-workspace" : null);
   const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
   // Searching can show a match in the list without opening a conversation.
   // Read one matching page only, initially the first hit, then the focused row.
@@ -295,8 +342,13 @@ export function ConversationArchive(
     const timer = window.setTimeout(() => setSearch(query.trim()), 220);
     return () => window.clearTimeout(timer);
   }, [query]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (legacy || citation) return;
+    if (skipInitialListRef.current && !search && !app && !system && offset === 0 && refresh === 0) {
+      skipInitialListRef.current = false;
+      notifyRouteSettled();
+      return;
+    }
     const controller = new AbortController();
     const params = new URLSearchParams({
       q: search,
@@ -304,13 +356,25 @@ export function ConversationArchive(
       system: system ? "1" : "0",
       offset: String(offset),
     });
+    const url = endpoint + "?" + params;
     setLoading(true);
-    service
-      .get<Results>(endpoint + "?" + params, controller.signal, { cache: false })
+    const loadList = async () => {
+      if (url === INITIAL_ARCHIVE_URL && refresh === 0 && !hasUrlMockStateParam()) {
+        const booted = await consumeBootOrNav<Results>(
+          url,
+          controller.signal,
+          mountNavTokenRef.current,
+        );
+        if (booted) return booted;
+      }
+      return service.get<Results>(url, controller.signal, { cache: false });
+    };
+    loadList()
       .then((r) => {
         if (controller.signal.aborted) return;
         setResults((old) => (offset && old ? { ...r, items: [...old.items, ...r.items] } : r));
         if (!offset && list.current) list.current.scrollTop = 0;
+        notifyRouteSettled();
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -424,8 +488,28 @@ export function ConversationArchive(
     props.onChooseTurn(id, index);
     setNotice("");
   }
-  if (legacy) return <SessionsWorkspace {...props} />;
-  if (diagnostics)
+  if (legacy) {
+    if (!LazySessionsWorkspace) {
+      return workspaceChunkError ? (
+        <div className="state-panel" role="alert">
+          <p>
+            {locale === "zh-CN"
+              ? "会话工作台加载失败，请重试。"
+              : "Could not load the sessions workspace. Please retry."}
+          </p>
+          <button type="button" className="mt-btn" onClick={retryWorkspaceChunk}>
+            {t("common.action.retry", undefined, locale)}
+          </button>
+        </div>
+      ) : (
+        <div className="state-panel" role="status">
+          {t("common.status.loading")}
+        </div>
+      );
+    }
+    return <LazySessionsWorkspace {...props} />;
+  }
+  if (diagnostics) {
     return (
       <div className="chat-diagnostics">
         <button
@@ -438,9 +522,27 @@ export function ConversationArchive(
           <ChevronLeft size={16} />
           {t("sessions.archive.back")}
         </button>
-        <SessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={props.turnFilter} />
+        {LazySessionsWorkspace ? (
+          <LazySessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={props.turnFilter} />
+        ) : workspaceChunkError ? (
+          <div className="state-panel" role="alert">
+            <p>
+              {locale === "zh-CN"
+                ? "诊断视图加载失败，请重试。"
+                : "Could not load diagnostics. Please retry."}
+            </p>
+            <button type="button" className="mt-btn" onClick={retryWorkspaceChunk}>
+              {t("common.action.retry", undefined, locale)}
+            </button>
+          </div>
+        ) : (
+          <div className="state-panel" role="status">
+            {t("common.status.loading")}
+          </div>
+        )}
       </div>
     );
+  }
   return (
     <section
       className="mt-shell chat-shell chat-page"
@@ -452,7 +554,12 @@ export function ConversationArchive(
           <div className="mt-section-head">
             <h1 className="mt-section-heading">{t("sessions.archive.title")}</h1>
             <div className="chat-tools">
-              <button className="mt-btn mt-btn-quiet" onClick={() => setDiagnostics(true)}>
+              <button
+                className="mt-btn mt-btn-quiet"
+                onPointerOver={() => void loadRouteChunk("sessions-workspace").catch(() => undefined)}
+                onFocus={() => void loadRouteChunk("sessions-workspace").catch(() => undefined)}
+                onClick={() => setDiagnostics(true)}
+              >
                 {t("sessions.archive.details")}
               </button>
               <button
@@ -537,7 +644,9 @@ export function ConversationArchive(
                 data-chat={row.id}
                 className={`mt-dot-row${row.id === selected ? " is-selected" : ""}`}
                 aria-current={selected === row.id}
+                onPointerOver={preloadConversationText}
                 onFocus={() => {
+                  preloadConversationText();
                   if (search && row.hit) setFocusedHit(row.id);
                 }}
                 onClick={() => open(row.id, row.hit || 1)}
@@ -576,13 +685,7 @@ export function ConversationArchive(
                         {locale === "zh-CN" ? "回放引用" : "Replay"} · {replayLinks[row.id].length}
                       </span>
                     ) : null}
-                    <time>
-                      {new Date(row.updated * 1000).toLocaleDateString(locale, {
-                        month: "short",
-                        day: "numeric",
-                        year: "numeric",
-                      })}
-                    </time>
+                    <time>{formatRowDate(row.updated * 1000, locale)}</time>
                   </span>
                 </span>
               </button>
@@ -700,9 +803,13 @@ export function ConversationArchive(
                   )}
                 </div>
               )}
-              {!!thread.item.partial && <p role="status">{t("sessions.archive.noteOnly")}</p>}
+              {!!thread.item.partial && thread.item.turns > 0 && <p role="status">{t("sessions.archive.noteOnly")}</p>}
               {!!thread.item.summaries && <p role="status">{t("sessions.archive.summaryOnly")}</p>}
-              {start > thread.item.turns && <p role="status">{t("matters.drawer.noTurn")}</p>}
+              {thread.item.turns === 0 ? (
+                <p role="status">{t("sessions.archive.noTurns")}</p>
+              ) : (
+                start > thread.item.turns && <p role="status">{t("matters.drawer.noTurn")}</p>
+              )}
               {thread.first > 1 && (
                 <button
                   className="mt-btn"
@@ -731,13 +838,7 @@ export function ConversationArchive(
                     </span>
                     {Number.isFinite(Date.parse(messages[0].stamp)) && (
                       <time dateTime={messages[0].stamp} className="chat-turn-time">
-                        {new Date(messages[0].stamp).toLocaleString(locale, {
-                          month: "short",
-                          day: "numeric",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          hourCycle: "h23",
-                        })}
+                        {formatTurnTime(Date.parse(messages[0].stamp), locale)}
                       </time>
                     )}
                     <button
@@ -798,4 +899,4 @@ export function ConversationArchive(
       )}
     </section>
   );
-}
+});

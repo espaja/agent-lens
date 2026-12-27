@@ -13,6 +13,7 @@ import type {
   MatterStatusGate,
   MatterTraceKind,
 } from "../types/matters";
+import { consumeBootOrNav, hasUrlMockStateParam } from "./bootFetch";
 import { ApiError, appendMockStateParam, createJsonHttpClient, parseErrorFields } from "./client";
 
 const API_BASE = "/api/matters";
@@ -25,6 +26,13 @@ const mattersHttp = createJsonHttpClient({
       code,
       serverMessage,
     });
+  },
+  validateCacheable: (url, data) => {
+    const rec = data as Record<string, unknown>;
+    const path = url.split("?")[0];
+    if (path === API_BASE) return Array.isArray(rec.matters);
+    if (path === `${API_BASE}/playbooks`) return Array.isArray(rec.playbooks);
+    return true;
   },
 });
 
@@ -57,10 +65,22 @@ export const getCachedMatters = (mockState?: string | null, includeResolved = tr
 export const prefetchMatters = (mockState?: string | null, includeResolved = true) =>
   mattersHttp.prefetch<MattersListResponse>(buildMattersListUrl(mockState, includeResolved));
 
-export const fetchMatters = (mockState?: string | null, signal?: AbortSignal, includeResolved = true) =>
-  mattersHttp.get<MattersListResponse>(buildMattersListUrl(mockState, includeResolved), signal, {
-    cache: false,
+export const fetchMatters = async (
+  mockState?: string | null,
+  signal?: AbortSignal,
+  includeResolved = true,
+): Promise<MattersListResponse> => {
+  const url = buildMattersListUrl(mockState, includeResolved);
+  if (!mockState && !hasUrlMockStateParam() && includeResolved && url === API_BASE) {
+    const booted = await consumeBootOrNav<MattersListResponse>(url, signal);
+    if (booted) return booted;
+  }
+  const prefetched = mattersHttp.consumePrefetch<MattersListResponse>(url);
+  if (prefetched) return prefetched;
+  return mattersHttp.get<MattersListResponse>(url, signal, {
+    cache: true,
   });
+};
 
 export const fetchMatterDetail = (code: string, mockState?: string | null, signal?: AbortSignal) =>
   mattersHttp.get<MatterDetailResponse>(buildMatterDetailUrl(code, mockState), signal, {
@@ -77,10 +97,19 @@ export const discoverMatters = (
     cache: false,
   });
 
-export const fetchMatterPlaybooks = (mockState?: string | null, signal?: AbortSignal) =>
-  mattersHttp.get<MatterPlaybooksResponse>(appendMockStateParam(`${API_BASE}/playbooks`, mockState), signal, {
-    cache: false,
+export const fetchMatterPlaybooks = async (
+  mockState?: string | null,
+  signal?: AbortSignal,
+): Promise<MatterPlaybooksResponse> => {
+  const url = appendMockStateParam(`${API_BASE}/playbooks`, mockState);
+  if (!mockState && !hasUrlMockStateParam() && url === `${API_BASE}/playbooks`) {
+    const booted = await consumeBootOrNav<MatterPlaybooksResponse>(url, signal);
+    if (booted) return booted;
+  }
+  return mattersHttp.get<MatterPlaybooksResponse>(url, signal, {
+    cache: true,
   });
+};
 
 export const saveMatterPlaybook = (
   payload: { slug: string; title: string; summary?: string; prompt: string },

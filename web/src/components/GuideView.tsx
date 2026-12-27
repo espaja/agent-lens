@@ -1,3 +1,4 @@
+import "../i18n/registerGuide";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Clock, Minus, ShieldAlert, XCircle } from "lucide-react";
 import { t, useLocale } from "../i18n/locale";

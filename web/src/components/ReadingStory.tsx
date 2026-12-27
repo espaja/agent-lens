@@ -1,19 +1,20 @@
-import { Component, lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, ChevronDown } from "lucide-react";
 import type { Locale } from "../i18n/locale";
 import { validatedLayouts, cueLabels, type Annotation, type ReadingLayout } from "../utils/readingLayout";
+import { formatClock23, formatMonthDay, formatMonthDayTime23 } from "../utils/timeLabels";
 import { useReadingLocale, type Item, type OpenTurn, type Reading } from "./RecentWork";
-import "../styles/reading-story.css";
+import Surface from "./ReadingSurface";
 
-const Surface = lazy(() => import("./ReadingSurface"));
 type Reader = { data: Reading; jump?: OpenTurn };
 type Open = (ref: string, from: HTMLElement) => void;
 function date(ts: number, locale: Locale, clock = false) {
-  return new Intl.DateTimeFormat(locale, {
-    month: "short",
-    day: "numeric",
-    ...(clock ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : {}),
-  }).format(ts * 1000);
+  const d = new Date(ts * 1000);
+  const zh = locale === "zh-CN";
+  return clock ? formatMonthDayTime23(d, zh) : formatMonthDay(d, zh);
+}
+function formatClockTime(at: number) {
+  return formatClock23(new Date(at * 1000));
 }
 
 class SafeReading extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
@@ -183,12 +184,7 @@ function Work({
           new Date(data.evidence[token].at * 1000).toDateString() ===
           new Date(event.at * 1000).toDateString(),
       );
-    const clock = (at: number) =>
-      new Date(at * 1000).toLocaleTimeString(locale, {
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-      });
+    const clock = (at: number) => formatClockTime(at);
     return (
       <div data-fact={slot} key={slot} className={"story-fact " + (event ? "story-event" : "story-" + slot)}>
         {event ? (
@@ -316,9 +312,7 @@ function Work({
         plain
       ) : (
         <SafeReading key={data.revision} fallback={plain}>
-          <Suspense fallback={<div data-layout-pending="true">{plain}</div>}>
-            <Surface layout={layout} fields={fields} renderFact={renderFact} />
-          </Suspense>
+          <Surface layout={layout} fields={fields} renderFact={renderFact} />
         </SafeReading>
       )}
     </section>

@@ -1,76 +1,120 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { ArrowRight, Clock3, RefreshCw } from "lucide-react";
 import {
-  ArrowRight,
-  ArrowUpRight,
-  ChevronRight,
-  CircleAlert,
-  Clock3,
-  Pin,
-  RefreshCw,
-  Search,
-} from "lucide-react";
-import { LiveRecent } from "./LiveRecent";
-import { fetchAttention, fetchBridgeCapabilities } from "../api/attentionClient";
-import { fetchMatters } from "../api/mattersClient";
+  advanceNavToken,
+  clearCommitStaging,
+  consumeNavHandoff,
+  consumeNavHandoffSync,
+  getNavToken,
+  hasUrlMockStateParam,
+  raceShort,
+  startNavHandoffFetch,
+} from "../api/bootFetch";
+import { fetchCheckup } from "../api/checkupClient";
 import { useLocale } from "../i18n/locale";
-import type { AttentionProjectionResponse, BridgeCapabilitiesResponse } from "../types/attention";
-import type { MatterProfileItem } from "../types/matters";
-import { localized } from "../utils/matterCopy";
-import { AttentionEvidence } from "./AttentionEvidence";
-import { AttentionQueue } from "./AttentionQueue";
-import { UsageDashboard } from "./usage/UsageDashboard";
-
 import {
-  TracePanel,
-  agent,
-  names,
-  needsReview,
-  readFeed,
-  stateLabel,
-  timeOf,
-  title,
-  when,
-  workspace,
-  type Feed,
-  type OverviewProps,
-  type Session,
-} from "./ToolTrace";
+  cancelPendingPostSettlePreload,
+  preloadOverviewMode,
+  useRouteChunkState,
+} from "../routeRegistry";
+import type { CheckupViewResponse } from "../types/checkup";
+import type { UsageRangeKey } from "../types/usage";
+import type { OverviewProps } from "./ToolTrace";
 
-export function Overview({ mockState, onMatter, onSession }: OverviewProps) {
+const USAGE_PREFS_STORAGE_KEY = "backread-usage-prefs-v1";
+
+function readInitialUsageRange(): UsageRangeKey {
+  if (typeof window === "undefined") return "7d";
+  try {
+    const raw = window.localStorage?.getItem(USAGE_PREFS_STORAGE_KEY);
+    if (!raw) return "7d";
+    const parsed = JSON.parse(raw) as { range?: UsageRangeKey };
+    return parsed?.range ?? "7d";
+  } catch (err) {
+    document.documentElement.dataset.usagePrefsFallback =
+      err instanceof Error ? err.name : "storage_unavailable";
+    return "7d";
+  }
+}
+
+function formatClock(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(+date)) return "—";
+  return date.toTimeString().slice(0, 8);
+}
+
+export const Overview = memo(function Overview({
+  mockState,
+  onMatter,
+  onSession,
+  onOpenCheckup,
+}: OverviewProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
-  const [feed, setFeed] = useState<Feed | null>(null);
-  const [attention, setAttention] = useState<AttentionProjectionResponse | null>(null);
-  const [bridgeCaps, setBridgeCaps] = useState<BridgeCapabilitiesResponse | null>(null);
-  const [matters, setMatters] = useState<MatterProfileItem[] | null>(null);
-  const [activityError, setActivityError] = useState(false);
-  const [attentionError, setAttentionError] = useState(false);
-  const [ledgerError, setLedgerError] = useState(false);
+  const mountNavTokenRef = useRef<number>(getNavToken());
+  const [bootCheckup] = useState<CheckupViewResponse | null>(() =>
+    !mockState && !hasUrlMockStateParam()
+      ? consumeNavHandoffSync<CheckupViewResponse>("/api/checkup", mountNavTokenRef.current)
+      : null,
+  );
+  const [checkup, setCheckup] = useState<CheckupViewResponse | null>(bootCheckup);
+  const skipInitialCheckupRef = useRef(Boolean(bootCheckup));
+  const [checkupDismissed, setCheckupDismissed] = useState(false);
   const [tick, setTick] = useState(0);
-  const [busy, setBusy] = useState(true);
-  const [selected, setSelected] = useState("");
-  const [selectedAttentionKey, setSelectedAttentionKey] = useState("");
-  const [wsFilter, setWsFilter] = useState("");
-  const [triageAgentFilter, setTriageAgentFilter] = useState("");
-  const [query, setQuery] = useState("");
-  const [source, setSource] = useState("");
-  const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
-  const [limit, setLimit] = useState(6);
-  const [viewMode, setViewMode] = useState<"recent" | "activity" | "usage">(() => {
+  const [busy, setBusy] = useState(false);
+  const [activityStatus, setActivityStatus] = useState<{
+    hasAnyError: boolean;
+    lastUpdatedIso: string;
+  }>({ hasAnyError: false, lastUpdatedIso: "" });
+
+  const initialMode = (): "recent" | "activity" | "usage" => {
     if (typeof window === "undefined") return "recent";
     const v = new URLSearchParams(window.location.search).get("view")?.trim().toLowerCase();
     if (v === "usage") return "usage";
     if (v === "activity") return "activity";
     return "recent";
-  });
-  const usageMode = viewMode === "usage" && (!mockState || (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "usage"));
+  };
+
+  const [viewMode, setViewMode] = useState<"recent" | "activity" | "usage">(initialMode);
+  const [pressedMode, setPressedMode] = useState<"recent" | "activity" | "usage">(initialMode);
+  const modeSwitchSeqRef = useRef(0);
+  const pendingModeCommitTokenRef = useRef(0);
+
+  // Flush staged handoffs synchronously right AFTER the switched sub-view commits
+  // (0 ms post-mount retention, 0 duplicate Activity/Usage API fetches!)
+  useLayoutEffect(() => {
+    const tok = pendingModeCommitTokenRef.current;
+    if (tok) {
+      pendingModeCommitTokenRef.current = 0;
+      clearCommitStaging(tok);
+    }
+  }, [viewMode]);
+
+  const usageMode =
+    viewMode === "usage" &&
+    (!mockState ||
+      (typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("view") === "usage"));
   const reading = !mockState && viewMode === "recent";
   const showActivity = !reading && !usageMode;
-  const panel = useRef<HTMLDivElement>(null);
-  const evidenceRef = useRef<HTMLDivElement>(null);
+
+  const activeSubChunkKey = reading
+    ? "overview-recent"
+    : usageMode
+      ? "overview-usage"
+      : "overview-activity";
+
+  const {
+    Component: ActiveSubView,
+    error: subChunkError,
+    retry: retrySubChunk,
+  } = useRouteChunkState(activeSubChunkKey);
 
   const selectViewMode = (next: "recent" | "activity" | "usage") => {
-    setViewMode(next);
+    cancelPendingPostSettlePreload();
+    const seq = ++modeSwitchSeqRef.current;
+    setPressedMode(next);
+
     if (typeof window !== "undefined" && !mockState) {
       const params = new URLSearchParams(window.location.search);
       if (next === "recent") params.delete("view");
@@ -81,160 +125,121 @@ export function Overview({ mockState, onMatter, onSession }: OverviewProps) {
         window.history.replaceState(window.history.state, "", url);
       }
     }
+
+    if (next === viewMode) {
+      // Cancel & evict any pending mode-switch handoffs immediately (B1)
+      advanceNavToken();
+      return;
+    }
+    const navToken = advanceNavToken();
+    const chunkPromise = preloadOverviewMode(next);
+
+    if (!mockState && !hasUrlMockStateParam() && (next === "usage" || next === "activity")) {
+      const dataPromise =
+        next === "usage"
+          ? (() => {
+              const initialRange = readInitialUsageRange();
+              const url = `/api/usage?range=${encodeURIComponent(initialRange)}&limit=50`;
+              return startNavHandoffFetch(url, navToken);
+            })()
+          : (() => {
+              // Fire bridge capabilities in parallel without delaying Activity mount
+              void startNavHandoffFetch("/api/bridge/capabilities", navToken);
+              return Promise.all([
+                startNavHandoffFetch("/api/activity", navToken),
+                startNavHandoffFetch("/api/attention", navToken),
+                startNavHandoffFetch("/api/matters", navToken),
+              ]);
+            })();
+
+      void raceShort(Promise.all([chunkPromise, dataPromise]), 55).then(() => {
+        if (seq === modeSwitchSeqRef.current) {
+          pendingModeCommitTokenRef.current = navToken;
+          setViewMode(next);
+        }
+      });
+      return;
+    }
+
+    pendingModeCommitTokenRef.current = navToken;
+    setViewMode(next);
   };
 
-  useEffect(() => {
-    if (!showActivity) return;
+  useLayoutEffect(() => {
+    if (skipInitialCheckupRef.current && tick === 0 && !mockState) {
+      skipInitialCheckupRef.current = false;
+      return;
+    }
     const controller = new AbortController();
-    const { signal } = controller;
-    let timer: number;
-    void fetchBridgeCapabilities(mockState, signal)
-      .then((caps) => {
-        if (!signal.aborted) setBridgeCaps(caps);
+    const run = async () => {
+      if (tick === 0 && !mockState && !hasUrlMockStateParam()) {
+        const handed = await consumeNavHandoff<CheckupViewResponse>(
+          "/api/checkup",
+          controller.signal,
+          mountNavTokenRef.current,
+        );
+        if (handed) return handed;
+      }
+      return fetchCheckup(mockState, controller.signal);
+    };
+    void run()
+      .then((data) => {
+        if (!controller.signal.aborted) setCheckup(data);
       })
       .catch(() => {
-        if (!signal.aborted) setBridgeCaps(null);
+        if (!controller.signal.aborted) setCheckup(null);
       });
-    const refresh = async () => {
-      if (!document.hidden) {
-        await Promise.all([
-          readFeed(mockState, signal)
-            .then((data) => {
-              if (!signal.aborted) {
-                setFeed(data);
-                setActivityError(false);
-              }
-            })
-            .catch(() => {
-              if (!signal.aborted) setActivityError(true);
-            }),
-          fetchAttention(mockState, signal)
-            .then((data) => {
-              if (!signal.aborted) {
-                setAttention(data);
-                setAttentionError(false);
-              }
-            })
-            .catch(() => {
-              if (!signal.aborted) setAttentionError(true);
-            }),
-          fetchMatters(mockState, signal)
-            .then((data) => {
-              if (!signal.aborted) {
-                setMatters(data.matters);
-                setLedgerError(false);
-              }
-            })
-            .catch(() => {
-              if (!signal.aborted) setLedgerError(true);
-            }),
-        ]);
-      }
-      if (!signal.aborted) {
-        setBusy(false);
-        timer = window.setTimeout(refresh, 15000);
-      }
-    };
-    void refresh();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [tick, mockState, showActivity]);
+    return () => controller.abort();
+  }, [mockState, tick]);
 
-  const profiles = useMemo(() => (matters ?? []).map((m) => localized(m, locale)), [matters, locale]);
-  const priorities = profiles
-    .filter((m) => m.statusGate !== "resolved")
-    .sort(
-      (a, b) =>
-        Number(Boolean(b.needsMeReason)) - Number(Boolean(a.needsMeReason)) ||
-        Number(b.isPinned) - Number(a.isPinned) ||
-        b.updatedAt - a.updatedAt,
-    );
-  const sessions = feed?.sessions ?? [];
-  const attentionItems = attention?.items ?? [];
-  const triageAgents = useMemo(
-    () => Array.from(new Set(attentionItems.map((it) => it.agent).filter(Boolean))),
-    [attentionItems],
+  const handleBusy = useCallback((next: boolean) => setBusy(next), []);
+  const handleStatusChange = useCallback(
+    (status: { hasAnyError: boolean; lastUpdatedIso: string }) => setActivityStatus(status),
+    [],
   );
-  const filteredAttention = useMemo(
-    () =>
-      attentionItems.filter(
-        (it) =>
-          (!wsFilter || it.workspaceId === wsFilter) &&
-          (!triageAgentFilter || it.agent === triageAgentFilter),
-      ),
-    [attentionItems, wsFilter, triageAgentFilter],
+  const handleRecentJump = useCallback(
+    (id: string, turn: number, citation?: { ref: string; revision: string }) =>
+      onSession(id, false, undefined, turn, citation),
+    [onSession],
   );
-  const activeAttention = useMemo(
-    () =>
-      filteredAttention.find((it) => it.compositeKey === selectedAttentionKey) ??
-      filteredAttention[0] ??
-      null,
-    [filteredAttention, selectedAttentionKey],
+  const handleUsageOpenSession = useCallback(
+    (sessionId: string) => onSession(sessionId),
+    [onSession],
   );
-  const degradedSources = useMemo(() => {
-    const out: string[] = [];
-    const st = attention?.sourceStatus;
-    if (st?.activity?.error) out.push(zh ? "活动日志" : "activity");
-    if (st?.liveInbox?.error) out.push(zh ? "实时观测队列" : "live inbox");
-    if (st?.goals?.error) out.push(zh ? "目标观测" : "goals");
-    return out;
-  }, [attention, zh]);
-  const hasAnyError = activityError || attentionError || ledgerError;
-  const lastUpdatedIso = attention?.scannedAt || feed?.scannedAt || "";
-  const staleNoticeParts = useMemo(() => {
-    const parts: string[] = [];
-    if (activityError && feed?.scannedAt) {
-      parts.push(zh ? `会话 ${timeOf(feed.scannedAt, true)}` : `sessions ${timeOf(feed.scannedAt, true)}`);
-    }
-    if (attentionError && attention?.scannedAt) {
-      parts.push(zh ? `队列 ${timeOf(attention.scannedAt, true)}` : `queue ${timeOf(attention.scannedAt, true)}`);
-    }
-    if (ledgerError && matters) {
-      parts.push(zh ? "事项缓存" : "cached matters");
-    }
-    return parts;
-  }, [activityError, attentionError, ledgerError, feed?.scannedAt, attention?.scannedAt, matters, zh]);
-  const handleSelectAttention = (compositeKey: string) => {
-    setSelectedAttentionKey(compositeKey);
-    if (typeof window !== "undefined" && window.innerWidth <= 900) {
-      window.requestAnimationFrame(() =>
-        evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
-      );
-    }
-  };
-  const apps = Array.from(new Set(sessions.map((s) => s.sourceApp)));
-  const matches = sessions.filter(
-    (s) =>
-      (!source || s.sourceApp === source) &&
-      [title(s), agent(s), s.workspaceLabel, ...(s.activity?.events.map((e) => e.tool) ?? [])]
-        .join(" ")
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-  );
-  const issues = matches.filter(needsReview);
-  const history = matches.filter((s) => s.activity?.failures);
-  const results = filter === "issues" ? issues : filter === "history" ? history : matches;
-  const active = results.find((s) => s.id === selected) ?? results.find(needsReview) ?? results[0];
-  const recent = sessions[0];
-  const focusSession = (session: Session) => {
-    setSelected(session.id);
-    window.requestAnimationFrame(() => panel.current?.scrollIntoView({ block: "nearest" }));
-  };
-  const reset = () => {
-    setSelected("");
-    setLimit(6);
-  };
+
   return (
     <div className={reading ? "br-overview br-reading" : "br-overview"}>
       <header className="br-between br-heading">
-        <h1 className={mockState ? undefined : "br-title-accessible"}>{zh ? "工作概览" : "Work overview"}</h1>
+        <h1 className={mockState ? undefined : "br-title-accessible"}>
+          {zh ? "工作概览" : "Work overview"}
+        </h1>
         {!mockState && (
           <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
-            <button aria-pressed={viewMode === "recent"} onClick={() => selectViewMode("recent")}>{zh ? "近期工作" : "Recent work"}</button>
-            <button aria-pressed={viewMode === "activity"} onClick={() => selectViewMode("activity")}>{zh ? "活动记录" : "Activity"}</button>
-            <button aria-pressed={viewMode === "usage"} data-overview-tab="usage" onClick={() => selectViewMode("usage")}>{zh ? "用量统计" : "Usage"}</button>
+            <button
+              aria-pressed={pressedMode === "recent"}
+              onPointerOver={() => void preloadOverviewMode("recent")}
+              onFocus={() => void preloadOverviewMode("recent")}
+              onClick={() => selectViewMode("recent")}
+            >
+              {zh ? "近期工作" : "Recent work"}
+            </button>
+            <button
+              aria-pressed={pressedMode === "activity"}
+              onPointerOver={() => void preloadOverviewMode("activity")}
+              onFocus={() => void preloadOverviewMode("activity")}
+              onClick={() => selectViewMode("activity")}
+            >
+              {zh ? "活动记录" : "Activity"}
+            </button>
+            <button
+              aria-pressed={pressedMode === "usage"}
+              data-overview-tab="usage"
+              onPointerOver={() => void preloadOverviewMode("usage")}
+              onFocus={() => void preloadOverviewMode("usage")}
+              onClick={() => selectViewMode("usage")}
+            >
+              {zh ? "用量统计" : "Usage"}
+            </button>
           </div>
         )}
         {!usageMode && (
@@ -245,258 +250,91 @@ export function Overview({ mockState, onMatter, onSession }: OverviewProps) {
               setBusy(true);
               setTick((x) => x + 1);
             }}
-            title={reading ? (zh ? "重新读取本机会话" : "Recheck local sources") : zh ? "页面可见时每 15 秒更新" : "Updates every 15 seconds while visible"}
+            title={
+              reading
+                ? zh
+                  ? "重新读取本机会话"
+                  : "Recheck local sources"
+                : zh
+                  ? "页面可见时每 15 秒更新"
+                  : "Updates every 15 seconds while visible"
+            }
           >
             {busy
               ? zh
                 ? "正在读取"
                 : "Reading"
-              : !reading && hasAnyError
+              : !reading && activityStatus.hasAnyError
                 ? zh
                   ? "重试"
                   : "Retry"
-                : reading ? (zh ? "重新读取" : "Refresh") : (zh ? "更新于 " : "Updated ") + timeOf(lastUpdatedIso, true)}
+                : reading
+                  ? zh
+                    ? "重新读取"
+                    : "Refresh"
+                  : (zh ? "更新于 " : "Updated ") + formatClock(activityStatus.lastUpdatedIso)}
             <RefreshCw size={14} />
           </button>
         )}
       </header>
-      {showActivity && (hasAnyError || degradedSources.length > 0) && (
-        <div role="alert" className="br-alert">
-          {[
-            activityError && (zh ? "会话读取失败" : "Session scan failed"),
-            attentionError && (zh ? "注意力队列刷新失败" : "Attention refresh failed"),
-            ledgerError && (zh ? "事项读取失败" : "Could not load matters"),
-            degradedSources.length > 0 &&
-              (zh
-                ? `部分数据源降级（${degradedSources.join("、")}）`
-                : `Degraded sources (${degradedSources.join(", ")})`),
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-          {staleNoticeParts.length > 0 &&
-            (zh
-              ? `，保留上次成功结果（${staleNoticeParts.join("、")}）。`
-              : `. Showing previous results (${staleNoticeParts.join(", ")}).`)}
-        </div>
-      )}
-      {!mockState && (
-        <>
-          <div hidden={viewMode !== "recent"}>
-            <LiveRecent
-              tick={tick}
-              onBusy={setBusy}
-              jump={(id, turn, citation) => onSession(id, false, undefined, turn, citation)}
-            />
+      {checkup?.overdue && !checkupDismissed && onOpenCheckup && (
+        <div className="br-checkup-banner" role="status" data-slot="checkup-overdue-banner">
+          <div className="br-checkup-banner-copy">
+            <Clock3 size={14} aria-hidden="true" />
+            <span>
+              {checkup.hasSnapshot
+                ? zh
+                  ? `距离上次每周体检已超过 ${Math.floor(checkup.ageDays ?? 7)}\u00A0天，建议到配置页复核一次。`
+                  : `Last weekly checkup was ${Math.floor(checkup.ageDays ?? 7)} days ago (over 7 days).`
+                : zh
+                  ? "尚未运行每周环境与 AI 治理体检，可随时在配置页生成只读快照。"
+                  : "Weekly environment & AI governance checkup has not been run yet."}
+            </span>
           </div>
-        </>
-      )}
-      {usageMode && (
-        <UsageDashboard
-          mockState={mockState}
-          onOpenSession={(sessionId) => onSession(sessionId)}
-        />
-      )}
-      <div hidden={!showActivity}>
-      {attentionItems.length > 0 && (
-        <div className="br-triage-layout" data-slot="attention-triage-workbench">
-          <AttentionQueue
-            items={filteredAttention}
-            selectedKey={activeAttention?.compositeKey ?? ""}
-            onSelect={handleSelectAttention}
-            workspaces={attention?.workspaces ?? []}
-            workspaceFilter={wsFilter}
-            onWorkspaceFilterChange={setWsFilter}
-            agentFilter={triageAgentFilter}
-            onAgentFilterChange={setTriageAgentFilter}
-            agentOptions={triageAgents}
-          />
-          <div ref={evidenceRef}>
-            <AttentionEvidence
-              item={activeAttention}
-              mockState={mockState}
-              bridgeCaps={bridgeCaps}
-              matters={profiles}
-              onMatter={onMatter}
-              onSession={onSession}
-            />
-          </div>
-        </div>
-      )}
-      {recent && (
-        <button
-          className="br-latest"
-          onClick={() => {
-            setQuery("");
-            setSource("");
-            setFilter("all");
-            setLimit(6);
-            focusSession(recent);
-          }}
-        >
-          <span>{zh ? "最近更新" : "Most recent"}</span>
-          <strong>{title(recent)}</strong>
-          <span>
-            {agent(recent)} · {when(recent.lastModifiedIso, zh)}
-          </span>
-          <ArrowUpRight size={14} />
-        </button>
-      )}
-      <div className="br-grid">
-        <section>
-          <div className="br-between br-section">
-            <h2>{zh ? "接着做" : "Pick up where you left off"}</h2>
-            <button onClick={() => onMatter()}>
-              {zh ? "全部事项" : "All matters"}
-              <ArrowRight size={14} />
+          <div className="br-checkup-banner-actions">
+            <button type="button" className="br-checkup-cta" onClick={onOpenCheckup}>
+              <span>{zh ? "打开体检" : "Open Checkup"}</span>
+              <ArrowRight size={13} aria-hidden="true" />
             </button>
-          </div>
-          <div className="br-priorities">
-            {!matters && !ledgerError && <div className="br-loading" />}
-            {matters && !priorities.length && (
-              <button onClick={() => onMatter()}>
-                {zh ? "还没有待办事项，去添加" : "Add your first open matter"}
-                <ArrowRight size={14} />
-              </button>
-            )}
-            {priorities.slice(0, 3).map((m) => (
-              <button className="br-priority" key={m.code} onClick={() => onMatter(m.code)}>
-                <span className="br-meta">
-                  {m.needsMeReason ? (
-                    <CircleAlert size={13} />
-                  ) : m.isPinned ? (
-                    <Pin size={13} />
-                  ) : (
-                    <Clock3 size={13} />
-                  )}
-                  {m.projectGroup || m.scopeLabel || m.category || (zh ? "事项" : "Matter")} ·{" "}
-                  {when(new Date(m.updatedAt * 1000).toISOString(), zh)}
-                  {m.linkedSessionCount > 0 &&
-                    (zh
-                      ? ` · ${m.linkedSessionCount} 个会话`
-                      : ` · ${m.linkedSessionCount} session${m.linkedSessionCount === 1 ? "" : "s"}`)}
-                </span>
-                <strong>{m.displayTitle}</strong>
-                <span className="br-next">
-                  {(m.hasOpenBlocker && m.latestBlockerSummary) ||
-                    m.nextAction ||
-                    m.wakeCondition ||
-                    m.currentBrief ||
-                    m.doneWhen}
-                </span>
-                <ChevronRight size={16} />
-              </button>
-            ))}
-          </div>
-        </section>
-        <section ref={panel}>
-          <div className="br-between br-section">
-            <h2>{zh ? "调用追踪" : "Tool trace"}</h2>
-            {active && <span className="br-muted">{when(active.lastModifiedIso, zh)}</span>}
-          </div>
-          {active ? (
-            <TracePanel
-              key={active.id}
-              session={active}
-              onMatter={onMatter}
-              onSession={onSession}
-              links={profiles.filter((m) => m.linkedSessionIds?.includes(active.id))}
-            />
-          ) : !feed && !activityError ? (
-            <div className="br-loading" />
-          ) : (
-            <p>{zh ? "没有可查看的会话" : "No matching sessions"}</p>
-          )}
-        </section>
-      </div>
-      <section className="br-recent">
-        <div className="br-between br-section">
-          <h2>{zh ? "最近会话" : "Recent sessions"}</h2>
-          <button onClick={() => onSession()}>
-            {zh ? "对话归档" : "Archive"}
-            <ArrowRight size={14} />
-          </button>
-        </div>
-        <div className="br-between br-filters">
-          <div className="br-segments">
-            {(["all", "issues", "history"] as const).map((key, i) => (
-              <button
-                key={key}
-                aria-pressed={filter === key}
-                onClick={() => {
-                  setFilter(key);
-                  reset();
-                }}
-              >
-                {(zh ? ["全部", "末尾异常", "有过报错"] : ["All", "Check last step", "Any error"])[i]}{" "}
-                <span>{[matches, issues, history][i].length}</span>
-              </button>
-            ))}
-          </div>
-          <div className="br-search">
-            <select
-              value={source}
-              aria-label="Agent"
-              onChange={(e) => {
-                setSource(e.target.value);
-                reset();
-              }}
-            >
-              <option value="">{zh ? "所有 Agent" : "All agents"}</option>
-              {apps.map((app) => (
-                <option key={app} value={app}>
-                  {names[app] ?? app}
-                </option>
-              ))}
-            </select>
-            <label>
-              <Search size={15} />
-              <input
-                type="search"
-                aria-label={zh ? "搜索会话" : "Search sessions"}
-                placeholder={zh ? "会话、项目或工具" : "Search activity"}
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  reset();
-                }}
-              />
-            </label>
-          </div>
-        </div>
-        <div className="br-rows">
-          {results.slice(0, limit).map((s) => (
             <button
-              className="br-row"
-              key={s.id}
-              aria-pressed={s.id === active?.id}
-              onClick={() => focusSession(s)}
+              type="button"
+              aria-label={zh ? "本次隐藏提醒" : "Dismiss reminder"}
+              onClick={() => setCheckupDismissed(true)}
             >
-              <span className="br-agent">{agent(s)}</span>
-              <strong>{title(s)}</strong>
-              <span title={s.workspaceLabel}>{workspace(s, zh)}</span>
-              <span className={needsReview(s) ? "br-alert" : ""}>
-                {needsReview(s) && <CircleAlert size={14} />}
-                {stateLabel(s, zh)}
-              </span>
-              <span>
-                {s.activity?.latest?.tool === "agent"
-                  ? zh
-                    ? "接口请求"
-                    : "API request"
-                  : s.activity?.latest?.tool || "—"}
-              </span>
-              <time>{when(s.lastModifiedIso, zh)}</time>
+              <span>{zh ? "忽略" : "Dismiss"}</span>
             </button>
-          ))}
-          {feed && !results.length && <p>{zh ? "没有符合条件的会话" : "No matching sessions"}</p>}
+          </div>
         </div>
-        {results.length > limit && (
-          <button className="br-more" onClick={() => setLimit((n) => n + 12)}>
-            {zh ? "显示更多" : "Show more"}
-          </button>
-        )}
-      </section>
-      </div>
+      )}
+      {!ActiveSubView ? (
+        subChunkError ? (
+          <div role="alert" className="rw-blank">
+            <span>{zh ? "视图加载失败，请重试。" : "Could not load this view. Please retry."}</span>{" "}
+            <button type="button" className="br-refresh" onClick={retrySubChunk}>
+              {zh ? "重试" : "Retry"}
+            </button>
+          </div>
+        ) : (
+          <p role="status" className="rw-blank">
+            {zh ? "正在读取…" : "Loading…"}
+          </p>
+        )
+      ) : reading ? (
+        <ActiveSubView tick={tick} onBusy={handleBusy} jump={handleRecentJump} />
+      ) : usageMode ? (
+        <ActiveSubView mockState={mockState} onOpenSession={handleUsageOpenSession} />
+      ) : showActivity ? (
+        <ActiveSubView
+          mockState={mockState}
+          tick={tick}
+          onBusy={handleBusy}
+          onStatusChange={handleStatusChange}
+          onMatter={onMatter}
+          onSession={onSession}
+        />
+      ) : null}
     </div>
   );
-}
+});
+
+export default Overview;

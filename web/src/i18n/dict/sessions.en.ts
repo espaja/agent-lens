@@ -315,6 +315,7 @@ export const SESSIONS_EN = {
   "sessions.archive.subject": "What do you want to achieve?",
   "sessions.archive.prompt": "You",
   "sessions.archive.noteOnly": "Only the first question is available on this device.",
+  "sessions.archive.noTurns": "No readable text turns yet. Open Run details above to inspect execution steps.",
   "sessions.archive.summaryOnly": "These are summaries saved by Trae CN. The original messages are unavailable.",
   "sessions.archive.summaryCount": "Summaries · {n}",
   "sessions.archive.summaryNumber": "Summary #{turn}",

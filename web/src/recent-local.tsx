@@ -2,6 +2,8 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Sun, Moon } from "lucide-react";
 import "./styles/tokens.css";
+import "./styles/recent-work.css";
+import "./styles/reading-story.css";
 import { ReadingLocale, type Reading } from "./components/RecentWork";
 import ReadingStory from "./components/ReadingStory";
 

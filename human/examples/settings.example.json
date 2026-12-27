@@ -3,6 +3,11 @@
     "scanDirs": ["~/code/*", "~/projects/*"],
     "archivedDirNames": ["archive", "archived", "_archive", ".archive"]
   },
+  "audit": {
+    "retiredConfigTargets": [],
+    "sshAliasConfigs": [],
+    "workRepoDriftRules": []
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 4318

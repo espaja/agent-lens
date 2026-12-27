@@ -1,9 +1,25 @@
+import "../i18n/registerMatters";
+import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
+import { loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
+import { consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { MatterBrief, HistoryFilter } from "./MatterBrief";
-import { MatterRelationsMap } from "./MatterRelationsMap";
-import { MatterGoalPanel } from "./goals/MatterGoalPanel";
+
+registerDictionary(
+  "matters-cross-route",
+  {
+    "intake.nav.openIntake": "Absorption review",
+    "sessions.archive.openSummary": "Open summary #{n}",
+  },
+  {
+    "intake.nav.openIntake": "吸收裁决",
+    "sessions.archive.openSummary": "查看第 {n} 条摘要",
+  },
+);
 import {
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +49,7 @@ import {
   X,
 } from "lucide-react";
 import { localized, matterError as formatErrorMessage } from "../utils/matterCopy";
+import { formatEpochDotTimeFast } from "../utils/timeLabels";
 import { fetchFilePreview } from "../api/client";
 import {
   appendExternalChat,
@@ -55,7 +72,6 @@ import {
   updateMatterReview,
   waitMatter,
 } from "../api/mattersClient";
-import { t, useLocale, type Locale } from "../i18n/locale";
 import type {
   BilingualPair,
   MatterAdaptiveBlock,
@@ -138,14 +154,7 @@ function pickPair(pair: BilingualPair | null | undefined, locale: Locale, fallba
 }
 
 function formatEpochDotTime(epochSec: number, locale: Locale): string {
-  if (!epochSec || !Number.isFinite(epochSec)) return "";
-  const dt = new Date(epochSec * 1000);
-  return dt.toLocaleString(locale === "zh-CN" ? "zh-CN" : "en-US", {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return formatEpochDotTimeFast(epochSec, locale === "zh-CN");
 }
 
 function looksLikeTabularPayload(raw: string): boolean {
@@ -307,7 +316,7 @@ function splitTraceHeadlineAndBody(rawSummary: string): { headline: string; body
   return { headline: cleaned, body: "" };
 }
 
-export function MattersView({
+export const MattersView = memo(function MattersView({
   mockState,
   initialMatterCode,
   onClearInitialMatter,
@@ -316,7 +325,26 @@ export function MattersView({
   onJumpToSessionTurn,
 }: MattersViewProps) {
   const locale = useLocale();
-  const cached = getCachedMatters(mockState, true);
+  const mountNavTokenRef = useRef<number>(getNavToken());
+  const [bootSnapshot] = useState<MattersListResponse | null>(() =>
+    !mockState && !hasUrlMockStateParam()
+      ? consumeBootOrNavSync<MattersListResponse>("/api/matters", mountNavTokenRef.current)
+      : null,
+  );
+  const [bootPlaybooks] = useState<{
+    ok?: boolean;
+    playbooks?: MatterPlaybookItem[];
+    playbooksDir?: string;
+  } | null>(() =>
+    !mockState && !hasUrlMockStateParam()
+      ? consumeBootOrNavSync<{
+          ok?: boolean;
+          playbooks?: MatterPlaybookItem[];
+          playbooksDir?: string;
+        }>("/api/matters/playbooks", mountNavTokenRef.current)
+      : null,
+  );
+  const cached = bootSnapshot ?? getCachedMatters(mockState, true);
   const initialCodeTrimmed = (initialMatterCode || "").trim();
 
   const [snapshot, setSnapshot] = useState<MattersListResponse | null>(cached);
@@ -328,6 +356,16 @@ export function MattersView({
   const [viewMode, setViewMode] = useState<MattersWorkspaceMode>(
     initialCodeTrimmed ? "matter" : "briefing",
   );
+  const {
+    Component: LazyMatterRelationsMap,
+    error: mapChunkError,
+    retry: retryMapChunk,
+  } = useRouteChunkState(viewMode === "map" ? "matter-relations-map" : null);
+  const {
+    Component: LazyMatterGoalPanel,
+    error: goalChunkError,
+    retry: retryGoalChunk,
+  } = useRouteChunkState(viewMode === "matter" ? "matter-goal-panel" : null);
   const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORIES);
 
   const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
@@ -350,8 +388,12 @@ export function MattersView({
     preview: MatterImportPreview;
   } | null>(null);
 
-  const [playbooks, setPlaybooks] = useState<MatterPlaybookItem[]>([]);
-  const [playbooksDir, setPlaybooksDir] = useState<string>("");
+  const [playbooks, setPlaybooks] = useState<MatterPlaybookItem[]>(() =>
+    bootPlaybooks?.ok ? bootPlaybooks.playbooks || [] : [],
+  );
+  const [playbooksDir, setPlaybooksDir] = useState<string>(() =>
+    bootPlaybooks?.ok ? bootPlaybooks.playbooksDir || "" : "",
+  );
   const [linkRelation, setLinkRelation] = useState<MatterLinkRelation>("prereq");
   const [linkTargetCode, setLinkTargetCode] = useState<string>("");
   const [reviewNote, setReviewNote] = useState<string>("");
@@ -386,6 +428,8 @@ export function MattersView({
   const mountedRef = useRef(true);
   const listReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
+  const skipInitialListFetchRef = useRef(Boolean(bootSnapshot));
+  const skipInitialPlaybooksFetchRef = useRef(Boolean(bootPlaybooks?.ok));
   const appliedInitialCodeRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
@@ -418,6 +462,7 @@ export function MattersView({
       if (mountedRef.current && seq === listReqSeqRef.current) {
         setSnapshot(res);
         setLoading(false);
+        notifyRouteSettled();
       }
     } catch (err) {
       if (mountedRef.current && seq === listReqSeqRef.current) {
@@ -427,7 +472,12 @@ export function MattersView({
     }
   }, [mockState, locale, snapshot]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (skipInitialListFetchRef.current) {
+      skipInitialListFetchRef.current = false;
+      notifyRouteSettled();
+      return;
+    }
     void loadList();
   }, [mockState]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -447,7 +497,11 @@ export function MattersView({
     }
   }, [mockState]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (skipInitialPlaybooksFetchRef.current) {
+      skipInitialPlaybooksFetchRef.current = false;
+      return;
+    }
     void loadPlaybooks();
   }, [loadPlaybooks]);
 
@@ -457,6 +511,7 @@ export function MattersView({
       if (!cleaned) return;
       setSelectedCode(cleaned);
       setViewMode("matter");
+      void loadRouteChunk("matter-goal-panel").catch(() => undefined);
       setEdits({});
       setDetail((previous) => (previous?.matter.code === cleaned ? previous : null));
       setExternal(false);
@@ -1104,7 +1159,7 @@ export function MattersView({
 
   const summary = snapshot?.summary || EMPTY_SUMMARY;
   const allMatters = useMemo(
-    () => (snapshot?.matters ?? []).map((m) => localized(m, locale)),
+    () => (Array.isArray(snapshot?.matters) ? snapshot.matters : []).map((m) => localized(m, locale)),
     [snapshot, locale],
   );
   const unassignedTraces = snapshot?.unassignedTraces || [];
@@ -2765,11 +2820,24 @@ export function MattersView({
               <div className="mt-calm-empty">
                 <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>
               </div>
-            ) : (
-              <MatterRelationsMap
+            ) : LazyMatterRelationsMap ? (
+              <LazyMatterRelationsMap
                 matters={mapMatters}
-                onSelectMatter={(code) => void openDetail(code, { fromUserClick: true })}
+                onSelectMatter={(code: string) => void openDetail(code, { fromUserClick: true })}
               />
+            ) : mapChunkError ? (
+              <div className="mt-calm-empty" role="alert">
+                <p className="mt-calm-hint">
+                  {locale === "zh-CN" ? "关系图加载失败，请重试。" : "Could not load relations map. Please retry."}
+                </p>
+                <button type="button" className="mt-btn" onClick={retryMapChunk}>
+                  {t("common.action.retry", undefined, locale)}
+                </button>
+              </div>
+            ) : (
+              <div className="mt-calm-empty">
+                <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>
+              </div>
             )
           ) : !selectedCode || (!detailLoading && !activeMatter) ? (
             <div className="mt-calm-empty">
@@ -2903,12 +2971,25 @@ export function MattersView({
                   )
                 ) : renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
 
-                <MatterGoalPanel
-                  key={activeMatter.code}
-                  matter={activeMatter}
-                  mockState={mockState}
-                  onJumpToSessionTurn={onJumpToSessionTurn}
-                />
+                {LazyMatterGoalPanel ? (
+                  <LazyMatterGoalPanel
+                    key={activeMatter.code}
+                    matter={activeMatter}
+                    mockState={mockState}
+                    onJumpToSessionTurn={onJumpToSessionTurn}
+                  />
+                ) : goalChunkError ? (
+                  <div className="state-panel" role="alert">
+                    <p>
+                      {locale === "zh-CN"
+                        ? "目标面板加载失败，请重试。"
+                        : "Could not load the goal panel. Please retry."}
+                    </p>
+                    <button type="button" className="mt-btn" onClick={retryGoalChunk}>
+                      {t("common.action.retry", undefined, locale)}
+                    </button>
+                  </div>
+                ) : null}
 
                 <div className="mt-dot-tabs" role="tablist">
                   <button
@@ -3824,4 +3905,4 @@ export function MattersView({
       </div>
     </section>
   );
-}
+});

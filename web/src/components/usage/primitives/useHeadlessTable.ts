@@ -35,13 +35,14 @@ export function useHeadlessTable<T, K extends string>(opts: {
     const filtered =
       q && opts.searchFilter
         ? opts.rows.filter((r) => opts.searchFilter?.(r, q))
-        : [...opts.rows];
+        : opts.rows;
 
     const col = opts.columns.find((c) => c.key === sortKey);
-    if (!col) return filtered;
+    if (!col || filtered.length <= 1) {
+      return filtered === opts.rows ? [...filtered] : filtered;
+    }
     const mult = sortDir === "asc" ? 1 : -1;
-
-    return [...filtered].sort((a, b) => {
+    const compare = (a: T, b: T): number => {
       const va = col.getValue(a);
       const vb = col.getValue(b);
       if (va == null && vb == null) return 0;
@@ -51,7 +52,19 @@ export function useHeadlessTable<T, K extends string>(opts: {
         return (va - vb) * mult;
       }
       return String(va).localeCompare(String(vb)) * mult;
-    });
+    };
+
+    let alreadySorted = true;
+    for (let i = 1; i < filtered.length; i++) {
+      if (compare(filtered[i - 1], filtered[i]) > 0) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    if (alreadySorted) {
+      return filtered === opts.rows ? [...filtered] : filtered;
+    }
+    return [...filtered].sort(compare);
   }, [opts.rows, opts.columns, opts.searchFilter, sortKey, sortDir, searchQuery]);
 
   const ariaSort = (key: K): "ascending" | "descending" | "none" => {

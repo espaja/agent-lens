@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import { CircleAlert, Clock3, Radio, Target } from "lucide-react";
 import { t, useLocale, type Locale } from "../i18n/locale";
 import type { AttentionItem } from "../types/attention";
@@ -22,7 +23,7 @@ function agentDisplay(raw: string, locale: Locale): string {
   return names[raw] || raw;
 }
 
-export function AttentionQueue({
+export const AttentionQueue = memo(function AttentionQueue({
   items,
   selectedKey,
   onSelect,
@@ -36,28 +37,46 @@ export function AttentionQueue({
   const locale = useLocale();
   const zh = locale === "zh-CN";
 
-  const needsAttention = items.filter((it) => it.attention !== "none");
-  const working = items.filter((it) => it.attention === "none" && it.execution === "working");
-  const waiting = items.filter(
-    (it) => it.attention === "none" && (it.category === "dependency_blocked" || it.execution === "paused"),
-  );
-  const unverified = items.filter((it) => it.attention === "none" && it.execution === "unknown");
-  const finished = items.filter(
-    (it) =>
-      it.attention === "none" &&
-      it.execution !== "working" &&
-      it.execution !== "unknown" &&
-      it.execution !== "paused" &&
-      it.category !== "dependency_blocked",
-  );
+  const groups = useMemo(() => {
+    const needsAttention: AttentionItem[] = [];
+    const working: AttentionItem[] = [];
+    const waiting: AttentionItem[] = [];
+    const unverified: AttentionItem[] = [];
+    const finished: AttentionItem[] = [];
 
-  const groups: Array<{ id: string; label: string; rows: AttentionItem[] }> = [
-    { id: "needs", label: t("attention.group.needsAttention", undefined, locale), rows: needsAttention },
-    { id: "working", label: t("attention.group.working", undefined, locale), rows: working },
-    { id: "waiting", label: t("attention.group.waiting", undefined, locale), rows: waiting },
-    { id: "unverified", label: t("attention.group.unverified", undefined, locale), rows: unverified },
-    { id: "finished", label: t("attention.group.finished", undefined, locale), rows: finished },
-  ].filter((g) => g.rows.length > 0);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.attention !== "none") {
+        needsAttention.push(it);
+      } else if (it.execution === "working") {
+        working.push(it);
+      } else if (it.category === "dependency_blocked" || it.execution === "paused") {
+        waiting.push(it);
+      } else if (it.execution === "unknown") {
+        unverified.push(it);
+      } else {
+        finished.push(it);
+      }
+    }
+
+    const out: Array<{ id: string; label: string; rows: AttentionItem[] }> = [];
+    if (needsAttention.length > 0) {
+      out.push({ id: "needs", label: t("attention.group.needsAttention", undefined, locale), rows: needsAttention });
+    }
+    if (working.length > 0) {
+      out.push({ id: "working", label: t("attention.group.working", undefined, locale), rows: working });
+    }
+    if (waiting.length > 0) {
+      out.push({ id: "waiting", label: t("attention.group.waiting", undefined, locale), rows: waiting });
+    }
+    if (unverified.length > 0) {
+      out.push({ id: "unverified", label: t("attention.group.unverified", undefined, locale), rows: unverified });
+    }
+    if (finished.length > 0) {
+      out.push({ id: "finished", label: t("attention.group.finished", undefined, locale), rows: finished });
+    }
+    return out;
+  }, [items, locale]);
 
   return (
     <section className="br-triage-rail" aria-label={t("attention.queue.aria", undefined, locale)}>
@@ -158,4 +177,4 @@ export function AttentionQueue({
       )}
     </section>
   );
-}
+});

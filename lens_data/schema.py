@@ -7,6 +7,7 @@ import json
 import math
 import pathlib
 import re
+import threading
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urlparse
 
@@ -84,6 +85,15 @@ _SHELL_CMD_WRAPPERS = frozenset({
 })
 _AUTH_USER_FLAG_CMDS = frozenset({"curl", "wget", "http", "httpie", "xh", "ftp", "lftp", "aria2c"})
 _SHELL_OBFUSCATION_CHARS = ("'", '"', "\\", "$", "`")
+_SHELL_HSPACE_RE = re.compile(r"[ \t\v\f]+")
+_SHELL_PLAIN_WORD_RE = re.compile(r"[^ \t\v\f\n\r;|&()<>$`'\"\\=]+")
+_SHELL_SAFE_SPAN_RE = re.compile(r"(?:[ \t\v\f]+|[^ \t\v\f\n\r;|&()<>$`'\"\\=-][^ \t\v\f\n\r;|&()<>$`'\"\\=]*)+")
+_SHELL_SQ_PLAIN_RE = re.compile(r"[^'=]+")
+_SHELL_ANSIC_PLAIN_RE = re.compile(r"[^'\\=]+")
+_SHELL_DQ_PLAIN_RE = re.compile(r'[^"\\$`=]+')
+_EMBED_DQ_SKIP_RE = re.compile(r'[^"\\]+')
+_EMBED_OUTER_SKIP_RE = re.compile(r'[^"\'{}\[\]]+')
+_IPV4_QUICK_RE = re.compile(r"\d\.\d")
 _IPV4_RE = re.compile(r"(?<![\d.])((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})(?![\d.])")
 
 
@@ -203,6 +213,20 @@ def parse_iso_timestamp(value: Any) -> Optional[float]:
     s = str(value).strip()
     if not s or s.startswith("0001-01-01"):
         return None
+    slen = len(s)
+    if slen >= 20 and s[4] == "-" and s[7] == "-" and s[10] == "T" and s[-1] == "Z":
+        if slen == 20:
+            try:
+                return dt.datetime.fromisoformat(s[:-1] + "+00:00").timestamp()
+            except ValueError:
+                s_fast_err = True
+        elif slen in (24, 27) and s[19] == ".":
+            frac_part = s[20:-1]
+            if frac_part.isdigit():
+                try:
+                    return dt.datetime.fromisoformat(f"{s[:19]}.{frac_part.ljust(6, '0')}+00:00").timestamp()
+                except ValueError:
+                    s_fast_err = True
     if (m := _ISO_FRAC_RE.match(s)):
         d, t_part, frac, tz = m.groups()
         iso_s = f"{d}T{t_part}" + (f".{(frac + '000000')[:6]}" if frac else "")
@@ -907,7 +931,8 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
     while i < n:
         ch = text[i]
         if ch in (" ", "\t", "\v", "\f"):
-            i += 1
+            m_ws = _SHELL_HSPACE_RE.match(text, i)
+            i = m_ws.end() if m_ws is not None else i + 1
             continue
         if ch == "\\" and i + 1 < n:
             if text[i + 1] == "\n":
@@ -979,6 +1004,34 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
             i += 1
             continue
 
+        if not cmd_head and not wrapper_seen and not expect_secret_value and not expect_user_colon_value and not skip_next_as_redir_target:
+            if ch != "-" and (m_first := _SHELL_PLAIN_WORD_RE.match(text, i)):
+                w_end = m_first.end()
+                if w_end == n or text[w_end] in (" ", "\t", "\v", "\f", "\n", "\r", ";", "|", "&", "(", ")"):
+                    cand_head = text[i:w_end].rsplit("/", 1)[-1].lower()
+                    if cand_head in _SHELL_CMD_WRAPPERS:
+                        wrapper_seen = True
+                    else:
+                        cmd_head = cand_head
+                    i = w_end
+                    continue
+
+        if cmd_head and not expect_secret_value and not expect_user_colon_value and not skip_next_as_redir_target:
+            if (m_safe := _SHELL_SAFE_SPAN_RE.match(text, i)):
+                safe_end = m_safe.end()
+                if safe_end == n or text[safe_end] in ("\n", "\r", ";", "|", "&", "(", ")"):
+                    i = safe_end
+                    continue
+                last_sp = max(
+                    text.rfind(" ", i, safe_end),
+                    text.rfind("\t", i, safe_end),
+                    text.rfind("\v", i, safe_end),
+                    text.rfind("\f", i, safe_end),
+                )
+                if last_sp > i:
+                    i = last_sp + 1
+                    continue
+
         word_start = i
         logical: List[str] = []
         nested_spans: List[tuple[int, int, str]] = []
@@ -1008,8 +1061,14 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                         eq_pos = i
                         eq_quote = "'"
                         eq_prefix = "".join(logical)
-                    logical.append(c)
-                    i += 1
+                        logical.append(c)
+                        i += 1
+                    elif (m_sq := _SHELL_SQ_PLAIN_RE.match(text, i)):
+                        logical.append(m_sq.group(0))
+                        i = m_sq.end()
+                    else:
+                        logical.append(c)
+                        i += 1
                 continue
             if in_ansic:
                 if c == "'":
@@ -1033,8 +1092,14 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                         eq_pos = i
                         eq_quote = "'"
                         eq_prefix = "".join(logical)
-                    logical.append(c)
-                    i += 1
+                        logical.append(c)
+                        i += 1
+                    elif (m_ac := _SHELL_ANSIC_PLAIN_RE.match(text, i)):
+                        logical.append(m_ac.group(0))
+                        i = m_ac.end()
+                    else:
+                        logical.append(c)
+                        i += 1
                 continue
             if in_dq:
                 if c == '"':
@@ -1078,8 +1143,14 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                         eq_pos = i
                         eq_quote = '"'
                         eq_prefix = "".join(logical)
-                    logical.append(c)
-                    i += 1
+                        logical.append(c)
+                        i += 1
+                    elif (m_dq := _SHELL_DQ_PLAIN_RE.match(text, i)):
+                        logical.append(m_dq.group(0))
+                        i = m_dq.end()
+                    else:
+                        logical.append(c)
+                        i += 1
                 continue
 
             # Unquoted shell word context
@@ -1175,8 +1246,14 @@ def _scrub_shell_secret_tokens_spans(text: str, *, _depth: int = 0) -> List[tupl
                 eq_pos = i
                 eq_quote = ""
                 eq_prefix = "".join(logical)
-            logical.append(c)
-            i += 1
+                logical.append(c)
+                i += 1
+            elif (m_plain := _SHELL_PLAIN_WORD_RE.match(text, i)):
+                logical.append(m_plain.group(0))
+                i = m_plain.end()
+            else:
+                logical.append(c)
+                i += 1
 
         word_end = i
         if (in_sq or in_dq or in_ansic) and q_open >= 0 and word_end > q_open:
@@ -1513,13 +1590,18 @@ def _scrub_embedded_json_spans(text: str, *, _depth: int = 0) -> str:
     in_sq = False
     in_dq = False
     while i < n:
-        c = text[i]
         if in_sq:
-            if c == "'":
-                in_sq = False
-            i += 1
+            nxt_sq = text.find("'", i)
+            if nxt_sq < 0:
+                break
+            in_sq = False
+            i = nxt_sq + 1
             continue
         if in_dq:
+            if (m_edq := _EMBED_DQ_SKIP_RE.match(text, i)):
+                i = m_edq.end()
+                continue
+            c = text[i]
             if c == "\\" and i + 1 < n:
                 i += 2
                 continue
@@ -1527,6 +1609,10 @@ def _scrub_embedded_json_spans(text: str, *, _depth: int = 0) -> str:
                 in_dq = False
             i += 1
             continue
+        if (m_eo := _EMBED_OUTER_SKIP_RE.match(text, i)):
+            i = m_eo.end()
+            continue
+        c = text[i]
         if not stack_j and c == "'":
             in_sq = True
             i += 1
@@ -1558,7 +1644,7 @@ def _scrub_embedded_json_spans(text: str, *, _depth: int = 0) -> str:
     replacements: List[tuple[int, int, str]] = []
     for s_pos, e_pos in completed:
         seg = text[s_pos:e_pos]
-        if ":" in seg:
+        if ":" in seg and '"' in seg:
             rep = _scrub_json_document(seg, _depth=_depth + 1)
             if rep is not None and rep != seg:
                 replacements.append((s_pos, e_pos, rep))
@@ -1875,7 +1961,7 @@ def _scrub_text_non_json(text: str, *, _depth: int = 0) -> str:
         if ":" in out:
             out = _KV_COLON_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_redact_shell_word_value(m.group(3) or '')}", out)
     out = _scrub_known_tokens(out)
-    if "." in out:
+    if "." in out and _IPV4_QUICK_RE.search(out):
         out = _IPV4_RE.sub(lambda m: m.group(1) if m.group(1) == "127.0.0.1" else "<REDACTED_IP>", out)
     return out
 
@@ -1914,6 +2000,11 @@ def _scrub_json_document(text: str, *, _depth: int = 0) -> Optional[str]:
             elif ch_d in ("}", "]"):
                 cur_d = max(0, cur_d - 1)
             idx_d += 1
+
+    if stripped[0] == "{":
+        first_inner = stripped[1:].lstrip()[:1]
+        if first_inner not in ('"', "}"):
+            return None
 
     has_dup_keys = False
     saw_raw_num = False
@@ -2040,10 +2131,31 @@ def _scrub_json_document(text: str, *, _depth: int = 0) -> Optional[str]:
         return fallback_redacted
 
 
+_SCRUB_CLEAN_LOCK = threading.Lock()
+_SCRUB_CLEAN_MEMO: Dict[str, str] = {}
+
+
 def scrub_sensitive_text(text: str) -> str:
     out = str(text or "")
     if not out:
         return out
+    if len(out) <= 131072:
+        with _SCRUB_CLEAN_LOCK:
+            if out in _SCRUB_CLEAN_MEMO:
+                return out
     if (json_out := _scrub_json_document(out)) is not None:
-        return json_out
-    return _scrub_text_non_json(out)
+        res = json_out
+    else:
+        res = _scrub_text_non_json(out)
+    if res == out and len(out) <= 131072:
+        with _SCRUB_CLEAN_LOCK:
+            if out not in _SCRUB_CLEAN_MEMO:
+                total_chars = sum(map(len, _SCRUB_CLEAN_MEMO))
+                while _SCRUB_CLEAN_MEMO and (
+                    len(_SCRUB_CLEAN_MEMO) >= 256 or total_chars + len(out) > 4194304
+                ):
+                    evicted = next(iter(_SCRUB_CLEAN_MEMO))
+                    _SCRUB_CLEAN_MEMO.pop(evicted, None)
+                    total_chars -= len(evicted)
+                _SCRUB_CLEAN_MEMO[out] = out
+    return res

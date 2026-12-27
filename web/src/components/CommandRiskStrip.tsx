@@ -1,3 +1,4 @@
+import "../i18n/registerAttention";
 import { useState } from "react";
 import { t, useLocale } from "../i18n/locale";
 import type { CommandRisk } from "../types/attention";

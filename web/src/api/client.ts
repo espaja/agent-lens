@@ -1,10 +1,12 @@
 import type {
   BundleExportResponse,
   BundleImportResponse,
+  EntityUsageStats,
   HealthBatchFixResponse,
   HealthFixResponse,
   ManageAgentId,
   ManageInventoryResponse,
+  ManageUsageTelemetryDelta,
   PreviewResponse,
   RuleSaveResponse,
   SessionDetailResponse,
@@ -19,6 +21,7 @@ import type {
   SkillUploadPayload,
   SnapshotResponse,
 } from "../types/lens";
+import { clearAllBootAndNavFetches, consumeBootOrNav, consumeNavHandoff, hasUrlMockStateParam } from "./bootFetch";
 
 const API_BASE = "/api";
 const MAX_CACHE_ENTRIES = 160;
@@ -91,9 +94,11 @@ export function createJsonHttpClient<E extends Error>(opts: {
   buildError: (status: number, parsed: unknown) => E;
   strictJson?: boolean;
   buildParseError?: (status: number, msg: string) => E;
+  validateCacheable?: (url: string, data: unknown) => boolean;
 }) {
   const cache = new Map<string, { data: unknown; updatedAt: number }>();
-  const pending = new Map<string, Promise<unknown>>();
+  const hoverPrefetch = new Map<string, { data: unknown; updatedAt: number }>();
+  const pending = new Map<string, Promise<{ data: unknown; cacheable: boolean }>>();
   const inflightPrefetch = new Map<string, Promise<unknown>>();
   let generation = 0;
 
@@ -109,12 +114,33 @@ export function createJsonHttpClient<E extends Error>(opts: {
 
   const getCached = <T>(key: string): T | null => (cache.get(key)?.data as T) ?? null;
 
+  const consumePrefetch = <T>(key: string, maxAgeMs = 3_000): T | null => {
+    const entry = hoverPrefetch.get(key);
+    if (!entry) return null;
+    hoverPrefetch.delete(key);
+    if (Date.now() - entry.updatedAt > maxAgeMs) return null;
+    return entry.data as T;
+  };
+
   const invalidate = (prefix?: string) => {
     generation += 1;
-    for (const m of [cache, pending, inflightPrefetch]) {
+    for (const m of [cache, hoverPrefetch, pending, inflightPrefetch]) {
       if (!prefix) m.clear();
       else for (const k of Array.from(m.keys())) if (k.startsWith(prefix)) m.delete(k);
     }
+    clearAllBootAndNavFetches();
+  };
+
+  const isCacheableResponse = (
+    url: string,
+    res: Response,
+    parsed: { data: unknown; parseError?: string },
+  ): boolean => {
+    if (res.status !== 200 || parsed.parseError) return false;
+    if (!parsed.data || typeof parsed.data !== "object") return false;
+    if ((parsed.data as { ok?: unknown }).ok === false) return false;
+    if (opts.validateCacheable && !opts.validateCacheable(url, parsed.data)) return false;
+    return true;
   };
 
   const parseBody = (text: string): { data: unknown; parseError?: string } => {
@@ -127,19 +153,27 @@ export function createJsonHttpClient<E extends Error>(opts: {
     }
   };
 
-  const get = async <T>(url: string, signal?: AbortSignal, reqOpts?: { cache?: boolean }): Promise<T> => {
+  const getWithMeta = async <T>(
+    url: string,
+    signal?: AbortSignal,
+    reqOpts?: { cache?: boolean },
+  ): Promise<{ data: T; cacheable: boolean }> => {
     const useCache = reqOpts?.cache !== false;
     if (signal?.aborted) throw createAbortError(signal);
     if (useCache) {
       const existing = pending.get(url);
-      if (existing) return raceWithAbort(existing as Promise<T>, signal);
+      if (existing) {
+        return raceWithAbort(existing as Promise<{ data: T; cacheable: boolean }>, signal);
+      }
     }
     const reqGen = generation;
-    let reqPromise: Promise<T> | null = null;
-    reqPromise = (async (): Promise<T> => {
+    let reqPromise: Promise<{ data: T; cacheable: boolean }> | null = null;
+    reqPromise = (async (): Promise<{ data: T; cacheable: boolean }> => {
       try {
-        const res = await fetch(url, { headers: { Accept: "application/json" }, signal: useCache ? undefined : signal });
-        if (useCache && pending.get(url) === reqPromise) pending.delete(url);
+        const res = await fetch(url, {
+          headers: { Accept: "application/json" },
+          signal: useCache ? undefined : signal,
+        });
         const text = await res.text().catch(() => "");
         const parsed = parseBody(text);
         if (!res.ok) throw opts.buildError(res.status, parsed.data);
@@ -147,28 +181,50 @@ export function createJsonHttpClient<E extends Error>(opts: {
           throw opts.buildParseError(res.status, parsed.parseError);
         }
         const typed = parsed.data as T;
-        if (useCache && reqGen === generation) setCache(url, typed);
-        return typed;
+        const cacheable = isCacheableResponse(url, res, parsed);
+        if (useCache && reqGen === generation && cacheable) {
+          setCache(url, typed);
+        }
+        return { data: typed, cacheable };
       } finally {
         if (useCache && pending.get(url) === reqPromise) pending.delete(url);
-        if (useCache && inflightPrefetch.get(url) === reqPromise) inflightPrefetch.delete(url);
       }
     })();
 
     if (useCache) {
       pending.set(url, reqPromise);
-      inflightPrefetch.set(url, reqPromise);
       return raceWithAbort(reqPromise, signal);
     }
     return reqPromise;
   };
 
+  const get = async <T>(url: string, signal?: AbortSignal, reqOpts?: { cache?: boolean }): Promise<T> => {
+    const res = await getWithMeta<T>(url, signal, reqOpts);
+    return res.data;
+  };
+
   const prefetch = <T>(url: string, maxAgeMs = PREFETCH_FRESH_MS): Promise<T | undefined> => {
     const entry = cache.get(url);
-    if (entry && Date.now() - entry.updatedAt < maxAgeMs) return Promise.resolve(entry.data as T);
+    if (entry && Date.now() - entry.updatedAt < maxAgeMs) {
+      hoverPrefetch.set(url, { data: entry.data, updatedAt: entry.updatedAt });
+      return Promise.resolve(entry.data as T);
+    }
     const existing = inflightPrefetch.get(url);
     if (existing) return (existing as Promise<T>).catch(() => undefined);
-    return get<T>(url).catch(() => undefined);
+    const reqGen = generation;
+    const p = getWithMeta<T>(url)
+      .then(({ data, cacheable }) => {
+        if (reqGen === generation && cacheable) {
+          hoverPrefetch.set(url, { data, updatedAt: Date.now() });
+        }
+        return data;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (inflightPrefetch.get(url) === p) inflightPrefetch.delete(url);
+      });
+    inflightPrefetch.set(url, p);
+    return p;
   };
 
   const post = async <T>(url: string, body: unknown, signal?: AbortSignal, postOpts?: { invalidateCache?: boolean }): Promise<T> => {
@@ -188,7 +244,7 @@ export function createJsonHttpClient<E extends Error>(opts: {
     return parsed.data as T;
   };
 
-  return { getCached, prefetch, get, post, invalidate };
+  return { getCached, consumePrefetch, prefetch, get, post, invalidate };
 }
 
 const http = createJsonHttpClient({
@@ -248,7 +304,137 @@ export const fetchFilePreview = (absPath: string, lines = 100, signal?: AbortSig
 
 export const getCachedManageInventory = () => http.getCached<ManageInventoryResponse>(buildManageInventoryUrl());
 export const prefetchManageInventory = () => http.prefetch<ManageInventoryResponse>(buildManageInventoryUrl());
-export const fetchManageInventory = (signal?: AbortSignal, usage = false) => http.get<ManageInventoryResponse>(buildManageInventoryUrl(usage), signal);
+export const fetchManageInventory = async (
+  signal?: AbortSignal,
+  usage = false,
+  opts?: { useHandoff?: boolean; navToken?: number },
+): Promise<ManageInventoryResponse> => {
+  const url = buildManageInventoryUrl(usage);
+  const allowHandoff = opts?.useHandoff === true;
+  if (!usage && allowHandoff && !hasUrlMockStateParam()) {
+    const booted = await consumeBootOrNav<ManageInventoryResponse>(url, signal, opts?.navToken);
+    if (booted) return booted;
+  }
+  if (!usage && allowHandoff) {
+    const prefetched = http.consumePrefetch<ManageInventoryResponse>(url);
+    if (prefetched) return prefetched;
+  }
+  return http.get<ManageInventoryResponse>(url, signal, { cache: !usage && allowHandoff });
+};
+
+export async function fetchManageUsageTelemetry(
+  signal?: AbortSignal,
+  opts?: { useHandoff?: boolean; navToken?: number },
+): Promise<ManageUsageTelemetryDelta> {
+  const url = appendMockStateParam(`${API_BASE}/manage/usage-telemetry`);
+  if (opts?.useHandoff === true && !hasUrlMockStateParam()) {
+    const handed = await consumeNavHandoff<ManageUsageTelemetryDelta>(url, signal, opts?.navToken);
+    if (handed) return handed;
+  }
+  const res = await fetch(url, {
+    method: "GET",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  const text = await res.text().catch(() => "");
+  let parsed: unknown = null;
+  try {
+    parsed = text.trim() ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    const { code, serverMessage } = parseErrorFields(parsed);
+    throw new ApiError(code ? `API_ERROR:${code}` : `API_ERROR_${res.status}`, {
+      status: res.status,
+      code,
+      serverMessage,
+    });
+  }
+  return (parsed ?? {}) as ManageUsageTelemetryDelta;
+}
+
+function slugifyId(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned || "item";
+}
+
+function ownLookup<T>(rec: Record<string, T> | null | undefined, key: string): T | undefined {
+  if (!rec || !key) return undefined;
+  return Object.prototype.hasOwnProperty.call(rec, key) ? rec[key] : undefined;
+}
+
+const EMPTY_ENTITY_USAGE: EntityUsageStats = {
+  globalSessions: 0,
+  globalCalls: 0,
+  lastUsedIso: "",
+  byWorkspace: {},
+};
+
+export function mergeManageUsageTelemetry(
+  inv: ManageInventoryResponse,
+  delta: ManageUsageTelemetryDelta,
+): ManageInventoryResponse {
+  const wsTel = delta.workspaces && typeof delta.workspaces === "object" ? delta.workspaces : null;
+  const skTel = delta.skills && typeof delta.skills === "object" ? delta.skills : {};
+  const skById = delta.skillsById && typeof delta.skillsById === "object" ? delta.skillsById : {};
+  const mcpTel = delta.mcp && typeof delta.mcp === "object" ? delta.mcp : {};
+  const mcpById = delta.mcpById && typeof delta.mcpById === "object" ? delta.mcpById : {};
+
+  const workspaces = wsTel
+    ? (inv.workspaces || []).map((w) => {
+        const wt = ownLookup(wsTel, String(w.id || ""));
+        return {
+          ...w,
+          sessionCount: Number(wt?.sessionCount ?? 0),
+          runningSessionCount: Number(wt?.runningSessionCount ?? 0),
+          lastActiveIso: String(wt?.lastActiveIso ?? ""),
+        };
+      })
+    : inv.workspaces;
+
+  const skills = (inv.skills || []).map((sk) => {
+    const slugLow = String(sk.slug || "").toLowerCase();
+    const u =
+      ownLookup(skById, String(sk.id || "")) ||
+      ownLookup(skTel, slugLow) ||
+      ownLookup(skTel, slugifyId(sk.slug || "")) ||
+      EMPTY_ENTITY_USAGE;
+    return { ...sk, usage: u };
+  });
+
+  const mcpServers = (inv.mcpServers || []).map((m) => {
+    const srvName = String(m.name || m.title || "").replace("MCP · ", "").trim().toLowerCase();
+    const pOwner = String(m.pluginName || "").trim().toLowerCase();
+    const u =
+      ownLookup(mcpById, String(m.id || "")) ||
+      ownLookup(mcpTel, srvName) ||
+      ownLookup(mcpTel, slugifyId(srvName)) ||
+      ownLookup(mcpTel, srvName.replace(/-/g, "_")) ||
+      (pOwner ? ownLookup(mcpTel, pOwner) || ownLookup(mcpTel, slugifyId(pOwner)) : undefined) ||
+      EMPTY_ENTITY_USAGE;
+    return { ...m, usage: u };
+  });
+
+  const usageTelemetry = delta.usageTelemetry
+    ? {
+        totalSessions: Number(delta.usageTelemetry.totalSessions ?? 0),
+        runningSessions: Number(delta.usageTelemetry.runningSessions ?? 0),
+      }
+    : {
+        totalSessions: Number(delta.totalSessions ?? 0),
+        runningSessions: Number(delta.runningSessions ?? 0),
+      };
+
+  return {
+    ...inv,
+    workspaces,
+    skills,
+    mcpServers,
+    usageTelemetry,
+  };
+}
 export const saveHook = (payload: { path: string; previous: string; location: (string | number)[]; command: string; name: string; eventName: string; matcher?: string; confirmed: true }) =>
   http.post<{ok: boolean; backupPath: string}>(`${API_BASE}/hooks/save`, payload);
 

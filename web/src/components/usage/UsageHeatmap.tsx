@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type FocusEvent, type MouseEvent } from "react";
 import { Calendar, Filter, X } from "lucide-react";
 import { fetchUsageDayDrilldown } from "../../api/usageClient";
 import { t, type Locale } from "../../i18n/locale";
@@ -38,7 +38,15 @@ function computeLevel(val: number, maxVal: number): 0 | 1 | 2 | 3 | 4 {
   return 4;
 }
 
-export function UsageHeatmap({
+function cellFromTarget(target: EventTarget | null, cells: UsageHeatmapCell[]): UsageHeatmapCell | null {
+  if (!(target instanceof Element)) return null;
+  const btn = target.closest<HTMLButtonElement>("button[data-idx]");
+  if (!btn) return null;
+  const idx = Number(btn.dataset.idx);
+  return Number.isInteger(idx) && idx >= 0 && idx < cells.length ? cells[idx] : null;
+}
+
+export const UsageHeatmap = memo(function UsageHeatmap({
   cells,
   metric,
   currency,
@@ -58,15 +66,15 @@ export function UsageHeatmap({
 
   const maxVal = useMemo(() => {
     let best = 0;
-    for (const c of cells) {
-      const v = metricValue(c, metric);
+    for (let i = 0; i < cells.length; i++) {
+      const v = metricValue(cells[i], metric);
       if (v > best) best = v;
     }
     return best;
   }, [cells, metric]);
 
-  const monthLabels = useMemo(() => {
-    const labels: Array<{ col: number; label: string }> = [];
+  const monthHeaderSpans = useMemo(() => {
+    const byCol = new Map<number, string>();
     let lastMonth = "";
     const totalCols = Math.ceil(cells.length / 7);
     for (let col = 0; col < totalCols; col++) {
@@ -75,10 +83,14 @@ export function UsageHeatmap({
       const mo = cell.date.slice(0, 7);
       if (mo !== lastMonth) {
         lastMonth = mo;
-        labels.push({ col, label: cell.date.slice(5, 7) });
+        byCol.set(col, cell.date.slice(5, 7));
       }
     }
-    return { labels, totalCols };
+    const spans = new Array<React.ReactNode>(totalCols);
+    for (let col = 0; col < totalCols; col++) {
+      spans[col] = <span key={col}>{byCol.get(col) ?? ""}</span>;
+    }
+    return spans;
   }, [cells]);
 
   useEffect(() => {
@@ -127,20 +139,85 @@ export function UsageHeatmap({
     return () => window.removeEventListener("keydown", onKey);
   }, [selection]);
 
-  const handleCellClick = (cell: UsageHeatmapCell, e: MouseEvent<HTMLButtonElement>) => {
-    if (e.shiftKey && selection) {
-      const [a, b] = selection.start <= cell.date ? [selection.start, cell.date] : [cell.date, selection.start];
-      setSelection({ start: a, end: b });
-      return;
-    }
-    if (selection && selection.start === cell.date && selection.end === cell.date) {
-      setSelection(null);
-      return;
-    }
-    setSelection({ start: cell.date, end: cell.date });
-  };
+  const handleGridMouseOver = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      const cell = cellFromTarget(e.target, cells);
+      if (cell) setHovered((prev) => (prev === cell ? prev : cell));
+    },
+    [cells],
+  );
 
-  const weekdayLabels = locale === "zh-CN" ? ["日", "一", "二", "三", "四", "五", "六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const handleGridFocus = useCallback(
+    (e: FocusEvent<HTMLDivElement>) => {
+      const cell = cellFromTarget(e.target, cells);
+      if (cell) setHovered((prev) => (prev === cell ? prev : cell));
+    },
+    [cells],
+  );
+
+  const handleGridMouseLeave = useCallback(() => {
+    setHovered(null);
+  }, []);
+
+  const handleGridClick = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      const cell = cellFromTarget(e.target, cells);
+      if (!cell) return;
+      setSelection((prev) => {
+        if (e.shiftKey && prev) {
+          const [a, b] = prev.start <= cell.date ? [prev.start, cell.date] : [cell.date, prev.start];
+          return { start: a, end: b };
+        }
+        if (prev && prev.start === cell.date && prev.end === cell.date) {
+          return null;
+        }
+        return { start: cell.date, end: cell.date };
+      });
+    },
+    [cells],
+  );
+
+  const cellButtons = useMemo(() => {
+    const selStart = selection?.start ?? "";
+    const selEnd = selection?.end ?? "";
+    const zeroAriaSuffix = `: ${formatCurrency(0, currency, exchangeRates)}, 0 tokens, 0 requests`;
+    const out = new Array<React.ReactNode>(cells.length);
+    for (let idx = 0; idx < cells.length; idx++) {
+      const cell = cells[idx];
+      const lvl = computeLevel(metricValue(cell, metric), maxVal);
+      const isSelected = Boolean(selection && (cell.date === selStart || cell.date === selEnd));
+      const isInRange = Boolean(selection && cell.date > selStart && cell.date < selEnd);
+      const ariaDesc =
+        cell.costUsd === 0 && cell.totalTokens === 0 && cell.requests === 0
+          ? cell.date + zeroAriaSuffix
+          : `${cell.date}: ${formatCurrency(cell.costUsd, currency, exchangeRates)}, ${formatTokens(cell.totalTokens)} tokens, ${cell.requests} requests`;
+      out[idx] = (
+        <button
+          key={cell.date}
+          type="button"
+          data-idx={idx}
+          data-date={cell.date}
+          data-level={lvl}
+          aria-label={ariaDesc}
+          aria-pressed={isSelected || isInRange}
+          title={ariaDesc}
+          className={
+            isSelected
+              ? isInRange
+                ? "usg-heat-cell is-selected is-in-range"
+                : "usg-heat-cell is-selected"
+              : isInRange
+                ? "usg-heat-cell is-in-range"
+                : "usg-heat-cell"
+          }
+        />
+      );
+    }
+    return out;
+  }, [cells, metric, maxVal, selection, currency, exchangeRates]);
+
+  const weekdayLabels =
+    locale === "zh-CN" ? ["日", "一", "二", "三", "四", "五", "六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
   const drillMax = useMemo(() => {
     if (!drilldown) return 0;
@@ -177,10 +254,7 @@ export function UsageHeatmap({
       <div className="usg-heatmap-scroll">
         <div className="usg-heatmap-inner">
           <div className="usg-heatmap-months" aria-hidden="true">
-            {Array.from({ length: monthLabels.totalCols }, (_, colIdx) => {
-              const hit = monthLabels.labels.find((m) => m.col === colIdx);
-              return <span key={colIdx}>{hit ? hit.label : ""}</span>;
-            })}
+            {monthHeaderSpans}
           </div>
           <div className="usg-heatmap-body">
             <div className="usg-heatmap-days" aria-hidden="true">
@@ -188,33 +262,16 @@ export function UsageHeatmap({
                 <span key={lbl}>{idx % 2 === 1 ? lbl : ""}</span>
               ))}
             </div>
-            <div className="usg-heatmap-grid" role="grid" aria-label={t("usage.heatmap.title", undefined, locale)}>
-              {cells.map((cell) => {
-                const lvl = computeLevel(metricValue(cell, metric), maxVal);
-                const isSelected = Boolean(
-                  selection && (cell.date === selection.start || cell.date === selection.end),
-                );
-                const isInRange = Boolean(
-                  selection && cell.date > selection.start && cell.date < selection.end,
-                );
-                const ariaDesc = `${cell.date}: ${formatCurrency(cell.costUsd, currency, exchangeRates)}, ${formatTokens(cell.totalTokens)} tokens, ${cell.requests} requests`;
-                return (
-                  <button
-                    key={cell.date}
-                    type="button"
-                    data-date={cell.date}
-                    data-level={lvl}
-                    aria-label={ariaDesc}
-                    aria-pressed={isSelected || isInRange}
-                    title={ariaDesc}
-                    className={`usg-heat-cell${isSelected ? " is-selected" : ""}${isInRange ? " is-in-range" : ""}`}
-                    onMouseEnter={() => setHovered(cell)}
-                    onFocus={() => setHovered(cell)}
-                    onMouseLeave={() => setHovered(null)}
-                    onClick={(e) => handleCellClick(cell, e)}
-                  />
-                );
-              })}
+            <div
+              className="usg-heatmap-grid"
+              role="grid"
+              aria-label={t("usage.heatmap.title", undefined, locale)}
+              onMouseOver={handleGridMouseOver}
+              onFocus={handleGridFocus}
+              onMouseLeave={handleGridMouseLeave}
+              onClick={handleGridClick}
+            >
+              {cellButtons}
             </div>
           </div>
         </div>
@@ -315,4 +372,4 @@ export function UsageHeatmap({
       )}
     </section>
   );
-}
+});

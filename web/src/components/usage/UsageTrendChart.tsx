@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState, type MouseEvent } from "react";
 import { BarChart3 } from "lucide-react";
 import { t, type Locale } from "../../i18n/locale";
 import type {
@@ -40,7 +40,7 @@ function agentSliceMetric(b: UsageTrendBucket, agent: UsageAgentId, metric: Usag
   return slice.tokens;
 }
 
-export function UsageTrendChart({
+export const UsageTrendChart = memo(function UsageTrendChart({
   trends,
   granularity,
   metric,
@@ -81,6 +81,44 @@ export function UsageTrendChart({
   const slotW = plotW / n;
   const barW = Math.max(3, Math.min(28, slotW * 0.68));
   const labelStep = Math.max(1, Math.ceil(n / 10));
+
+  const handleSvgMouseMove = useCallback(
+    (e: MouseEvent<SVGSVGElement>) => {
+      if (trends.length === 0) return;
+      const svg = e.currentTarget;
+      let svgX: number;
+      let svgY: number;
+      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+      if (ctm && ctm.a !== 0 && ctm.d !== 0) {
+        const pt = svg.createSVGPoint();
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+        const local = pt.matrixTransform(ctm.inverse());
+        svgX = local.x;
+        svgY = local.y;
+      } else {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const scale = Math.min(rect.width / chartW, rect.height / chartH);
+        const offsetX = rect.left + (rect.width - chartW * scale) / 2;
+        const offsetY = rect.top + (rect.height - chartH * scale) / 2;
+        svgX = (e.clientX - offsetX) / scale;
+        svgY = (e.clientY - offsetY) / scale;
+      }
+      if (svgY < padT || svgY > padT + plotH || svgX < padL || svgX > chartW - padR) {
+        setActiveIdx((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const rawIdx = Math.floor((svgX - padL) / slotW);
+      const idx = Math.max(0, Math.min(trends.length - 1, rawIdx));
+      setActiveIdx((prev) => (prev === idx ? prev : idx));
+    },
+    [trends.length, slotW, plotH],
+  );
+
+  const handleSvgMouseLeave = useCallback(() => {
+    setActiveIdx(null);
+  }, []);
 
   return (
     <section className="usg-panel" data-slot="usage-trend-chart">
@@ -146,6 +184,8 @@ export function UsageTrendChart({
             viewBox={`0 0 ${chartW} ${chartH}`}
             role="img"
             aria-label={t("usage.trend.title", undefined, locale)}
+            onMouseMove={handleSvgMouseMove}
+            onMouseLeave={handleSvgMouseLeave}
           >
             {[0, 0.5, 1].map((frac) => {
               const y = padT + plotH * (1 - frac);
@@ -200,18 +240,7 @@ export function UsageTrendChart({
 
               const showXLabel = idx === 0 || idx === n - 1 || idx % labelStep === 0;
               return (
-                <g
-                  key={b.bucket}
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onMouseLeave={() => setActiveIdx(null)}
-                >
-                  <rect
-                    x={padL + idx * slotW}
-                    y={padT}
-                    width={slotW}
-                    height={plotH}
-                    fill="transparent"
-                  />
+                <g key={b.bucket}>
                   {rects}
                   {showXLabel && (
                     <text
@@ -255,4 +284,4 @@ export function UsageTrendChart({
       </div>
     </section>
   );
-}
+});

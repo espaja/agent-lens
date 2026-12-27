@@ -17,6 +17,7 @@ from lens_data.matter_ledger.store import LedgerError, SqliteLedgerStore
 from lens_data.server import create_server, dispatch_request
 from lens_data.session_archive import archive_path, browse, sync_archive
 from lens_data.session_store import SessionStore
+from lens_data.usage_stats import get_usage_summary
 
 
 def pair(en, zh):
@@ -416,3 +417,314 @@ class ConversationTest(unittest.TestCase):
                     self.assertEqual(errors, [])
                     page.close()
             browser.close()
+
+    def test_browse_live_native_fallback_without_or_ahead_of_archive(self):
+        from datetime import datetime, timezone
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        ag_sid = "11111111-2222-3333-4444-555555555555"
+        ag_file = self.home / ".gemini/antigravity/brain" / ag_sid / ".system_generated/logs/transcript.jsonl"
+        ag_file.parent.mkdir(parents=True)
+        ag_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "USER_INPUT",
+                            "created_at": now_iso,
+                            "content": "<USER_REQUEST>Inspect live antigravity chat</USER_REQUEST>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": now_iso,
+                            "model": "gemini-4-neon",
+                            "input_tokens": 120,
+                            "output_tokens": 45,
+                            "content": "Live antigravity reply ready.",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        codex_uuid = "01a2b2d6-1f18-74c3-bf42-141e9aaf15ff"
+        codex_file = (
+            self.home / ".codex/sessions/2026/12/26" / f"rollout-2026-12-26T06-51-49-{codex_uuid}.jsonl"
+        )
+        codex_file.parent.mkdir(parents=True)
+        codex_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "session_meta",
+                            "timestamp": now_iso,
+                            "payload": {"id": codex_uuid, "cwd": str(self.home / "repo"), "model": "gpt-5.3-codex"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "timestamp": now_iso,
+                            "payload": {"type": "user_message", "message": "Inspect live codex chat"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "event_msg",
+                            "timestamp": now_iso,
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "total_token_usage": {
+                                        "input_tokens": 80,
+                                        "output_tokens": 30,
+                                        "total_tokens": 110,
+                                    }
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "response_item",
+                            "timestamp": now_iso,
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Live codex reply ready."}],
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        claude_uuid = "claude-live-001"
+        claude_file = self.home / ".claude/projects/demo" / f"{claude_uuid}.jsonl"
+        claude_file.parent.mkdir(parents=True)
+        claude_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "timestamp": now_iso,
+                            "sessionId": claude_uuid,
+                            "cwd": str(self.home / "repo"),
+                            "message": {"role": "user", "content": "Inspect live claude chat"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "timestamp": now_iso,
+                            "sessionId": claude_uuid,
+                            "message": {
+                                "id": "msg_1",
+                                "role": "assistant",
+                                "model": "claude-sonnet-4-5",
+                                "content": [{"type": "text", "text": "Live claude reply ready."}],
+                                "usage": {"input_tokens": 90, "output_tokens": 25},
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        pi_uuid = "pi-live-001"
+        pi_file = self.home / ".pi/agent/sessions/demo" / f"2026-12-26T06-51-49Z_{pi_uuid}.jsonl"
+        pi_file.parent.mkdir(parents=True)
+        pi_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "timestamp": now_iso,
+                            "message": {"role": "user", "content": "Inspect live pi chat"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "message",
+                            "timestamp": now_iso,
+                            "message": {
+                                "role": "assistant",
+                                "model": "claude-sonnet-4-5",
+                                "content": [{"type": "text", "text": "Live pi reply ready."}],
+                                "usage": {"input": 50, "output": 20},
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Even before conversations.db exists, every usage liveSession must resolve via /api/conversations.
+        self.assertFalse(archive_path(self.home).exists())
+        usage = get_usage_summary(
+            home_dir=self.home, agent_lens_home=self.home / "lens", force_refresh=True
+        )
+        live_ids = {s["sessionId"] for s in usage.get("liveSessions") or ()}
+        expected_ids = {ag_sid, f"codex:{codex_uuid}", f"claude:{claude_uuid}", f"pi:{pi_uuid}"}
+        self.assertTrue(expected_ids <= live_ids, (expected_ids, live_ids))
+
+        sessions = SessionStore(home_dir=self.home)
+        for sid in sorted(expected_ids):
+            status, _, raw = dispatch_request(
+                "GET", f"/api/conversations?id={sid}&turn=1", sessions
+            )
+            self.assertEqual(status, 200, sid)
+            payload = json.loads(raw)
+            self.assertIsNotNone(payload.get("item"), sid)
+            self.assertTrue(payload.get("live"), sid)
+            self.assertEqual(payload["item"]["id"], sid)
+            self.assertEqual(payload["item"]["turns"], 1)
+            self.assertGreaterEqual(len(payload["messages"]), 2)
+        # Strictly read-only: archive DB must still not be created by GET.
+        self.assertFalse(archive_path(self.home).exists())
+
+        # Path traversal attempts must safely return item=None.
+        for bad_sid in ("../etc/passwd", "claude:../secret", "codex:../../etc/passwd", "pi:a/b"):
+            self.assertIsNone(browse(self.home, sid=bad_sid).get("item"), bad_sid)
+
+        # Sync archive, then test: (1) brand-new unsynced live session, (2) live appended turn on archived session,
+        # and (3) archive fallback after deleting native file.
+        sync_archive(self.home)
+        db_mtime_before = archive_path(self.home).stat().st_mtime_ns
+
+        new_ag_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        new_ag_file = (
+            self.home / ".gemini/antigravity/brain" / new_ag_sid / ".system_generated/logs/transcript.jsonl"
+        )
+        new_ag_file.parent.mkdir(parents=True)
+        new_ag_file.write_text(
+            json.dumps({"type": "USER_INPUT", "created_at": now_iso, "content": "Brand new live question"})
+            + "\n",
+            encoding="utf-8",
+        )
+        new_thread = browse(self.home, sid=new_ag_sid, turn=1)
+        self.assertIsNotNone(new_thread.get("item"))
+        self.assertEqual(new_thread["messages"][0]["body"], "Brand new live question")
+
+        # Append a new turn to already-archived codex:delivery without running sync_archive.
+        with self.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"type": "message", "role": "user", "content": "Live turn three"}) + "\n")
+        updated_thread = browse(self.home, sid="codex:delivery", turn=3)
+        self.assertEqual(updated_thread["item"]["turns"], 3)
+        self.assertEqual(updated_thread["messages"][0]["body"], "Live turn three")
+        self.assertEqual(archive_path(self.home).stat().st_mtime_ns, db_mtime_before)
+
+        # Deleting the native file still serves archived turns from conversations.db.
+        self.path.unlink()
+        archived_thread = browse(self.home, sid="codex:delivery", turn=2)
+        self.assertEqual(archived_thread["item"]["turns"], 2)
+        self.assertIn("Check both districts", archived_thread["messages"][0]["body"])
+
+    def test_live_session_deep_link_ui_bilingual_and_responsive(self):
+        from datetime import datetime, timezone
+        from playwright.sync_api import sync_playwright
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        live_sid = "22222222-3333-4444-5555-666666666666"
+        live_file = self.home / ".gemini/antigravity/brain" / live_sid / ".system_generated/logs/transcript.jsonl"
+        live_file.parent.mkdir(parents=True)
+        live_file.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "USER_INPUT",
+                            "created_at": now_iso,
+                            "content": "<USER_REQUEST>Live usage bar deep link check</USER_REQUEST>",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": now_iso,
+                            "content": "Live conversation opened without prior archive sync.",
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        empty_sid = "33333333-4444-5555-6666-777777777777"
+        empty_db = self.home / ".gemini/antigravity-cli/conversations" / f"{empty_sid}.db"
+        empty_db.parent.mkdir(parents=True)
+        empty_db.write_bytes(b"")
+
+        # Intentionally do NOT run sync_archive(self.home) — archive DB does not exist yet.
+        self.assertFalse(archive_path(self.home).exists())
+
+        server = create_server(
+            port=0, store=SessionStore(home_dir=self.home), agent_lens_home=self.home / "bounties"
+        )
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        layout = """() => {
+          const visible = e => e.getBoundingClientRect().height && e.getBoundingClientRect().width;
+          const root = document.querySelector('.mt-shell');
+          const errors = [];
+          if (document.documentElement.scrollHeight > innerHeight || document.documentElement.scrollWidth > innerWidth)
+            errors.push('outer scroll');
+          if (/\\{[a-zA-Z]+\\}|(?:sessions|matters)\\.\\w+\\./.test(root.innerText)) errors.push('untranslated copy');
+          for (const el of root.querySelectorAll('.mt-rail,.mt-workspace,.mt-detail-scroll,.mt-detail-canvas,.chat-turn,.mt-section-head')) {
+            if (!visible(el)) continue;
+            if (el.scrollWidth > el.clientWidth + 1) errors.push(el.className + ' overflow');
+          }
+          return errors;
+        }"""
+
+        with sync_playwright() as driver:
+            browser = driver.chromium.launch()
+            for width, height in [(1440, 900), (390, 844)]:
+                for lang in ("en", "zh-CN"):
+                    page = browser.new_page(viewport={"width": width, "height": height})
+                    page.set_default_timeout(9000)
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(str(error)))
+                    page.goto(f"{base}/sessions?session={live_sid}&lang={lang}")
+                    page.locator('[data-turn-index="1"] .chat-prose').first.wait_for()
+                    body_text = page.locator(".mt-detail-canvas").inner_text()
+                    self.assertIn("Live conversation opened without prior archive sync.", body_text)
+                    self.assertNotIn("找不到这条对话", body_text)
+                    self.assertNotIn("This conversation is unavailable", body_text)
+                    self.assertEqual(page.evaluate(layout), [], (width, lang, "live"))
+
+                    # Switch language and confirm live session stays rendered without losing state.
+                    page.get_by_role("button", name="中文" if lang == "en" else "EN", exact=True).click()
+                    page.locator('[data-turn-index="1"] .chat-prose').first.wait_for()
+                    self.assertEqual(page.evaluate(layout), [], (width, lang, "live-toggled"))
+
+                    # Verify 0-turn live session renders clear empty-turns notice rather than "not found".
+                    page.goto(f"{base}/sessions?session={empty_sid}&lang={lang}")
+                    page.locator('.mt-detail-canvas p[role="status"]').first.wait_for()
+                    empty_text = page.locator(".mt-detail-canvas").inner_text()
+                    if lang == "zh-CN":
+                        self.assertIn("还没有可阅读的文字记录", empty_text)
+                    else:
+                        self.assertIn("No readable text turns yet", empty_text)
+                    self.assertEqual(page.evaluate(layout), [], (width, lang, "empty"))
+                    self.assertEqual(errors, [])
+                    page.close()
+            browser.close()
+        self.assertFalse(archive_path(self.home).exists())

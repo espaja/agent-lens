@@ -1,5 +1,6 @@
 import type { Locale } from "../../i18n/locale";
 import type { UsageCurrency } from "../../types/usage";
+import { formatGroupedDec2, formatGroupedInt } from "../../utils/timeLabels";
 
 const CURRENCY_SYMBOLS: Record<UsageCurrency, string> = {
   USD: "$",
@@ -14,13 +15,13 @@ export function formatTokens(n: number | null | undefined): string {
   if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
   if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(val >= 100_000_000 ? 1 : 2)}M`;
   if (val >= 1_000) return `${(val / 1_000).toFixed(val >= 100_000 ? 0 : 1)}K`;
-  return Math.round(val).toLocaleString();
+  return formatGroupedInt(val);
 }
 
 export function formatCount(n: number | null | undefined): string {
   const val = Number(n ?? 0);
   if (!Number.isFinite(val)) return "0";
-  return Math.round(val).toLocaleString();
+  return formatGroupedInt(val);
 }
 
 export function formatCurrency(
@@ -34,12 +35,12 @@ export function formatCurrency(
   const converted = rawUsd * fx;
   const sym = CURRENCY_SYMBOLS[currency] ?? "$";
   if (currency === "JPY") {
-    return `${sym}${Math.round(converted).toLocaleString()}`;
+    return `${sym}${formatGroupedInt(converted)}`;
   }
   if (converted > 0 && converted < 0.01) {
     return `${sym}${converted.toFixed(4)}`;
   }
-  return `${sym}${converted.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${sym}${formatGroupedDec2(converted)}`;
 }
 
 export function formatCountdown(seconds: number | null | undefined, locale: Locale): string {

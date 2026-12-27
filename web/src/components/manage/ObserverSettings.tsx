@@ -16,9 +16,18 @@ import type {
   ObserverStatusResponse,
 } from "../../types/attention";
 
+export interface ObserverInitialData {
+  status: ObserverStatusResponse | null;
+  bridge: BridgeCapabilitiesResponse | null;
+  error: string | null;
+  loaded: boolean;
+  onReload: () => Promise<void>;
+}
+
 export interface ObserverSettingsProps {
   mockState?: string | null;
   onMutated?: () => void;
+  externalData?: ObserverInitialData;
 }
 
 type ObserverNoticeState =
@@ -32,39 +41,49 @@ type ObserverErrorState =
   | { kind: "key"; key: "loadFailed" | "previewFailed" | "installFailed" | "uninstallFailed" | "drainFailed" }
   | null;
 
-export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps) {
+export function ObserverSettings({ mockState, onMutated, externalData }: ObserverSettingsProps) {
   const locale = useLocale();
   const effectiveMock = mockState === undefined ? readUrlMockState() : mockState;
-  const [status, setStatus] = useState<ObserverStatusResponse | null>(null);
-  const [bridge, setBridge] = useState<BridgeCapabilitiesResponse | null>(null);
+  const [localStatus, setLocalStatus] = useState<ObserverStatusResponse | null>(null);
+  const [localBridge, setLocalBridge] = useState<BridgeCapabilitiesResponse | null>(null);
   const [busyAgent, setBusyAgent] = useState<string | null>(null);
   const [preview, setPreview] = useState<ObserverInstallResponse | null>(null);
   const [confirmUninstall, setConfirmUninstall] = useState<ObserverAgentStatus | null>(null);
   const [notice, setNotice] = useState<ObserverNoticeState>(null);
-  const [error, setError] = useState<ObserverErrorState>(null);
+  const [localError, setLocalError] = useState<ObserverErrorState>(null);
+
+  const status = externalData ? externalData.status : localStatus;
+  const bridge = externalData ? externalData.bridge : localBridge;
+  const error: ObserverErrorState = localError ?? (externalData?.error ? { kind: "raw", message: externalData.error } : null);
 
   const load = useCallback(async () => {
+    if (externalData) {
+      setLocalError(null);
+      await externalData.onReload();
+      return;
+    }
     try {
       const [obs, br] = await Promise.all([
         fetchObserverStatus(effectiveMock),
         fetchBridgeCapabilities(effectiveMock),
       ]);
-      setStatus(obs);
-      setBridge(br);
-      setError(null);
+      setLocalStatus(obs);
+      setLocalBridge(br);
+      setLocalError(null);
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "loadFailed" });
+      setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "loadFailed" });
     }
-  }, [effectiveMock]);
+  }, [effectiveMock, externalData]);
 
   useEffect(() => {
+    if (externalData) return;
     void load();
-  }, [load]);
+  }, [load, externalData]);
 
   const handlePreviewInstall = async (ag: ObserverAgentStatus) => {
     if (effectiveMock) return;
     setBusyAgent(ag.agent);
-    setError(null);
+    setLocalError(null);
     setNotice(null);
     setConfirmUninstall(null);
     try {
@@ -75,7 +94,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
       });
       setPreview(res);
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "previewFailed" });
+      setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "previewFailed" });
     } finally {
       setBusyAgent(null);
     }
@@ -84,7 +103,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
   const handleConfirmInstall = async () => {
     if (!preview || effectiveMock) return;
     setBusyAgent(preview.agent);
-    setError(null);
+    setLocalError(null);
     try {
       const res = await installObserver({
         agent: preview.agent as "pi" | "claude" | "codex",
@@ -101,7 +120,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
       await load();
       onMutated?.();
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "installFailed" });
+      setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "installFailed" });
     } finally {
       setBusyAgent(null);
     }
@@ -110,7 +129,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
   const handleConfirmUninstall = async () => {
     if (!confirmUninstall || effectiveMock) return;
     setBusyAgent(confirmUninstall.agent);
-    setError(null);
+    setLocalError(null);
     try {
       const res = await uninstallObserver({
         agent: confirmUninstall.agent,
@@ -125,7 +144,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
       await load();
       onMutated?.();
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "uninstallFailed" });
+      setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "uninstallFailed" });
     } finally {
       setBusyAgent(null);
     }
@@ -134,12 +153,12 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
   const handleDrain = async () => {
     if (effectiveMock) return;
     setBusyAgent("drain");
-    setError(null);
+    setLocalError(null);
     setNotice(null);
     try {
       const res = await consumeLiveInbox();
       if (!res.ok) {
-        setError(res.error ? { kind: "raw", message: res.error } : { kind: "key", key: "drainFailed" });
+        setLocalError(res.error ? { kind: "raw", message: res.error } : { kind: "key", key: "drainFailed" });
       } else {
         setNotice({
           kind: "drained",
@@ -150,7 +169,7 @@ export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps
       }
       await load();
     } catch (err: unknown) {
-      setError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "drainFailed" });
+      setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "drainFailed" });
     } finally {
       setBusyAgent(null);
     }

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+  DIR="$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
+  esac
+done
+case "$SOURCE" in
+  */*) ROOT_DIR="$(CDPATH= cd -- "${SOURCE%/*}/.." && pwd)" ;;
+  *) ROOT_DIR="$(CDPATH= cd -- .. && pwd)" ;;
+esac
+export PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -B -m tools.agent_artifacts "$@"

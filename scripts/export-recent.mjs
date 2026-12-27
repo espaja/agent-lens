@@ -4,18 +4,10 @@ import { createRequire } from "node:module";
 const require = createRequire(new URL("../web/package.json", import.meta.url));
 const { build } = require("esbuild");
 const result = await build({
-  absWorkingDir: fileURLToPath(new URL("../",import.meta.url)),
+  absWorkingDir: fileURLToPath(new URL("../", import.meta.url)),
   entryPoints: ["web/src/recent-local.tsx"],
   write: false,
   bundle: true,
-  // Use the same A2UI child-list schema as the live app.
-  plugins: [{
-    name: "reading-catalog",
-    setup(b) {
-      const path = fileURLToPath(new URL("../web/node_modules/zod/v3/index.js", import.meta.url));
-      b.onResolve({ filter: /^zod$/ }, () => ({ path }));
-    },
-  }],
   minify: true,
   target: "es2022",
   jsx: "automatic",

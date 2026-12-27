@@ -2,35 +2,185 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
-import subprocess
+import stat
+import sys
 import threading
 from contextlib import closing, ExitStack
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, NamedTuple, Optional
+from typing import Any, Iterator, NamedTuple, Optional
 
-from .external_sessions import _find_codex_state_db, _is_noise_user_text, _extract_pi_sid_from_filename
-from .matter_ledger.policy import resolve_xdg_paths
 from .parse_cache import cache_get, cache_put, file_stat_sig, is_path_under_home
 from .schema import scrub_sensitive_text, parse_iso_timestamp
-from .session_store import SessionStore
 
+APP_SUBDIRS = ("antigravity", "antigravity-cli", "antigravity-ide")
 _LOG = logging.getLogger(__name__)
 _SOURCES_CACHE_LOCK = threading.Lock()
 _CODEX_META_CACHE: dict[str, tuple[tuple, dict[str, tuple]]] = {}
+_CODEX_ROW_CACHE: dict[tuple[str, str], tuple[tuple, Optional[tuple[str, bool, int, str, str]]]] = {}
+_CODEX_TREE_INDEX_CACHE: dict[str, tuple[list[tuple[str, int, int, int, int]], dict[str, list[str]]]] = {}
 _T3_THREADS_CACHE: dict[str, tuple[tuple, tuple[tuple[str, object, tuple], ...]]] = {}
-_SESSION_STORE_CACHE: dict[str, SessionStore] = {}
+_SESSION_STORE_CACHE: dict[str, Any] = {}
 _DIR_SCAN_CACHE: dict[tuple[str, tuple[str, ...]], tuple[int, int, int, tuple[str, ...], tuple[Path, ...]]] = {}
+_SOURCE_PATH_MEM_CACHE: dict[tuple[str, str], tuple[str, str, tuple]] = {}
 _MAX_SOURCES_CACHE = 16
+_MAX_CODEX_ROW_CACHE = 512
 _MAX_DIR_SCAN_CACHE = 2048
+_MAX_SOURCE_PATH_MEM_CACHE = 2048
+_EXT_IS_NOISE_FN: Any = None
+_CLASSIFY_SESSION_ROW_FN: Any = None
+
+
+def _subprocess_exc_types() -> tuple:
+    mod = sys.modules.get("subprocess")
+    if mod is not None:
+        exc = getattr(mod, "SubprocessError", None)
+        if isinstance(exc, type) and issubclass(exc, BaseException):
+            return (exc,)
+    return ()
+
+
+def _find_codex_state_db(codex_dir: Path) -> Optional[Path]:
+    cand5 = codex_dir / "state_5.sqlite"
+    try:
+        if cand5.is_file():
+            return cand5
+        for cand in sorted(codex_dir.glob("state_*.sqlite"), reverse=True):
+            if cand.is_file():
+                return cand
+        return None
+    except OSError:
+        return None
+
+
+def _extract_pi_sid_from_filename(jf: Path) -> str:
+    stem = jf.stem
+    if "_" in stem:
+        tail = stem.rsplit("_", 1)[1].strip()
+        if tail:
+            return tail
+    return stem
+
+
+def _is_noise_user_text(text: str) -> bool:
+    global _EXT_IS_NOISE_FN
+    fn = _EXT_IS_NOISE_FN
+    if fn is None:
+        from .external_sessions import _is_noise_user_text as fn
+        _EXT_IS_NOISE_FN = fn
+    return bool(fn(text))
+
+
+def _classify_session_row(row: dict):
+    global _CLASSIFY_SESSION_ROW_FN
+    fn = _CLASSIFY_SESSION_ROW_FN
+    if fn is None:
+        from .session_store import classify_session_row as fn
+        _CLASSIFY_SESSION_ROW_FN = fn
+    return fn(row)
+
+
+def _sa_cache_get_many(home: Path, namespace: str, version: str, items: list[tuple[str, object]]) -> dict:
+    if not items:
+        return {}
+    try:
+        from . import parse_cache as _pc
+        fn = getattr(_pc, "cache_get_many", None)
+        if callable(fn):
+            return fn(namespace, items, home=home, version=version)
+    except Exception as exc:
+        _LOG.debug("session_archive cache_get_many fallback: %s", exc)
+    out = {}
+    for ck, sig in items:
+        val = cache_get(home, namespace, version, ck, sig)
+        if val is not None:
+            out[ck] = val
+    return out
+
+
+def _sa_cache_put_many(home: Path, namespace: str, version: str, items: list[tuple[str, object, object]]) -> None:
+    if not items:
+        return
+    try:
+        from . import parse_cache as _pc
+        fn = getattr(_pc, "cache_put_many", None)
+        if callable(fn):
+            fn(namespace, items, home=home, version=version)
+            return
+    except Exception as exc:
+        _LOG.debug("session_archive cache_put_many fallback: %s", exc)
+    for ck, sig, val in items:
+        cache_put(home, namespace, version, ck, sig, val)
+
+
+def _try_native_extract_messages_batch(home: Path, entries: list[dict]) -> Optional[dict]:
+    if not entries:
+        return {}
+    raw_off = os.environ.get("AGENT_LENS_NO_NATIVE", "").strip().lower()
+    if raw_off and raw_off not in ("0", "false", "no"):
+        return None
+    try:
+        from . import _native as _nat
+    except ImportError:
+        return None
+    fn = getattr(_nat, "extract_messages_batch", None)
+    if not callable(fn):
+        return None
+    try:
+        req = [
+            {
+                "id": str(e["key"]),
+                "app": str(e["app"]),
+                "path": str(e["path"]),
+                "system": bool(e.get("system", False)),
+                "start_offset": int(e.get("start_offset", 0)),
+                "pending_final": bool(e.get("pending_final", False)),
+            }
+            for e in entries
+        ]
+        res_list = fn(req, home_dir=home)
+        if not isinstance(res_list, list) or len(res_list) != len(entries):
+            return None
+        out: dict = {}
+        for ent, rec in zip(entries, res_list):
+            if isinstance(rec, dict) and not rec.get("fallback") and not rec.get("error"):
+                out[str(ent["key"])] = rec
+        return out
+    except Exception as exc:
+        _LOG.debug("native extract_messages_batch fallback: %s", exc)
+        return None
+
+
+def _try_native_scandir_stat_batch(
+    home: Path,
+    roots: list[str],
+    *,
+    suffixes: tuple[str, ...],
+) -> Optional[dict]:
+    if not roots:
+        return {"files": [], "dirs": []}
+    raw_off = os.environ.get("AGENT_LENS_NO_NATIVE", "").strip().lower()
+    if raw_off and raw_off not in ("0", "false", "no"):
+        return None
+    try:
+        from . import _native as _nat
+    except ImportError:
+        return None
+    fn = getattr(_nat, "scandir_stat_batch", None)
+    if not callable(fn):
+        return None
+    try:
+        res = fn(roots, suffixes=suffixes, include_dirs=True, stat_files=True, follow_file_symlinks=True, home_dir=home)
+        return res if isinstance(res, dict) else None
+    except Exception as exc:
+        _LOG.debug("native scandir_stat_batch fallback: %s", exc)
+        return None
 
 _CODEX_SKIP_HEAD_TOKENS = (
     b'"custom_tool_call_output"',
@@ -59,6 +209,12 @@ class Source(NamedTuple):
 
 
 def archive_path(home: Path) -> Path:
+    raw_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    if not raw_data_home:
+        raw_h = str(home).strip()
+        home_str = os.path.expanduser(raw_h) if raw_h else os.path.expanduser("~")
+        return Path(os.path.join(home_str, ".local", "share", "agent-lens")) / "conversations.db"
+    from .matter_ledger.policy import resolve_xdg_paths
     return Path(resolve_xdg_paths(dict(os.environ, HOME=str(home))).data_dir) / "conversations.db"
 
 
@@ -91,8 +247,9 @@ def snapshot_backup(path: Path) -> Path:
 
 def read_native(path: Path):
     # Closed WAL databases can be read without creating sidecars in the source directory.
-    params = "?mode=ro" if Path(str(path) + "-wal").exists() else "?mode=ro&immutable=1"
-    return sqlite3.connect(path.as_uri() + params, uri=True)
+    abs_p = Path(os.path.abspath(str(path)))
+    params = "?mode=ro" if Path(str(abs_p) + "-wal").exists() else "?mode=ro&immutable=1"
+    return sqlite3.connect(abs_p.as_uri() + params, uri=True)
 
 
 def _scandir_files(root: Path, suffixes: tuple[str, ...]) -> Iterator[Path]:
@@ -229,11 +386,12 @@ def _load_t3_threads_cached(t3: Path) -> tuple[tuple[str, object, tuple], ...]:
     return result
 
 
-def _get_cached_session_store(home: Path) -> SessionStore:
+def _get_cached_session_store(home: Path) -> Any:
     key = str(home)
     with _SOURCES_CACHE_LOCK:
         store = _SESSION_STORE_CACHE.get(key)
         if store is None:
+            from .session_store import SessionStore
             if len(_SESSION_STORE_CACHE) >= _MAX_SOURCES_CACHE:
                 _SESSION_STORE_CACHE.pop(next(iter(_SESSION_STORE_CACHE)), None)
             store = SessionStore(home_dir=home)
@@ -345,11 +503,563 @@ def sources(home: Path) -> Iterator[Source]:
             )
 
 
+def _scandir_with_mtime(
+    root: Path,
+    suffixes: tuple[str, ...],
+    watched_dirs: Optional[list[str]] = None,
+    *,
+    home: Optional[Path] = None,
+    pre_file_stats: Optional[dict[str, tuple[int, int, int]]] = None,
+    had_err_out: Optional[list[bool]] = None,
+) -> list[tuple[str, str, float, int]]:
+    """Fast recursive os.scandir() (or C11 scandir_stat_batch) collecting `(path_str, name, mtime_sec, mtime_ns)`."""
+    root_str = str(root)
+    if not os.path.lexists(root_str):
+        return []
+    if not os.path.isdir(root_str):
+        return []
+    if not os.access(root_str, os.R_OK | os.X_OK):
+        if watched_dirs is not None:
+            watched_dirs.append(root_str)
+        if had_err_out is not None:
+            had_err_out.append(True)
+        return []
+    nat = _try_native_scandir_stat_batch(home or Path.home(), [root_str], suffixes=suffixes)
+    if nat is not None:
+        if watched_dirs is not None:
+            for d_rec in nat.get("dirs") or ():
+                dp_s = str(d_rec[1])
+                watched_dirs.append(dp_s)
+                if had_err_out is not None and not os.access(dp_s, os.R_OK | os.X_OK):
+                    had_err_out.append(True)
+        out_n: list[tuple[str, str, float, int]] = []
+        for f_rec in nat.get("files") or ():
+            p_s = str(f_rec[1])
+            ino = int(f_rec[3])
+            mt_ns = int(f_rec[4])
+            sz = int(f_rec[5])
+            if pre_file_stats is not None:
+                pre_file_stats[p_s] = (ino, mt_ns, sz)
+            out_n.append((p_s, os.path.basename(p_s), mt_ns / 1_000_000_000.0, mt_ns))
+        return out_n
+    out: list[tuple[str, str, float, int]] = []
+    stack = [root_str]
+    while stack:
+        cur = stack.pop()
+        if watched_dirs is not None:
+            watched_dirs.append(cur)
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not os.access(entry.path, os.R_OK | os.X_OK):
+                                if watched_dirs is not None:
+                                    watched_dirs.append(entry.path)
+                                if had_err_out is not None:
+                                    had_err_out.append(True)
+                                continue
+                            stack.append(entry.path)
+                        elif entry.name.endswith(suffixes) and (
+                            entry.is_file(follow_symlinks=False)
+                            or (entry.is_symlink() and entry.is_file(follow_symlinks=True))
+                        ):
+                            st = entry.stat(follow_symlinks=True)
+                            if pre_file_stats is not None:
+                                pre_file_stats[entry.path] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                            out.append((entry.path, entry.name, float(st.st_mtime), int(st.st_mtime_ns)))
+                    except OSError:
+                        if had_err_out is not None:
+                            had_err_out.append(True)
+                        continue
+        except OSError:
+            if had_err_out is not None:
+                had_err_out.append(True)
+            continue
+    return out
+
+
+def _load_codex_meta_for_ids(db: Path, raw_ids: list[str], meta: dict[str, tuple]) -> bool:
+    """Batch-fetch Codex metadata for specific thread IDs missing from the time-windowed query."""
+    missing = [sid for sid in dict.fromkeys(raw_ids) if sid and sid not in meta]
+    if not missing:
+        return True
+    try:
+        with closing(read_native(db)) as con:
+            columns = {r[1] for r in con.execute("pragma table_info(threads)")}
+            if "id" not in columns:
+                return True
+            fields = ",".join(
+                k if k in columns else "NULL"
+                for k in ("id", "name", "title", "source", "updated_at", "first_user_message")
+            )
+            for chunk_i in range(0, len(missing), 200):
+                chunk = missing[chunk_i : chunk_i + 200]
+                ph = ",".join("?" for _ in chunk)
+                for sid, name, title, origin, updated, first in con.execute(
+                    f"SELECT {fields} FROM threads WHERE id IN ({ph})",
+                    chunk,
+                ):
+                    meta[sid] = (
+                        name or title or "",
+                        "subagent" in str(origin) or origin == "exec",
+                        int(updated or 0),
+                        first,
+                    )
+        return True
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def _load_codex_meta_window(
+    db: Path,
+    earliest: float,
+    wanted_raw_ids: set[str],
+) -> dict[str, tuple]:
+    """Query only Codex threads updated near/after `earliest` or explicitly in `wanted_raw_ids`."""
+    sig = _sqlite_sig(db)
+    if sig is not None:
+        with _SOURCES_CACHE_LOCK:
+            hit = _CODEX_META_CACHE.get(sig[0])
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+    meta: dict[str, tuple] = {}
+    with closing(read_native(db)) as con:
+        columns = {r[1] for r in con.execute("pragma table_info(threads)")}
+        if "id" not in columns:
+            return meta
+        fields = ",".join(
+            k if k in columns else "NULL"
+            for k in ("id", "name", "title", "source", "updated_at", "first_user_message")
+        )
+        # updated_at may be unix seconds or milliseconds; filter safely with 1-day margin
+        sec_cut = max(0, int(earliest) - 86400)
+        if "updated_at" in columns:
+            q_rows = con.execute(
+                f"SELECT {fields} FROM threads WHERE updated_at >= ?",
+                (sec_cut,),
+            ).fetchall()
+        else:
+            q_rows = con.execute(f"SELECT {fields} FROM threads").fetchall()
+        for sid, name, title, origin, updated, first in q_rows:
+            meta[sid] = (
+                name or title or "",
+                "subagent" in str(origin) or origin == "exec",
+                int(updated or 0),
+                first,
+            )
+        missing_wanted = [wid for wid in wanted_raw_ids if wid and wid not in meta]
+        if missing_wanted:
+            for chunk_i in range(0, len(missing_wanted), 200):
+                chunk = missing_wanted[chunk_i : chunk_i + 200]
+                ph = ",".join("?" for _ in chunk)
+                for sid, name, title, origin, updated, first in con.execute(
+                    f"SELECT {fields} FROM threads WHERE id IN ({ph})",
+                    chunk,
+                ):
+                    meta[sid] = (
+                        name or title or "",
+                        "subagent" in str(origin) or origin == "exec",
+                        int(updated or 0),
+                        first,
+                    )
+    return meta
+
+
+def _load_t3_threads_window(t3: Path, earliest: float, wanted_t3_ids: set[str]) -> tuple[tuple[str, object, tuple], ...]:
+    sig = _sqlite_sig(t3)
+    if sig is not None:
+        with _SOURCES_CACHE_LOCK:
+            hit = _T3_THREADS_CACHE.get(sig[0])
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+    with closing(read_native(t3)) as con:
+        if not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_projection_threads'"
+        ).fetchone():
+            return ()
+        if not wanted_t3_ids:
+            max_row = con.execute("SELECT max(created_at) FROM orchestration_v2_projection_messages").fetchone()
+            max_created = str(max_row[0] or "") if max_row else ""
+            if max_created:
+                max_ts = parse_iso_timestamp(max_created)
+                if max_ts is not None and max_ts < earliest:
+                    return ()
+    return _load_t3_threads_cached(t3)
+
+
+def recent_sources(
+    home: Path,
+    *,
+    earliest: float,
+    wanted: set[str],
+) -> tuple[list[Source], dict]:
+    """Window-pruned equivalent of `sources(home)` for `recent_work`, plus exact watch metadata."""
+    watched_dirs: list[str] = []
+    all_file_paths: list[str] = []
+    pre_file_stats: dict[str, tuple[int, int, int]] = {}
+    had_err_flags: list[bool] = []
+    out: list[Source] = []
+
+    codex = home / ".codex"
+    wanted_codex = {w[6:] for w in wanted if w.startswith("codex:")}
+    db = _find_codex_state_db(codex)
+    meta: dict[str, tuple] = {}
+    if db is not None:
+        try:
+            meta = _load_codex_meta_window(db, earliest, wanted_codex)
+        except (sqlite3.Error, OSError):
+            had_err_flags.append(True)
+            meta = {}
+    seen: set[str] = set()
+
+    # Batch-scan Codex (sessions + archived_sessions), Claude, and Pi roots in ONE native scandir_stat_batch call!
+    codex_sess_root = codex / "sessions"
+    codex_arch_root = codex / "archived_sessions"
+    claude_root = home / ".claude/projects"
+    pi_root = home / ".pi/agent/sessions"
+    scan_specs: list[tuple[str, Path, tuple[str, ...]]] = []
+    for tag, r_path, sfxs in (
+        ("codex_sess", codex_sess_root, (".jsonl", ".jsonl.zst")),
+        ("codex_arch", codex_arch_root, (".jsonl", ".jsonl.zst")),
+        ("claude", claude_root, (".jsonl",)),
+        ("pi", pi_root, (".jsonl",)),
+    ):
+        r_str = str(r_path)
+        if os.path.isdir(r_str):
+            if not os.access(r_str, os.R_OK | os.X_OK):
+                watched_dirs.append(r_str)
+                had_err_flags.append(True)
+            else:
+                scan_specs.append((tag, r_path, sfxs))
+
+    scanned_by_tag: dict[str, list[tuple[str, str, float, int]]] = {t: [] for t, _, _ in scan_specs}
+    if scan_specs:
+        nat_multi = _try_native_scandir_stat_batch(home, [str(r) for _, r, _ in scan_specs], suffixes=(".jsonl", ".jsonl.zst"))
+        if nat_multi is not None:
+            for d_ent in nat_multi.get("dirs") or ():
+                if isinstance(d_ent, (list, tuple)) and len(d_ent) >= 2:
+                    dp_s = str(d_ent[1])
+                    watched_dirs.append(dp_s)
+                    if not os.access(dp_s, os.R_OK | os.X_OK):
+                        had_err_flags.append(True)
+            for f_ent in nat_multi.get("files") or ():
+                if not isinstance(f_ent, (list, tuple)) or len(f_ent) < 6:
+                    continue
+                r_idx = int(f_ent[0])
+                if not (0 <= r_idx < len(scan_specs)):
+                    continue
+                tag_i, _, sfxs_i = scan_specs[r_idx]
+                p_str = str(f_ent[1])
+                fname = p_str.rsplit("/", 1)[-1]
+                if not fname.endswith(sfxs_i):
+                    continue
+                ino = int(f_ent[3])
+                mt_ns = int(f_ent[4])
+                sz = int(f_ent[5])
+                pre_file_stats[p_str] = (ino, mt_ns, sz)
+                scanned_by_tag[tag_i].append((p_str, fname, mt_ns * 1e-9, mt_ns))
+        else:
+            for tag_i, r_path, sfxs_i in scan_specs:
+                scanned_by_tag[tag_i] = _scandir_with_mtime(
+                    r_path,
+                    sfxs_i,
+                    watched_dirs,
+                    home=home,
+                    pre_file_stats=pre_file_stats,
+                    had_err_out=had_err_flags,
+                )
+
+    codex_candidates: list[tuple[str, str, str, float]] = []
+    missing_meta_sids: list[str] = []
+    for tag_cx in ("codex_sess", "codex_arch"):
+        for p_str, fname, mt_sec, _mt_ns in scanned_by_tag.get(tag_cx, ()):
+            all_file_paths.append(p_str)
+            stem = fname.split(".jsonl")[0]
+            sid = (
+                stem[-36:]
+                if stem.startswith("rollout-") and len(stem) >= 44
+                else stem.removeprefix("rollout-")
+            )
+            full_sid = "codex:" + sid
+            seen.add(full_sid)
+            info = meta.get(sid)
+            if info is not None:
+                if info[1]:
+                    continue
+                updated = info[2]
+                if full_sid in wanted or max(updated, mt_sec) >= earliest:
+                    codex_candidates.append((p_str, sid, full_sid, mt_sec))
+            else:
+                if full_sid in wanted or mt_sec >= earliest:
+                    missing_meta_sids.append(sid)
+                    codex_candidates.append((p_str, sid, full_sid, mt_sec))
+
+    # Resolve Codex DB classification for any in-window rollout whose DB updated_at predates the window
+    if missing_meta_sids and db is not None:
+        if not _load_codex_meta_for_ids(db, missing_meta_sids, meta):
+            had_err_flags.append(True)
+
+    for p_str, sid, full_sid, mt_sec in codex_candidates:
+        info = meta.get(sid)
+        if info is not None:
+            if info[1]:
+                continue
+            out.append(Source(full_sid, "Codex", Path(p_str), info[0], False, info[2], first_question=info[3] or ""))
+        else:
+            out.append(Source(full_sid, "Codex", Path(p_str), "", False, 0, first_question=""))
+
+    for sid, (title, system, updated, first) in meta.items():
+        full_sid = "codex:" + sid
+        if full_sid not in seen and not system and first and full_sid in wanted and db is not None:
+            out.append(Source(full_sid, "Codex", db, title, False, updated, (("user", first, ""),)))
+
+    apps = home / "Library/Application Support"
+    if apps.is_dir():
+        watched_dirs.append(str(apps))
+        try:
+            with os.scandir(str(apps)) as apps_it:
+                for c_ent in apps_it:
+                    if not c_ent.name.startswith("Claude"):
+                        continue
+                    try:
+                        if not c_ent.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        had_err_flags.append(True)
+                        continue
+                    watched_dirs.append(c_ent.path)
+                    lams = os.path.join(c_ent.path, "local-agent-mode-sessions")
+                    if not os.path.isdir(lams):
+                        continue
+                    watched_dirs.append(lams)
+                    # Watch intermediate dirs + `.claude/projects/*` so adding the first or sibling session invalidates
+                    for d_glob in (
+                        "Claude*/local-agent-mode-sessions/*",
+                        "Claude*/local-agent-mode-sessions/*/*",
+                        "Claude*/local-agent-mode-sessions/*/*/*",
+                        "Claude*/local-agent-mode-sessions/*/*/*/.claude",
+                        "Claude*/local-agent-mode-sessions/*/*/*/.claude/projects",
+                        "Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/*",
+                    ):
+                        for d_cand in apps.glob(d_glob):
+                            if d_cand.is_dir():
+                                watched_dirs.append(str(d_cand))
+        except OSError:
+            had_err_flags.append(True)
+        for path in apps.glob("Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/*/*.jsonl"):
+            p_str = str(path)
+            all_file_paths.append(p_str)
+            watched_dirs.append(str(path.parent))
+            full_sid = "claude:" + path.stem
+            try:
+                st = path.stat()
+                pre_file_stats[p_str] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                mt = float(st.st_mtime)
+            except OSError:
+                had_err_flags.append(True)
+                continue
+            if full_sid in wanted or mt >= earliest:
+                out.append(Source(full_sid, "Claude", path))
+
+    codem_dir = home / ".codem/sessions"
+    if codem_dir.is_dir():
+        watched_dirs.append(str(codem_dir))
+        try:
+            with os.scandir(str(codem_dir)) as it:
+                for sub in it:
+                    if not sub.is_dir(follow_symlinks=True):
+                        continue
+                    watched_dirs.append(sub.path)
+                    try:
+                        with os.scandir(sub.path) as sub_it:
+                            for f_ent in sub_it:
+                                if not f_ent.name.endswith(".jsonl"):
+                                    continue
+                                all_file_paths.append(f_ent.path)
+                                full_sid = "codem:" + f_ent.name[:-6]
+                                try:
+                                    st = f_ent.stat()
+                                    pre_file_stats[f_ent.path] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                                    mt = float(st.st_mtime)
+                                except OSError:
+                                    had_err_flags.append(True)
+                                    continue
+                                if full_sid in wanted or mt >= earliest:
+                                    out.append(Source(full_sid, "CodeM", Path(f_ent.path)))
+                    except OSError:
+                        had_err_flags.append(True)
+                        continue
+        except OSError:
+            had_err_flags.append(True)
+
+    for p_str, fname, mt_sec, _mt_ns in scanned_by_tag.get("claude", ()):
+        all_file_paths.append(p_str)
+        stem = fname[:-6]
+        full_sid = "claude:" + stem
+        seen.add(full_sid)
+        if "/subagents/" in p_str or "\\subagents\\" in p_str:
+            continue
+        if full_sid in wanted or mt_sec >= earliest:
+            out.append(Source(full_sid, "Claude", Path(p_str), system=False))
+
+    for p_str, _fname, mt_sec, _mt_ns in scanned_by_tag.get("pi", ()):
+        all_file_paths.append(p_str)
+        p_obj = Path(p_str)
+        full_sid = "pi:" + _extract_pi_sid_from_filename(p_obj)
+        if full_sid in wanted or mt_sec >= earliest:
+            out.append(Source(full_sid, "Pi", p_obj))
+
+    summaries: dict[str, list[Path]] = {}
+    trae_dir = home / ".trae-cn/memory/projects"
+    if trae_dir.is_dir():
+        watched_dirs.append(str(trae_dir))
+        if not os.access(str(trae_dir), os.R_OK | os.X_OK):
+            had_err_flags.append(True)
+        else:
+            for path in trae_dir.glob("*/*/session_memory_*.jsonl"):
+                if path.is_file() and not path.is_symlink():
+                    watched_dirs.append(str(path.parent))
+                    all_file_paths.append(str(path))
+                    summaries.setdefault(path.stem.removeprefix("session_memory_"), []).append(path)
+    for sid, parts in summaries.items():
+        parts.sort(key=lambda p: p.parent.name)
+        full_sid = "trae-summary:" + sid
+        try:
+            st = parts[0].stat()
+            pre_file_stats[str(parts[0])] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            mt = float(st.st_mtime)
+        except OSError:
+            had_err_flags.append(True)
+            continue
+        if full_sid in wanted or mt >= earliest:
+            out.append(Source(full_sid, "Trae CN", parts[0], parts=tuple(parts[1:])))
+
+    t3 = home / ".t3/userdata/statev2.sqlite"
+    wanted_t3 = {w[3:] for w in wanted if w.startswith("t3:")}
+    if t3.is_file():
+        try:
+            for tid, title, msgs in _load_t3_threads_window(t3, earliest, wanted_t3):
+                if tid.replace("import:claudeAgent:", "claude:").removeprefix("import:") in seen:
+                    continue
+                out.append(Source("t3:" + tid, "T3 Code", t3, title, inline=msgs))
+        except (sqlite3.Error, OSError):
+            had_err_flags.append(True)
+
+    store = _get_cached_session_store(home)
+    broots_p = store._discover_brain_roots()
+    for sub in APP_SUBDIRS:
+        br_chk = store.gemini_dir / sub / "brain"
+        if os.path.isdir(str(br_chk)) and not os.access(str(br_chk), os.R_OK | os.X_OK):
+            watched_dirs.append(str(br_chk))
+            had_err_flags.append(True)
+    _, rows = store._query_db_rows(_had_err_out=had_err_flags)
+    rows.update(store._scan_fs_brain_rows(set(rows), broots_p, _had_err_out=had_err_flags))
+    from .session_store import _group_root_children
+    root_ids, _ = _group_root_children(rows)
+    human = {rid for rid in root_ids if _classify_session_row(rows[rid])[0] == "human"}
+    transcripts: set[str] = set()
+    for app, brain in broots_p:
+        watched_dirs.append(str(brain))
+        try:
+            with os.scandir(str(brain)) as it:
+                for entry in it:
+                    sid = entry.name
+                    if sid.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        had_err_flags.append(True)
+                        continue
+                    watched_dirs.append(entry.path)
+                    for md_name in ("walkthrough.md", "implementation_plan.md", "task.md"):
+                        md_path = os.path.join(entry.path, md_name)
+                        try:
+                            md_st = os.stat(md_path)
+                            all_file_paths.append(md_path)
+                            pre_file_stats[md_path] = (int(md_st.st_ino), int(md_st.st_mtime_ns), int(md_st.st_size))
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            had_err_flags.append(True)
+                            continue
+                    sys_gen_dir = os.path.join(entry.path, ".system_generated")
+                    logs_dir = os.path.join(sys_gen_dir, "logs")
+                    t_path_str = os.path.join(logs_dir, "transcript.jsonl")
+                    all_file_paths.append(t_path_str)
+                    try:
+                        st = os.stat(t_path_str)
+                        pre_file_stats[t_path_str] = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+                    except FileNotFoundError:
+                        pre_file_stats[t_path_str] = (0, 0, 0)
+                        if os.path.isdir(sys_gen_dir):
+                            watched_dirs.append(sys_gen_dir)
+                        if os.path.isdir(logs_dir):
+                            watched_dirs.append(logs_dir)
+                        continue
+                    except OSError:
+                        had_err_flags.append(True)
+                        continue
+                    transcripts.add(sid)
+                    if sid not in human:
+                        continue
+                    row = rows.get(sid, {})
+                    row_mt = int(row.get("mtime") or 0)
+                    if sid in wanted or max(row_mt, float(st.st_mtime)) >= earliest:
+                        out.append(
+                            Source(
+                                sid,
+                                "Antigravity CLI" if app.endswith("-cli") else "Antigravity",
+                                Path(t_path_str),
+                                row.get("title") or "",
+                                False,
+                                row_mt,
+                            )
+                        )
+        except OSError:
+            had_err_flags.append(True)
+            continue
+
+    for sid, row in rows.items():
+        if sid in transcripts or not row.get("from_db") or sid not in human or sid not in wanted:
+            continue
+        app = row.get("source_app") or "antigravity"
+        path = store.gemini_dir / app / "conversations" / (sid + ".db")
+        if path.is_file():
+            preview = (row.get("preview") or "").strip()
+            if _is_noise_user_text(preview) or preview.startswith("<SYSTEM_MESSAGE>"):
+                preview = ""
+            out.append(
+                Source(
+                    sid,
+                    "Antigravity CLI" if app.endswith("-cli") else "Antigravity",
+                    path,
+                    row.get("title") or "",
+                    False,
+                    int(row.get("mtime") or 0),
+                    (("user", preview, ""),),
+                )
+            )
+
+    return out, {
+        "watched_dirs": list(dict.fromkeys(watched_dirs)),
+        "all_file_paths": all_file_paths,
+        "pre_file_stats": pre_file_stats,
+        "had_discovery_error": bool(had_err_flags),
+        "codex_db": str(db) if db else "",
+        "t3_db": str(t3) if t3.is_file() else "",
+    }
+
+
 def lines(path: Path) -> Iterator[bytes]:
     if path.suffix != ".zst":
         with path.open("rb", buffering=1024 * 1024) as stream:
             yield from stream
         return
+    import shutil
+    import subprocess
     binary = shutil.which("zstd") or "/opt/homebrew/bin/zstd"
     with subprocess.Popen(
         [binary, "-dc", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
@@ -470,15 +1180,20 @@ _MAX_TAIL_STATE_CACHE = 128
 _DISK_TAIL_MIN_BYTES = 1_000_000
 
 
-def _source_file_sigs(source: Source) -> Optional[tuple[tuple[str, int, int, int, int], ...]]:
+def _source_file_sigs(source: Source) -> Optional[tuple[tuple[str, int, int, int, int, int], ...]]:
     if source.inline:
         return None
     sigs = []
     for p in (source.path, *source.parts):
-        sig = file_stat_sig(p)
-        if sig is None:
+        ps = str(p)
+        try:
+            st = os.stat(ps)
+            if not os.access(ps, os.R_OK):
+                return None
+            rp = os.path.realpath(ps)
+            sigs.append((rp, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), int(st.st_mode)))
+        except OSError:
             return None
-        sigs.append(sig)
     return tuple(sigs)
 
 
@@ -499,7 +1214,7 @@ def _resolve_parse_cache_home(source: Source, cache_home: Optional[Path]) -> Opt
 
 def _store_read_messages_cache(
     cache_key: Optional[tuple],
-    sigs: Optional[tuple[tuple[str, int, int, int, int], ...]],
+    sigs: Optional[tuple[tuple[str, int, int, int, int, int], ...]],
     disk_key: str,
     eff_cache_home: Optional[Path],
     rows: list,
@@ -516,7 +1231,7 @@ def _store_read_messages_cache(
         cache_put(
             eff_cache_home,
             "archive_msgs",
-            "v1",
+            "v2",
             disk_key,
             sigs,
             {"rows": [list(r) for r in rows], "auto": bool(is_auto)},
@@ -630,7 +1345,7 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None):
         else ""
     )
     if eff_cache_home is not None and sigs is not None:
-        disk_hit = cache_get(eff_cache_home, "archive_msgs", "v1", disk_key, sigs)
+        disk_hit = cache_get(eff_cache_home, "archive_msgs", "v2", disk_key, sigs)
         if isinstance(disk_hit, dict) and isinstance(disk_hit.get("rows"), list) and isinstance(disk_hit.get("auto"), bool):
             try:
                 rows_tuples = tuple(
@@ -874,6 +1589,7 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None):
                         int(fstat_end.st_ino),
                         int(fstat_end.st_mtime_ns),
                         int(fstat_end.st_size),
+                        int(fstat_end.st_mode),
                     ),
                 )
                 final_cache_key = (app, bool(source.system), final_sigs)
@@ -956,6 +1672,249 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None):
     else:
         _store_read_messages_cache(final_cache_key, final_sigs, disk_key, eff_cache_home, result, is_auto, malformed)
     return result, is_auto, malformed
+
+
+def _finalize_extracted_messages(
+    source: Source,
+    raw_messages: list[tuple[str, str, str]],
+    raw_posts: list[tuple[str, str, str]],
+    raw_fallback: list[tuple[str, str, str]],
+    system: bool,
+    malformed: int,
+    *,
+    defer_assistant_scrub: bool = False,
+) -> tuple[list[tuple[int, str, str, str]], bool, int]:
+    """Run exact Python codex_input / compaction / noise / fallback dedup / scrubbing / automated classification."""
+    app = source.app
+    is_codex = app == "Codex"
+    messages: list[tuple[str, str, str]] = []
+    compacted_pops: list[tuple[str, str, int]] = []
+
+    def _normalize_item(role: str, body: str) -> tuple[str, str]:
+        if role not in ("user", "assistant") or not isinstance(body, str):
+            return "", ""
+        body = body.strip()
+        if not body:
+            return "", ""
+        if role == "user" and is_codex:
+            role, body = codex_input(body)
+            if not body:
+                return "", ""
+        if role == "assistant" and is_codex:
+            if body.endswith("</oai-mem-citation>"):
+                body = body.rpartition("<oai-mem-citation>")[0].rstrip() or body
+            if body.startswith("<heartbeat>"):
+                if "<decision>NOTIFY</decision>" not in body:
+                    return "", ""
+                body = body.partition("<message>")[2].partition("</message>")[0].strip()
+            if body.startswith("<proposed_plan>") and body.endswith("</proposed_plan>"):
+                body = body.removeprefix("<proposed_plan>").removesuffix("</proposed_plan>").strip()
+            if not body:
+                return "", ""
+        if role == "user" and (
+            _is_noise_user_text(body)
+            or body.startswith(
+                (
+                    "<environment_",
+                    "<turn_aborted",
+                    "<subagent_notification",
+                    "<SYSTEM_MESSAGE>",
+                    "<local-command",
+                    "<task-notification>",
+                )
+            )
+        ):
+            return "", ""
+        return role, body
+
+    for role, body, stamp in raw_messages:
+        if role == "__compacted__" and is_codex:
+            if messages:
+                last = messages[-1]
+                if last[0] == "assistant" and last[1][:96] in body:
+                    messages.pop()
+                    wm = int(stamp) if (isinstance(stamp, str) and stamp.isdigit()) else len(raw_fallback)
+                    compacted_pops.append((last[0], last[1], wm))
+            continue
+        nr, nb = _normalize_item(role, body)
+        if nr and nb:
+            messages.append((nr, nb, stamp))
+
+    fb_indexed: list[tuple[int, str, str, str]] = []
+    for fb_i, (role, body, stamp) in enumerate(raw_fallback):
+        nr, nb = _normalize_item(role, body)
+        if nr and nb:
+            fb_indexed.append((fb_i, nr, nb, stamp))
+
+    for pop_role, pop_body, pop_wm in compacted_pops:
+        for idx_f in range(len(fb_indexed) - 1, -1, -1):
+            if fb_indexed[idx_f][0] < pop_wm and fb_indexed[idx_f][1] == pop_role and fb_indexed[idx_f][2] == pop_body:
+                fb_indexed.pop(idx_f)
+                break
+    fallback = [(nr, nb, st) for _, nr, nb, st in fb_indexed]
+
+    if fallback:
+        from collections import Counter
+
+        available = Counter((r, b) for r, b, _ in messages)
+        for role, body, stamp in fallback:
+            if available[role, body]:
+                available[role, body] -= 1
+            else:
+                messages.append((role, body, stamp))
+        messages.sort(key=lambda m: m[2])
+    if source.system and raw_posts:
+        messages.extend(raw_posts)
+        messages.sort(key=lambda m: m[2])
+    turn = 0
+    seen_first_user = False
+    result: list[tuple[int, str, str, str]] = []
+    for role, body, stamp in messages:
+        if (
+            role not in ("user", "assistant", "skill", "command", "attachment")
+            or not isinstance(body, str)
+            or not body.strip()
+        ):
+            continue
+        if role != "assistant":
+            turn += 1
+        if defer_assistant_scrub:
+            if role == "user" and not seen_first_user:
+                seen_first_user = True
+                out_body = scrub_sensitive_text(body)
+            elif role in ("user", "assistant"):
+                out_body = body
+            else:
+                out_body = scrub_sensitive_text(body)
+        else:
+            out_body = scrub_sensitive_text(body)
+        result.append((max(1, turn), role, out_body, stamp))
+    first = next((body.lower() for _, role, body, _ in result if role == "user"), "")
+    automated = first.startswith(
+        (
+            "automation:",
+            "<heartbeat>",
+            "a previous agent produced",
+            "reply with exact",
+            "you are the agent lens flywheel",
+            "you are executing agent lens flywheel",
+        )
+    )
+    is_auto = system or automated or not turn
+    return result, is_auto, malformed
+
+
+def read_messages_batch(
+    sources_list: list[Source],
+    *,
+    cache_home: Optional[Path] = None,
+    _defer_assistant_scrub: bool = False,
+    _deferred_indices_out: Optional[set[int]] = None,
+) -> dict[int, tuple[list, bool, int]]:
+    """Batch-warm `read_messages` across many sources using ONE parse_cache get_many/put_many + optional native extraction."""
+    out: dict[int, tuple[list, bool, int]] = {}
+    disk_reqs: list[tuple[int, Source, tuple, tuple, str]] = []
+    eff_home: Optional[Path] = None
+    for idx, src in enumerate(sources_list):
+        if src.inline or src.app == "Trae CN":
+            continue
+        sigs = _source_file_sigs(src)
+        if sigs is None:
+            continue
+        ck = (src.app, bool(src.system), sigs)
+        with _READ_MESSAGES_CACHE_LOCK:
+            hit = _READ_MESSAGES_CACHE.get(ck)
+        if hit is not None:
+            out[idx] = (list(hit[0]), hit[1], hit[2])
+            continue
+        if eff_home is None:
+            eff_home = _resolve_parse_cache_home(src, cache_home)
+        dkey = f"{src.app}|{int(bool(src.system))}|" + "|".join(s[0] for s in sigs)
+        disk_reqs.append((idx, src, ck, sigs, dkey))
+
+    if eff_home is not None and disk_reqs:
+        hits = _sa_cache_get_many(eff_home, "archive_msgs", "v2", [(dk, sigs) for _, _, _, sigs, dk in disk_reqs])
+        if hits:
+            with _READ_MESSAGES_CACHE_LOCK:
+                for idx, _src, ck, _sigs, dk in disk_reqs:
+                    dh = hits.get(dk)
+                    if isinstance(dh, dict) and isinstance(dh.get("rows"), list) and isinstance(dh.get("auto"), bool):
+                        try:
+                            rt = tuple((int(r[0]), str(r[1]), str(r[2]), str(r[3])) for r in dh["rows"])
+                        except (IndexError, TypeError, ValueError):
+                            continue
+                        is_auto = bool(dh["auto"])
+                        if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
+                            _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)
+                        _READ_MESSAGES_CACHE[ck] = (rt, is_auto, 0)
+                        out[idx] = (list(rt), is_auto, 0)
+
+    missing_plain = [
+        (idx, src, ck, sigs, dk)
+        for idx, src, ck, sigs, dk in disk_reqs
+        if idx not in out and not src.parts and src.path.suffix != ".zst" and lines is _DEFAULT_LINES
+    ]
+    batch_puts: list[tuple[str, object, object]] = []
+    if missing_plain:
+        native_entries = [
+            {
+                "key": dk,
+                "path": str(src.path),
+                "app": src.app,
+                "system": bool(src.system),
+            }
+            for _idx, src, _ck, _sigs, dk in missing_plain
+        ]
+        native_home = cache_home or Path.home()
+        native_res = _try_native_extract_messages_batch(native_home, native_entries)
+        if native_res:
+            for idx, src, ck, sigs, dk in missing_plain:
+                item = native_res.get(dk)
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    r_msgs = [(str(m[0]), str(m[1]), str(m[2])) for m in (item.get("messages") or ())]
+                    r_posts = [(str(p[0]), str(p[1]), str(p[2])) for p in (item.get("posts") or ())]
+                    r_fb = [(str(f[0]), str(f[1]), str(f[2])) for f in (item.get("fallbackMsgs") or ())]
+                    sys_flag = bool(item.get("system", src.system))
+                    bad_cnt = int(item.get("malformed", 0))
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if src.app == "Codex" and r_fb and any(
+                    m[0] == "__compacted__" and not (isinstance(m[2], str) and m[2].isdigit())
+                    for m in r_msgs
+                ):
+                    continue
+                res_rows, res_auto, res_bad = _finalize_extracted_messages(
+                    src,
+                    r_msgs,
+                    r_posts,
+                    r_fb,
+                    sys_flag,
+                    bad_cnt,
+                    defer_assistant_scrub=_defer_assistant_scrub,
+                )
+                out[idx] = (res_rows, res_auto, res_bad)
+                if _defer_assistant_scrub:
+                    if _deferred_indices_out is not None:
+                        _deferred_indices_out.add(idx)
+                    continue
+                if res_bad == 0:
+                    st_end = item.get("stat")
+                    end_off = int(item.get("endOffset") or 0)
+                    # Only cache when file did not grow during scan and mode/stat is verified
+                    if isinstance(st_end, tuple) and len(st_end) == 4 and end_off == int(st_end[3]):
+                        final_sig = ((sigs[0][0], int(st_end[0]), int(st_end[1]), int(st_end[2]), int(st_end[3]), int(sigs[0][5])),)
+                        final_ck = (src.app, bool(src.system), final_sig)
+                        with _READ_MESSAGES_CACHE_LOCK:
+                            if len(_READ_MESSAGES_CACHE) >= _MAX_READ_MESSAGES_CACHE:
+                                _READ_MESSAGES_CACHE.pop(next(iter(_READ_MESSAGES_CACHE)), None)
+                            _READ_MESSAGES_CACHE[final_ck] = (tuple(res_rows), res_auto, 0)
+                        if eff_home is not None:
+                            batch_puts.append((dk, final_sig, {"rows": [list(r) for r in res_rows], "auto": bool(res_auto)}))
+    if eff_home is not None and batch_puts:
+        _sa_cache_put_many(eff_home, "archive_msgs", "v2", batch_puts)
+    return out
 
 
 _SCHEMA = """
@@ -1152,6 +2111,638 @@ def linked_matters(home: Path, sid: str) -> list:
     return links
 
 
+_CODEX_ROLLOUT_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$")
+
+
+def _is_safe_segment(value: str) -> bool:
+    return bool(value) and value not in (".", "..") and "/" not in value and "\\" not in value and "\x00" not in value
+
+
+def _is_within_dir(path: Path, root: Path) -> bool:
+    try:
+        root_real = os.path.realpath(str(root)).rstrip(os.sep)
+        path_real = os.path.realpath(str(path))
+        return path_real.startswith(root_real + os.sep)
+    except OSError:
+        return False
+
+
+def _codex_file_matches(path: Path, raw_id: str) -> bool:
+    stem = path.name.split(".jsonl")[0]
+    file_sid = (
+        stem[-36:]
+        if stem.startswith("rollout-") and len(stem) >= 44
+        else stem.removeprefix("rollout-")
+    )
+    if file_sid == raw_id:
+        return True
+    match = _CODEX_ROLLOUT_RE.match(stem)
+    return bool(match and match.group(1) == raw_id)
+
+
+def _dir_stat_sig(d: Path) -> tuple[int, int, int]:
+    try:
+        st = os.stat(str(d))
+        return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_mode))
+    except FileNotFoundError:
+        return (0, 0, 0)
+    except OSError:
+        return (-1, -1, -1)
+
+
+def _codex_dir_tree_candidates(root_dir: Path, raw_id: str) -> list[Path]:
+    """Exact recursive directory-tree index for Codex `.jsonl`/`.jsonl.zst` files.
+
+    Verifies `(dev, ino, mtime_ns, mode)` on EVERY directory under `root_dir` on every
+    call, so any file/subdir added, removed, or renamed at any nesting depth triggers
+    an immediate rebuild, while callers live-stat all returned candidate paths.
+    """
+    root_str = str(root_dir)
+    try:
+        rst = os.stat(root_str)
+        if not stat.S_ISDIR(rst.st_mode):
+            return []
+    except OSError:
+        return []
+    with _SOURCES_CACHE_LOCK:
+        hit = _CODEX_TREE_INDEX_CACHE.get(root_str)
+    if hit is not None:
+        dir_sigs, idx = hit
+        valid = True
+        for d_path, d_dev, d_ino, d_mt, d_md in dir_sigs:
+            try:
+                cur_st = os.stat(d_path)
+            except OSError:
+                valid = False
+                break
+            if (
+                int(cur_st.st_dev) != d_dev
+                or int(cur_st.st_ino) != d_ino
+                or int(cur_st.st_mtime_ns) != d_mt
+                or int(cur_st.st_mode) != d_md
+            ):
+                valid = False
+                break
+        if valid:
+            return [Path(p) for p in idx.get(raw_id, ())]
+
+    dir_sigs_new: list[tuple[str, int, int, int, int]] = []
+    idx_new: dict[str, list[str]] = {}
+    had_err = False
+    used_native_scan = False
+    raw_off_c = os.environ.get("AGENT_LENS_NO_NATIVE", "").strip().lower()
+    use_nat_here = root_dir.name == "sessions" or ("lens_data._native" in sys.modules)
+    if use_nat_here and not (raw_off_c and raw_off_c not in ("0", "false", "no")) and os.access(root_str, os.R_OK | os.X_OK):
+        try:
+            from . import _native as _nat
+            fn_sc = getattr(_nat, "scandir_stat_batch", None)
+            if callable(fn_sc):
+                nat_sc = fn_sc(
+                    [root_str],
+                    suffixes=(".jsonl", ".jsonl.zst"),
+                    include_dirs=True,
+                    stat_files=False,
+                    follow_file_symlinks=False,
+                    include_mode=True,
+                    home_dir=root_dir.parent.parent,
+                )
+                if isinstance(nat_sc, dict) and nat_sc.get("dirs"):
+                    nat_dirs_ok = True
+                    for d_ent in nat_sc["dirs"]:
+                        if len(d_ent) < 7:
+                            nat_dirs_ok = False
+                            break
+                        d_p = str(d_ent[1])
+                        d_md = int(d_ent[6])
+                        if (d_md & 0o500) != 0o500 and not os.access(d_p, os.R_OK | os.X_OK):
+                            nat_dirs_ok = False
+                            break
+                        dir_sigs_new.append((d_p, int(d_ent[3]), int(d_ent[4]), int(d_ent[5]), d_md))
+                    if nat_dirs_ok:
+                        for f_ent in nat_sc.get("files") or ():
+                            if bool(f_ent[6]):
+                                continue
+                            f_p = str(f_ent[1])
+                            fname = os.path.basename(f_p)
+                            stem = fname.split(".jsonl")[0]
+                            fsid = (
+                                stem[-36:]
+                                if stem.startswith("rollout-") and len(stem) >= 44
+                                else stem.removeprefix("rollout-")
+                            )
+                            idx_new.setdefault(fsid, []).append(f_p)
+                            m = _CODEX_ROLLOUT_RE.match(stem)
+                            if m and m.group(1) != fsid:
+                                idx_new.setdefault(m.group(1), []).append(f_p)
+                        used_native_scan = True
+                    else:
+                        dir_sigs_new.clear()
+        except Exception as exc:
+            _LOG.debug("native scandir_stat_batch in _codex_dir_tree_candidates fallback: %s", exc)
+            dir_sigs_new.clear()
+
+    if not used_native_scan:
+        stack = [root_str]
+        while stack:
+            cur = stack.pop()
+            try:
+                cst = os.stat(cur)
+            except OSError:
+                had_err = True
+                continue
+            dir_sigs_new.append((cur, int(cst.st_dev), int(cst.st_ino), int(cst.st_mtime_ns), int(cst.st_mode)))
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.name.endswith((".jsonl", ".jsonl.zst")) and entry.is_file(follow_symlinks=False):
+                                f_p = entry.path
+                                stem = entry.name.split(".jsonl")[0]
+                                fsid = (
+                                    stem[-36:]
+                                    if stem.startswith("rollout-") and len(stem) >= 44
+                                    else stem.removeprefix("rollout-")
+                                )
+                                idx_new.setdefault(fsid, []).append(f_p)
+                                m = _CODEX_ROLLOUT_RE.match(stem)
+                                if m and m.group(1) != fsid:
+                                    idx_new.setdefault(m.group(1), []).append(f_p)
+                        except OSError:
+                            had_err = True
+                            continue
+            except OSError:
+                had_err = True
+                continue
+
+    if not had_err:
+        with _SOURCES_CACHE_LOCK:
+            if len(_CODEX_TREE_INDEX_CACHE) >= _MAX_SOURCES_CACHE:
+                _CODEX_TREE_INDEX_CACHE.clear()
+            _CODEX_TREE_INDEX_CACHE[root_str] = (dir_sigs_new, idx_new)
+    return [Path(p) for p in idx_new.get(raw_id, ())]
+
+
+def _find_codex_recent_source_fast(home: Path, sid: str) -> Optional[Source]:
+    """Low-latency Codex lookup for `activity.recent_exchange`: checks DB rollout_path + archived tree first."""
+    if not sid.startswith("codex:"):
+        return _find_native_source(home, sid)
+    raw_id = sid[6:]
+    if not _is_safe_segment(raw_id):
+        return None
+    codex = home / ".codex"
+    db = _find_codex_state_db(codex)
+    if db is None:
+        return _find_native_source(home, sid)
+    trow = _lookup_codex_thread_row(db, raw_id)
+    if trow is None or not trow[4]:
+        return _find_native_source(home, sid)
+    sessions_dir = codex / "sessions"
+    archived_dir = codex / "archived_sessions"
+    rp = Path(trow[4])
+    if (
+        not _codex_file_matches(rp, raw_id)
+        or rp.is_symlink()
+        or not rp.is_file()
+        or not _is_within_dir(rp, sessions_dir)
+    ):
+        return _find_native_source(home, sid)
+    try:
+        best_path = rp
+        best_mtime = rp.stat().st_mtime_ns
+    except OSError:
+        return _find_native_source(home, sid)
+    for ap in _codex_dir_tree_candidates(archived_dir, raw_id):
+        if ap.is_symlink() or not ap.is_file():
+            continue
+        try:
+            mt = ap.stat().st_mtime_ns
+        except OSError:
+            continue
+        if mt > best_mtime:
+            best_mtime = mt
+            best_path = ap
+    return Source(sid, "Codex", best_path, trow[0], trow[1], trow[2], first_question=trow[3] or "")
+
+
+def _lookup_codex_thread_row(db: Path, raw_id: str) -> Optional[tuple[str, bool, int, str, str]]:
+    """O(1) PK lookup of a single Codex thread row; propagates sqlite3.Error fail-closed on corrupt DB."""
+    sig = _sqlite_sig(db)
+    if sig is not None:
+        rkey = (sig[0], raw_id)
+        with _SOURCES_CACHE_LOCK:
+            rhit = _CODEX_ROW_CACHE.get(rkey)
+        if rhit is not None and rhit[0] == sig:
+            return rhit[1]
+    with closing(read_native(db)) as con:
+        cols = {r[1] for r in con.execute("pragma table_info(threads)")}
+        if "id" not in cols:
+            res: Optional[tuple[str, bool, int, str, str]] = None
+        else:
+            fields = ",".join(
+                k if k in cols else "NULL"
+                for k in ("name", "title", "source", "updated_at", "first_user_message", "rollout_path")
+            )
+            row = con.execute(f"SELECT {fields} FROM threads WHERE id = ? LIMIT 1", (raw_id,)).fetchone()
+            if not row:
+                res = None
+            else:
+                name, title, origin, updated, first, rp = row
+                res = (
+                    name or title or "",
+                    "subagent" in str(origin) or origin == "exec",
+                    int(updated or 0),
+                    str(first or ""),
+                    str(rp or ""),
+                )
+    if sig is not None:
+        with _SOURCES_CACHE_LOCK:
+            if len(_CODEX_ROW_CACHE) >= _MAX_CODEX_ROW_CACHE:
+                _CODEX_ROW_CACHE.clear()
+            _CODEX_ROW_CACHE[(sig[0], raw_id)] = (sig, res)
+    return res
+
+
+def _lookup_codex_rollout_path(db: Path, raw_id: str, codex_root: Path) -> Optional[Path]:
+    trow = _lookup_codex_thread_row(db, raw_id)
+    if not trow or not trow[4]:
+        return None
+    cand = Path(trow[4])
+    if cand.is_symlink() or not cand.is_file() or not _is_within_dir(cand, codex_root):
+        return None
+    return cand
+
+
+def _resolve_source_path_cache_home(home: Path) -> Optional[Path]:
+    try:
+        cdir = home / ".agent-lens"
+        if not cdir.is_symlink() and cdir.is_dir():
+            return home
+    except OSError:
+        return None
+    return None
+
+
+def _get_cached_source_path(home: Path, sid: str, env_sig: tuple = ()) -> Optional[tuple[Path, str]]:
+    try:
+        home_real = os.path.realpath(str(home))
+    except OSError:
+        return None
+    mkey = (home_real, sid)
+    with _SOURCES_CACHE_LOCK:
+        hit = _SOURCE_PATH_MEM_CACHE.get(mkey)
+    if hit is not None and hit[2] == env_sig:
+        return Path(hit[0]), hit[1]
+    chome = _resolve_source_path_cache_home(home)
+    if chome is not None:
+        disk_hit = cache_get(chome, "source_path_v1", "v2", f"{home_real}|{sid}", env_sig)
+        if isinstance(disk_hit, dict) and isinstance(disk_hit.get("path"), str) and isinstance(disk_hit.get("app"), str):
+            p_str, app_s = disk_hit["path"], disk_hit["app"]
+            with _SOURCES_CACHE_LOCK:
+                if len(_SOURCE_PATH_MEM_CACHE) >= _MAX_SOURCE_PATH_MEM_CACHE:
+                    _SOURCE_PATH_MEM_CACHE.clear()
+                _SOURCE_PATH_MEM_CACHE[mkey] = (p_str, app_s, env_sig)
+            return Path(p_str), app_s
+    return None
+
+
+def _put_cached_source_path(home: Path, sid: str, path: Path, app: str, env_sig: tuple = ()) -> None:
+    try:
+        home_real = os.path.realpath(str(home))
+        p_str = str(path)
+    except OSError:
+        return
+    mkey = (home_real, sid)
+    with _SOURCES_CACHE_LOCK:
+        if len(_SOURCE_PATH_MEM_CACHE) >= _MAX_SOURCE_PATH_MEM_CACHE:
+            _SOURCE_PATH_MEM_CACHE.clear()
+        _SOURCE_PATH_MEM_CACHE[mkey] = (p_str, app, env_sig)
+    chome = _resolve_source_path_cache_home(home)
+    if chome is not None and is_path_under_home(path, home):
+        cache_put(chome, "source_path_v1", "v2", f"{home_real}|{sid}", env_sig, {"path": p_str, "app": app})
+
+
+def _find_native_source(home: Path, sid: str) -> Optional[Source]:
+    """Locate a single native conversation source by ID without scanning unrelated apps."""
+    if not sid or len(sid) > 300:
+        return None
+
+    if sid.startswith("codex:"):
+        raw_id = sid[6:]
+        if not _is_safe_segment(raw_id):
+            return None
+        codex = home / ".codex"
+        db = _find_codex_state_db(codex)
+        info: tuple = ("", False, 0, "")
+        in_meta = False
+        db_rollout_path = ""
+
+        # Check warm in-memory meta cache first; otherwise O(1) PK query (propagates sqlite3.Error on corrupt DB!)
+        if db is not None:
+            sig = _sqlite_sig(db)
+            mem_meta = None
+            if sig is not None:
+                with _SOURCES_CACHE_LOCK:
+                    mhit = _CODEX_META_CACHE.get(sig[0])
+                    if mhit is not None and mhit[0] == sig:
+                        mem_meta = mhit[1]
+            if mem_meta is not None:
+                if raw_id in mem_meta:
+                    info = mem_meta[raw_id]
+                    in_meta = True
+            else:
+                trow = _lookup_codex_thread_row(db, raw_id)
+                if trow is not None:
+                    info = trow[:4]
+                    db_rollout_path = trow[4]
+                    in_meta = True
+
+        sessions_dir = codex / "sessions"
+        archived_dir = codex / "archived_sessions"
+        best_path: Optional[Path] = None
+        best_mtime = -1
+        for folder_dir in (sessions_dir, archived_dir):
+            for cand in _codex_dir_tree_candidates(folder_dir, raw_id):
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                try:
+                    mtime_ns = cand.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns > best_mtime:
+                    best_mtime = mtime_ns
+                    best_path = cand
+        if best_path is None and db is not None:
+            if db_rollout_path:
+                rp_cand = Path(db_rollout_path)
+                if not rp_cand.is_symlink() and rp_cand.is_file() and _is_within_dir(rp_cand, codex):
+                    best_path = rp_cand
+            else:
+                best_path = _lookup_codex_rollout_path(db, raw_id, codex)
+
+        if best_path is not None:
+            return Source(sid, "Codex", best_path, *info[:3], first_question=info[3] or "")
+        if db is not None and in_meta and info[3]:
+            return Source(sid, "Codex", db, info[0], info[1], info[2], (("user", info[3], ""),))
+        return None
+
+    if sid.startswith("claude:"):
+        raw_id = sid[7:]
+        if not _is_safe_segment(raw_id):
+            return None
+        best_path: Optional[Path] = None
+        best_mtime = -1
+        best_system = False
+        fallback_sub: Optional[Path] = None
+        fallback_mtime = -1
+        for path in _scandir_files(home / ".claude/projects", (".jsonl",)):
+            if path.stem == raw_id:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    mtime_ns = path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns > best_mtime:
+                    best_mtime = mtime_ns
+                    best_path = path
+                    best_system = "subagents" in path.parts
+            elif path.parent.name == "subagents" and path.parent.parent.name == raw_id:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    mtime_ns = path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns > fallback_mtime:
+                    fallback_mtime = mtime_ns
+                    fallback_sub = path
+        apps = home / "Library/Application Support"
+        if apps.is_dir():
+            for path in apps.glob("Claude*/local-agent-mode-sessions/*/*/*/.claude/projects/*/*.jsonl"):
+                if path.stem != raw_id or path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    mtime_ns = path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                if mtime_ns > best_mtime:
+                    best_mtime = mtime_ns
+                    best_path = path
+                    best_system = False
+        if best_path is not None:
+            return Source(sid, "Claude", best_path, system=best_system)
+        if fallback_sub is not None:
+            return Source(sid, "Claude", fallback_sub, system=True)
+        return None
+
+    if sid.startswith("pi:"):
+        raw_id = sid[3:]
+        if not _is_safe_segment(raw_id):
+            return None
+        best_path: Optional[Path] = None
+        best_mtime = -1
+        for path in _scandir_files(home / ".pi/agent/sessions", (".jsonl",)):
+            if _extract_pi_sid_from_filename(path) != raw_id and path.stem != raw_id:
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                mtime_ns = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if mtime_ns > best_mtime:
+                best_mtime = mtime_ns
+                best_path = path
+        if best_path is not None:
+            return Source(sid, "Pi", best_path)
+        return None
+
+    if sid.startswith("codem:"):
+        raw_id = sid[6:]
+        if not _is_safe_segment(raw_id):
+            return None
+        codem_dir = home / ".codem/sessions"
+        if not codem_dir.is_dir():
+            return None
+        best_path: Optional[Path] = None
+        best_mtime = -1
+        try:
+            with os.scandir(str(codem_dir)) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    cand = Path(entry.path) / f"{raw_id}.jsonl"
+                    if cand.is_symlink() or not cand.is_file() or not _is_within_dir(cand, codem_dir):
+                        continue
+                    try:
+                        mtime_ns = cand.stat().st_mtime_ns
+                    except OSError:
+                        continue
+                    if mtime_ns > best_mtime:
+                        best_mtime = mtime_ns
+                        best_path = cand
+        except OSError:
+            return None
+        return Source(sid, "CodeM", best_path) if best_path is not None else None
+
+    if sid.startswith("trae-summary:"):
+        raw_id = sid[13:]
+        if not _is_safe_segment(raw_id):
+            return None
+        trae_dir = home / ".trae-cn/memory/projects"
+        if not trae_dir.is_dir():
+            return None
+        parts: list[Path] = []
+        target_name = f"session_memory_{raw_id}.jsonl"
+        for path in _scandir_files(trae_dir, (".jsonl",)):
+            if path.name == target_name and not path.is_symlink() and path.is_file():
+                parts.append(path)
+        if not parts:
+            return None
+        parts.sort(key=lambda p: p.parent.name)
+        return Source(sid, "Trae CN", parts[0], parts=tuple(parts[1:]))
+
+    if sid.startswith("t3:"):
+        raw_id = sid[3:]
+        t3 = home / ".t3/userdata/statev2.sqlite"
+        if t3.is_file() and not t3.is_symlink():
+            for tid, title, msgs in _load_t3_threads_cached(t3):
+                if tid == raw_id:
+                    return Source(sid, "T3 Code", t3, title, inline=msgs)
+        return None
+
+    if ":" in sid or not _is_safe_segment(sid):
+        return None
+
+    store = _get_cached_session_store(home)
+    _, rows = store._query_db_rows()
+    row = rows.get(sid, {})
+    if row:
+        pid = str(row.get("parent_conversation_id") or "").strip()
+        is_system = bool((pid and pid in rows) or _classify_session_row(row)[0] != "human")
+    else:
+        is_system = False
+
+    best_app = ""
+    best_path = None
+    best_mtime = -1
+    for app_sub, brain in store._discover_brain_roots():
+        cand_dir = brain / sid
+        if not cand_dir.is_dir() or not _is_within_dir(cand_dir, brain):
+            continue
+        t_path = cand_dir / ".system_generated" / "logs" / "transcript.jsonl"
+        if t_path.is_symlink() or not t_path.is_file() or not _is_within_dir(t_path, cand_dir):
+            continue
+        try:
+            mtime_ns = t_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        if mtime_ns > best_mtime:
+            best_mtime = mtime_ns
+            best_path = t_path
+            best_app = app_sub
+    if best_path is not None:
+        return Source(
+            sid,
+            "Antigravity CLI" if best_app.endswith("-cli") else "Antigravity",
+            best_path,
+            row.get("title") or "",
+            is_system,
+            int(row.get("mtime") or 0),
+        )
+
+    pref_app = str(row.get("source_app") or "")
+    app_order = [pref_app, *(s for s in APP_SUBDIRS if s != pref_app)] if pref_app in APP_SUBDIRS else list(APP_SUBDIRS)
+    for app_sub in app_order:
+        conv_dir = store.gemini_dir / app_sub / "conversations"
+        conv_path = conv_dir / f"{sid}.db"
+        if conv_path.is_symlink() or not conv_path.is_file() or not _is_within_dir(conv_path, conv_dir):
+            continue
+        preview = (row.get("preview") or "").strip()
+        if _is_noise_user_text(preview) or preview.startswith("<SYSTEM_MESSAGE>"):
+            preview = ""
+        return Source(
+            sid,
+            "Antigravity CLI" if app_sub.endswith("-cli") else "Antigravity",
+            conv_path,
+            row.get("title") or "",
+            is_system,
+            int(row.get("mtime") or 0),
+            (("user", preview, ""),),
+        )
+    return None
+
+
+def _parse_fingerprint_stat(fp: str) -> Optional[tuple[int, int]]:
+    core = fp.removeprefix("partial:")
+    if core.startswith("inline:"):
+        return None
+    parts = core.split(":")
+    if len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
+        return int(parts[2]), int(parts[3])
+    return None
+
+
+def _read_native_thread(home: Path, source: Source, turn: int, *, ready: bool) -> Optional[dict]:
+    if source.path.is_symlink() or not source.path.is_file():
+        return None
+    try:
+        stat = source.path.stat()
+        messages, system, bad = read_messages(source)
+    except (OSError, ValueError, UnicodeError, *_subprocess_exc_types()):
+        return None
+    used_partial = False
+    if not messages and source.first_question and not _is_noise_user_text(source.first_question):
+        messages = [(1, "user", scrub_sensitive_text(source.first_question), "")]
+        system = source.system
+        used_partial = True
+    first_msg = next((m[2] for m in messages if m[1] in ("user", "intent")), "")
+    title = " ".join(scrub_sensitive_text(source.title or first_msg).split())[:160]
+    if not title and system and messages:
+        title = source.app + " · " + datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+    updated = int(
+        next((ts for m in reversed(messages) if (ts := parse_iso_timestamp(m[3]))), 0)
+        or source.updated
+        or stat.st_mtime
+    )
+    if updated > 10**10:
+        updated //= 1000
+    total_turns = messages[-1][0] if messages else 0
+    first_turn = max(1, min(turn, total_turns)) if total_turns else 1
+    page_messages = [
+        {"turn": t_idx, "role": role, "body": body, "stamp": stamp}
+        for t_idx, role, body, stamp in messages
+        if first_turn <= t_idx < first_turn + 20
+    ]
+    try:
+        links = linked_matters(home, source.id)
+    except (OSError, ValueError, sqlite3.Error):
+        links = []
+    item = {
+        "id": source.id,
+        "app": source.app,
+        "title": title,
+        "updated": updated,
+        "turns": total_turns,
+        "system": int(system),
+        "partial": int(source.app != "T3 Code" and (bool(source.inline) or used_partial)),
+        "summaries": int(source.app == "Trae CN"),
+    }
+    result = {
+        "ready": ready,
+        "live": True,
+        "item": item,
+        "first": first_turn,
+        "messages": page_messages,
+        "links": links,
+    }
+    if bad:
+        result["malformed"] = bad
+    return result
+
+
 def browse(
     home: Path,
     *,
@@ -1163,29 +2754,76 @@ def browse(
     turn: int = 1,
 ) -> dict:
     path = archive_path(home)
+    if sid:
+        if path.exists():
+            with closing(read_native(path)) as con:
+                con.row_factory = sqlite3.Row
+                row = con.execute(
+                    "SELECT id,app,title,updated,turns,system,fingerprint,malformed,"
+                    "(app!='T3 Code' AND (fingerprint LIKE 'inline:%' OR fingerprint LIKE 'partial:%')) AS partial, "
+                    "(app='Trae CN') AS summaries FROM conversations WHERE id=?",
+                    (sid,),
+                ).fetchone()
+                if row is not None:
+                    fp = str(row["fingerprint"] or "")
+                    row_malformed = int(row["malformed"] or 0)
+                    item = {
+                        k: row[k]
+                        for k in ("id", "app", "title", "updated", "turns", "system", "partial", "summaries")
+                    }
+                    if not sid.startswith(("t3:", "trae-summary:")):
+                        live_src = _find_native_source(home, sid)
+                        if (
+                            live_src is not None
+                            and not live_src.inline
+                            and not live_src.path.is_symlink()
+                            and live_src.path.is_file()
+                        ):
+                            try:
+                                st = live_src.path.stat()
+                            except OSError:
+                                st = None
+                            fp_stat = _parse_fingerprint_stat(fp)
+                            if st is not None and (
+                                fp_stat is None
+                                or int(st.st_mtime_ns) != fp_stat[0]
+                                or int(st.st_size) != fp_stat[1]
+                            ):
+                                live_thread = _read_native_thread(home, live_src, turn, ready=True)
+                                if (
+                                    live_thread is not None
+                                    and (live_thread["item"]["turns"] > 0 or item["turns"] == 0)
+                                    and not (
+                                        live_thread.get("malformed")
+                                        and live_thread["item"]["turns"] < item["turns"]
+                                    )
+                                ):
+                                    return live_thread
+                    first = max(1, min(turn, item["turns"])) if item["turns"] else 1
+                    rows = con.execute(
+                        "SELECT turn,role,body,stamp FROM messages WHERE session=? AND turn>=? AND turn<? ORDER BY pos",
+                        (sid, first, first + 20),
+                    )
+                    res = {
+                        "ready": True,
+                        "item": item,
+                        "first": first,
+                        "messages": [dict(r) for r in rows],
+                        "links": linked_matters(home, sid),
+                    }
+                    if row_malformed:
+                        res["malformed"] = row_malformed
+                    return res
+        live_src = _find_native_source(home, sid)
+        if live_src is not None:
+            live_thread = _read_native_thread(home, live_src, turn, ready=path.exists())
+            if live_thread is not None:
+                return live_thread
+        return {"ready": path.exists(), "item": None}
     if not path.exists():
         return {"ready": False, "items": [], "total": 0, "apps": []}
     with closing(read_native(path)) as con:
         con.row_factory = sqlite3.Row
-        if sid:
-            item = con.execute(
-                "SELECT id,app,title,updated,turns,system,(app!='T3 Code' AND (fingerprint LIKE 'inline:%' OR fingerprint LIKE 'partial:%')) AS partial, (app='Trae CN') AS summaries FROM conversations WHERE id=?",
-                (sid,),
-            ).fetchone()
-            if not item:
-                return {"ready": True, "item": None}
-            first = max(1, min(turn, item["turns"]))
-            rows = con.execute(
-                "SELECT turn,role,body,stamp FROM messages WHERE session=? AND turn>=? AND turn<? ORDER BY pos",
-                (sid, first, first + 20),
-            )
-            return {
-                "ready": True,
-                "item": dict(item),
-                "first": first,
-                "messages": [dict(r) for r in rows],
-                "links": linked_matters(home, sid),
-            }
         params = {"system": int(system), "app": app, "q": query.strip().lower(), "offset": max(0, offset)}
         match = "NULL"
         where = "system=:system AND (:app='' OR app=:app) AND turns>0"
@@ -1213,6 +2851,7 @@ def browse(
 
 
 if __name__ == "__main__":
+    import argparse
     parser = argparse.ArgumentParser(prog="backread sync-sessions", description="Import local conversation text into a private archive")
     parser.add_argument("--dry-run", action="store_true", help="Count available sources without writing")
     if parser.parse_args().dry_run:

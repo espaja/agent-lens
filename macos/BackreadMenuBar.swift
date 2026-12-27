@@ -471,7 +471,9 @@ final class UsageMenuStore: ObservableObject {
     }
 
     func openSession(_ sessionId: String) {
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sessionId
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#")
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: allowed) ?? sessionId
         openDashboardUrl(pathAndQuery: "/sessions?session=\(encoded)\(isZh ? "&lang=zh-CN" : "")")
     }
 

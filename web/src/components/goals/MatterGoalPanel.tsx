@@ -1,3 +1,4 @@
+import "../../i18n/registerGoals";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
@@ -37,7 +38,7 @@ import type {
 } from "../../types/goals";
 import type { MatterProfileItem } from "../../types/matters";
 import { CommandRiskStrip } from "../CommandRiskStrip";
-import { names, when } from "../ToolTrace";
+import { names, when } from "../../utils/timeLabels";
 import { useClipboardCopy } from "../manage/useClipboardCopy";
 import { useRovingTabs } from "../ui/useRovingTabs";
 

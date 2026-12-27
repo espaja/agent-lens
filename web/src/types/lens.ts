@@ -23,6 +23,17 @@ export interface ProjectSummary { id: string; name: string; folders: string[]; f
 export interface UsageScopeStat { sessions: number; calls: number; lastUsedIso: string; }
 export interface EntityUsageStats { globalSessions: number; globalCalls: number; lastUsedIso: string; byWorkspace: Record<string, UsageScopeStat>; }
 export interface ManageUsageTelemetry { totalSessions: number; runningSessions: number; }
+export interface ManageWorkspaceTelemetry { sessionCount?: number; runningSessionCount?: number; lastActiveIso?: string; }
+export interface ManageUsageTelemetryDelta {
+  totalSessions?: number;
+  runningSessions?: number;
+  usageTelemetry?: ManageUsageTelemetry;
+  workspaces?: Record<string, ManageWorkspaceTelemetry>;
+  skills?: Record<string, EntityUsageStats>;
+  skillsById?: Record<string, EntityUsageStats>;
+  mcp?: Record<string, EntityUsageStats>;
+  mcpById?: Record<string, EntityUsageStats>;
+}
 export interface ManagedPluginEntry { id: string; name?: string; title: string; subtitle: string; scope: string; excerpt?: string; origin?: OriginKind; originLabel?: string; displayPath: string; fullPath: string; fileUrl: string; }
 export interface ManagedMcpServerEntry extends ManagedPluginEntry { tokens?: number; pluginName?: string; usage?: EntityUsageStats; }
 export interface DataSourceInfo { dbConnected: boolean; brainRoots: string[]; sessionTotal: number; runningCount: number; hiddenSystemCount?: number; }

@@ -1,3 +1,6 @@
+import "../i18n/registerSessions";
+import "../i18n/registerMatters";
+import "../i18n/registerAttention";
 import { readFeed, TracePanel, type Feed } from "./ToolTrace";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";

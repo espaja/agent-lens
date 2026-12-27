@@ -442,7 +442,7 @@ export function AttentionEvidence({
         </section>
       )}
 
-      {canDraftPostmortem && (
+      {canDraftPostmortem && pmOpen && (
         <PostmortemPreviewModal
           open={pmOpen}
           kind="session"

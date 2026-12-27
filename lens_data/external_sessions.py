@@ -36,8 +36,8 @@ from .schema import (
 
 _LOG = logging.getLogger(__name__)
 _EXT_LOCK = threading.Lock()
-_CLAUDE_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
-_PI_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]]]] = {}
+_CLAUDE_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]], bool]] = {}
+_PI_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]], bool]] = {}
 _CODEX_SUMMARY_MAP_CACHE: Tuple[str, int, Dict[str, pathlib.Path]] = ("", 0, {})
 _CODEX_ROLLOUT_TS_PREFIX_RE = re.compile(r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)$")
 _MAX_CLAUDE_CACHE = 512
@@ -58,6 +58,13 @@ def _clean_one_line(raw: Any, max_chars: int = 110) -> str:
     txt = " ".join(str(raw or "").split()).strip()
     if not txt:
         return ""
+    if len(txt) > 1024 and not txt.startswith(("{", "[")):
+        cut = max(max_chars + 512, 1024)
+        sp = txt.find(" ", cut)
+        if sp >= 0 and sp <= cut + 256:
+            txt = txt[:sp]
+        else:
+            txt = txt[: cut + 256]
     return scrub_sensitive_text(txt)[:max_chars]
 
 
@@ -218,14 +225,59 @@ def _build_codex_rollout_summary_index(codex_dir: pathlib.Path) -> Dict[str, pat
     return mapping
 
 
-def _find_codex_state_db(codex_dir: pathlib.Path) -> Optional[pathlib.Path]:
+def _record_ext_diag_error(diagnostics: Optional[Dict[str, Any]], code: str) -> None:
+    if diagnostics is None:
+        return
+    errs = diagnostics.setdefault("errors", [])
+    if code not in errs:
+        errs.append(code)
+
+
+def _ext_readable_stat_sig(path: pathlib.Path) -> Optional[Tuple[str, int, int, int, int, int]]:
+    """Return `(real, dev, ino, mtime_ns, size, st_mode)` iff path is a readable file, else None."""
+    try:
+        real = os.path.realpath(str(path))
+        st = os.stat(real)
+        if not os.access(real, os.R_OK):
+            return None
+        return (real, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), int(st.st_mode))
+    except OSError:
+        return None
+
+
+def _ext_optional_stat_sig(path: pathlib.Path) -> Optional[Tuple[str, int, int, int, int, int]]:
+    """Stat signature for optional WAL sidecar: None if absent (ENOENT), sentinel if unreadable, 6-tuple if readable."""
+    try:
+        real = os.path.realpath(str(path))
+        st = os.stat(real)
+        if not os.access(real, os.R_OK):
+            return ("__unreadable__", -1, -1, -1, -1, int(st.st_mode))
+        return (real, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), int(st.st_mode))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("__error__", -1, -1, -1, -1, -1)
+
+
+def _find_codex_state_db(
+    codex_dir: pathlib.Path,
+    *,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> Optional[pathlib.Path]:
     cand5 = codex_dir / "state_5.sqlite"
     try:
         if cand5.is_file():
             return cand5
+        if cand5.is_symlink():
+            _record_ext_diag_error(diagnostics, "codex_state_db_unreadable")
         candidates = sorted(codex_dir.glob("state_*.sqlite"), reverse=True)
-        return candidates[0] if candidates else None
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+            _record_ext_diag_error(diagnostics, "codex_state_db_unreadable")
+        return None
     except OSError:
+        _record_ext_diag_error(diagnostics, "codex_state_db_unreadable")
         return None
 
 
@@ -237,87 +289,191 @@ def _scan_codex_summaries(
     target_thread_id: str = "",
     keyword_filter: str = "",
     source_paths: Optional[Dict[str, pathlib.Path]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[float, SessionSummary]]:
     codex_dir = home_dir / ".codex"
     try:
+        if not codex_dir.exists() and not codex_dir.is_symlink():
+            return []
         if not codex_dir.is_dir():
+            _record_ext_diag_error(diagnostics, "codex_dir_unreadable")
             return []
     except OSError:
+        _record_ext_diag_error(diagnostics, "codex_dir_unreadable")
         return []
 
-    db_path = _find_codex_state_db(codex_dir)
+    db_path = _find_codex_state_db(codex_dir, diagnostics=diagnostics)
     rows: List[Tuple[str, float, str, str, str, str]] = []
+    indexed_rollout_realpaths: Set[str] = set()
+    indexed_rollout_names: Set[str] = set()
+    indexed_thread_ids: Set[str] = set()
     if db_path is not None:
-        con: Optional[sqlite3.Connection] = None
+        codex_str_pref = str(codex_dir).rstrip(os.sep) + os.sep
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
-            cols = {str(r[1]) for r in con.execute("PRAGMA table_info(threads)").fetchall()}
-            if "id" in cols and "updated_at" in cols:
-                name_expr = (
-                    "COALESCE(NULLIF(name,''), NULLIF(title,''), substr(COALESCE(first_user_message,''), 1, 120))"
-                    if "name" in cols
-                    else "COALESCE(NULLIF(title,''), '')"
-                )
-                cwd_expr = "COALESCE(cwd, '')" if "cwd" in cols else "''"
-                mdl_expr = "COALESCE(model, 'Codex')" if "model" in cols else "'Codex'"
-                br_expr = "COALESCE(git_branch, '')" if "git_branch" in cols else "''"
-                parent_clause = "attached_thread_parent_id IS NULL" if "attached_thread_parent_id" in cols else "1=1"
-                base_where = (
-                    f"{parent_clause} AND COALESCE(title, '') != 'Guardian review' "
-                    "AND COALESCE(title, '') != 'Reply with exact string OK'"
-                )
+            codex_real_pref = os.path.realpath(str(codex_dir)).rstrip(os.sep) + os.sep
+        except OSError:
+            codex_real_pref = codex_str_pref
 
-                params: List[Any] = []
-                extra_where = ""
-                if keyword_filter:
-                    kw_like = f"%{keyword_filter.lower()}%"
-                    extra_where = f" AND (lower({name_expr}) LIKE ? OR lower({cwd_expr}) LIKE ? OR lower({br_expr}) LIKE ?)"
-                    params.extend([kw_like, kw_like, kw_like])
+        def _fast_contained_codex(rp_str: str) -> bool:
+            if rp_str.startswith(codex_str_pref) and "/.." not in rp_str and not os.path.islink(rp_str):
+                return True
+            try:
+                return os.path.realpath(rp_str).rstrip(os.sep).startswith(codex_real_pref)
+            except OSError:
+                return False
 
-                path_expr = "rollout_path" if "rollout_path" in cols else "''"
-                sql = (
-                    f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
-                    f"FROM threads WHERE {base_where}{extra_where} "
-                    f"ORDER BY updated_at DESC LIMIT ?"
-                )
-                for r in con.execute(sql, (*params, max(10, limit))).fetchall():
-                    if source_paths is not None and r[6]:
-                        rp_cand = pathlib.Path(r[6])
-                        if _is_contained_path(rp_cand, codex_dir):
-                            source_paths[f"codex:{r[0]}"] = rp_cand
-                    rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
+        eff_lim = max(10, limit)
+        db_cache_hit = False
+        db_cache_key = ""
+        db_cache_sig: Any = None
+        if diagnostics is None:
+            db_sig = _ext_readable_stat_sig(db_path)
+            if db_sig is not None and is_path_under_home(db_path):
+                wal_sig = _ext_optional_stat_sig(pathlib.Path(str(db_path) + "-wal"))
+                if wal_sig is None or wal_sig[0] not in ("__unreadable__", "__error__"):
+                    db_cache_sig = (db_sig, wal_sig)
+                    db_cache_key = f"{db_sig[0]}|{eff_lim}|{target_thread_id}|{keyword_filter}"
+                    cached_rows = cache_get(pathlib.Path.home(), "ext_codex_rows", "v2", db_cache_key, db_cache_sig)
+                    if isinstance(cached_rows, list):
+                        try:
+                            for item in cached_rows:
+                                tid_c = str(item[0])
+                                rp_c = str(item[6])
+                                if source_paths is not None and rp_c and _fast_contained_codex(rp_c):
+                                    source_paths[f"codex:{tid_c}"] = pathlib.Path(rp_c)
+                                rows.append((tid_c, float(item[1]), str(item[2]), str(item[3]), str(item[4]), str(item[5])))
+                            db_cache_hit = True
+                        except (IndexError, TypeError, ValueError):
+                            rows.clear()
+                            db_cache_hit = False
 
-                if target_thread_id and _is_safe_ext_id(target_thread_id) and not any(r[0] == target_thread_id for r in rows):
-                    t_sql = (
-                        f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
-                        f"FROM threads WHERE id = ? LIMIT 1"
-                    )
-                    for r in con.execute(t_sql, (target_thread_id,)).fetchall():
-                        if source_paths is not None and r[6]:
-                            rp_cand = pathlib.Path(r[6])
-                            if _is_contained_path(rp_cand, codex_dir):
-                                source_paths[f"codex:{r[0]}"] = rp_cand
-                        rows.append((str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or "")))
-        except (sqlite3.Error, OSError) as exc:
-            _LOG.debug("Codex state sqlite scan fallback: %s", exc)
-        finally:
-            if con is not None:
+        if not db_cache_hit and not os.access(str(db_path), os.R_OK):
+            _record_ext_diag_error(diagnostics, "codex_state_db_unreadable")
+            db_cache_hit = True
+
+        if not db_cache_hit:
+            con: Optional[sqlite3.Connection] = None
+            raw_cache_rows: List[List[Any]] = []
+            sql_ok = False
+            try:
+                has_wal = os.path.exists(str(db_path) + "-wal")
+                uri_params = "mode=ro" if has_wal else "mode=ro&immutable=1"
                 try:
-                    con.close()
-                except sqlite3.Error as exc:
-                    _LOG.debug("Ignored close error: %s", exc)
+                    con = sqlite3.connect(f"file:{db_path}?{uri_params}", uri=True, timeout=3.0)
+                except sqlite3.Error:
+                    alt_params = "mode=ro&immutable=1" if has_wal else "mode=ro"
+                    con = sqlite3.connect(f"file:{db_path}?{alt_params}", uri=True, timeout=3.0)
+                cols = {str(r[1]) for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+                if "id" not in cols or "updated_at" not in cols or "cwd" not in cols:
+                    _record_ext_diag_error(diagnostics, "codex_state_schema_incomplete")
+                if "id" in cols and "updated_at" in cols:
+                    if diagnostics is not None and not diagnostics.get("_errors_only"):
+                        rp_col = "COALESCE(rollout_path, '')" if "rollout_path" in cols else "''"
+                        all_cwd_col = "COALESCE(cwd, '')" if "cwd" in cols else "''"
+                        act_paths = diagnostics.setdefault("activityPaths", [])
+                        for tr_id, tr_rp, tr_cwd, tr_ut in con.execute(
+                            f"SELECT id, {rp_col}, {all_cwd_col}, COALESCE(updated_at, 0) FROM threads"
+                        ).fetchall():
+                            tid_s = str(tr_id or "").strip()
+                            if tid_s:
+                                indexed_thread_ids.add(tid_s)
+                            rp_s = str(tr_rp or "").strip()
+                            if rp_s:
+                                indexed_rollout_names.add(os.path.basename(rp_s))
+                                try:
+                                    indexed_rollout_realpaths.add(os.path.realpath(rp_s))
+                                except OSError:
+                                    indexed_rollout_realpaths.add(rp_s)
+                            cwd_raw = str(tr_cwd or "").strip()
+                            ut_val = float(tr_ut or 0.0)
+                            if ut_val > 10_000_000_000:
+                                ut_val = ut_val / 1000.0
+                            if cwd_raw and ut_val > 0.0:
+                                act_paths.append((cwd_raw, ut_val))
+                    name_expr = (
+                        "COALESCE(NULLIF(name,''), NULLIF(title,''), substr(COALESCE(first_user_message,''), 1, 120))"
+                        if "name" in cols
+                        else "COALESCE(NULLIF(title,''), '')"
+                    )
+                    cwd_expr = "COALESCE(cwd, '')" if "cwd" in cols else "''"
+                    mdl_expr = "COALESCE(model, 'Codex')" if "model" in cols else "'Codex'"
+                    br_expr = "COALESCE(git_branch, '')" if "git_branch" in cols else "''"
+                    parent_clause = "attached_thread_parent_id IS NULL" if "attached_thread_parent_id" in cols else "1=1"
+                    base_where = (
+                        f"{parent_clause} AND COALESCE(title, '') != 'Guardian review' "
+                        "AND COALESCE(title, '') != 'Reply with exact string OK'"
+                    )
+
+                    params: List[Any] = []
+                    extra_where = ""
+                    if keyword_filter:
+                        kw_like = f"%{keyword_filter.lower()}%"
+                        extra_where = f" AND (lower({name_expr}) LIKE ? OR lower({cwd_expr}) LIKE ? OR lower({br_expr}) LIKE ?)"
+                        params.extend([kw_like, kw_like, kw_like])
+
+                    path_expr = "rollout_path" if "rollout_path" in cols else "''"
+                    sql = (
+                        f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
+                        f"FROM threads WHERE {base_where}{extra_where} "
+                        f"ORDER BY updated_at DESC LIMIT ?"
+                    )
+                    fetched = con.execute(sql, (*params, eff_lim)).fetchall()
+                    if diagnostics is not None and len(fetched) >= eff_lim:
+                        diagnostics["truncated"] = True
+                    for r in fetched:
+                        rp_str = str(r[6] or "")
+                        if source_paths is not None and rp_str and _fast_contained_codex(rp_str):
+                            source_paths[f"codex:{r[0]}"] = pathlib.Path(rp_str)
+                        row_t = (str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or ""))
+                        rows.append(row_t)
+                        if db_cache_key:
+                            raw_cache_rows.append([row_t[0], row_t[1], row_t[2], row_t[3], row_t[4], row_t[5], rp_str])
+
+                    if target_thread_id and _is_safe_ext_id(target_thread_id) and not any(r[0] == target_thread_id for r in rows):
+                        t_sql = (
+                            f"SELECT id, updated_at, {cwd_expr}, {name_expr}, {mdl_expr}, {br_expr}, {path_expr} "
+                            f"FROM threads WHERE id = ? LIMIT 1"
+                        )
+                        for r in con.execute(t_sql, (target_thread_id,)).fetchall():
+                            rp_str = str(r[6] or "")
+                            if source_paths is not None and rp_str and _fast_contained_codex(rp_str):
+                                source_paths[f"codex:{r[0]}"] = pathlib.Path(rp_str)
+                            row_t = (str(r[0]), float(r[1] or 0), str(r[2] or ""), str(r[3] or ""), str(r[4] or "Codex"), str(r[5] or ""))
+                            rows.append(row_t)
+                            if db_cache_key:
+                                raw_cache_rows.append([row_t[0], row_t[1], row_t[2], row_t[3], row_t[4], row_t[5], rp_str])
+                    sql_ok = True
+            except (sqlite3.Error, OSError) as exc:
+                _LOG.debug("Codex state sqlite scan fallback: %s", exc)
+                _record_ext_diag_error(diagnostics, "codex_state_db_unreadable")
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except sqlite3.Error as exc:
+                        _LOG.debug("Ignored close error: %s", exc)
+            if sql_ok and db_cache_key and db_cache_sig is not None and rows:
+                cache_put(pathlib.Path.home(), "ext_codex_rows", "v2", db_cache_key, db_cache_sig, raw_cache_rows)
 
     if not rows:
         idx_file = codex_dir / "session_index.jsonl"
         try:
             if idx_file.is_file():
                 lines = idx_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                fallback_rows = 0
+                non_empty_lines = 0
+                malformed_lines = 0
                 for ln in reversed(lines[-max(200, limit * 3) :]):
                     if not ln.strip():
                         continue
+                    non_empty_lines += 1
                     try:
                         obj = json.loads(ln)
                     except (json.JSONDecodeError, ValueError):
+                        malformed_lines += 1
+                        continue
+                    if not isinstance(obj, dict):
+                        malformed_lines += 1
                         continue
                     tid = str(obj.get("id") or "").strip()
                     tname = str(obj.get("thread_name") or obj.get("title") or "").strip()
@@ -328,19 +484,77 @@ def _scan_codex_summaries(
                             continue
                     ut = parse_iso_timestamp(str(obj.get("updated_at") or "")) or 0.0
                     rows.append((tid, ut, "", tname, "Codex", ""))
+                    fallback_rows += 1
                     if len(rows) >= limit and (not target_thread_id or any(x[0] == target_thread_id for x in rows)):
                         break
+                if fallback_rows > 0:
+                    # session_index.jsonl omits cwd, so workspace association cannot be verified
+                    _record_ext_diag_error(diagnostics, "codex_workspace_unverified")
+                if malformed_lines > 0 or (non_empty_lines > 0 and fallback_rows == 0 and not keyword_filter and not target_thread_id):
+                    _record_ext_diag_error(diagnostics, "codex_session_index_unreadable")
+            elif idx_file.is_symlink():
+                _record_ext_diag_error(diagnostics, "codex_session_index_unreadable")
         except OSError as exc:
             _LOG.debug("Codex session_index fallback error: %s", exc)
+            _record_ext_diag_error(diagnostics, "codex_session_index_unreadable")
+
+    # Reconcile native rollout files under ~/.codex/sessions against indexed state DB rows (even when DB is non-empty)
+    if diagnostics is not None and not diagnostics.get("_errors_only"):
+        sessions_dir = codex_dir / "sessions"
+        try:
+            if sessions_dir.exists() or sessions_dir.is_symlink():
+                if not sessions_dir.is_dir():
+                    _record_ext_diag_error(diagnostics, "codex_sessions_unreadable")
+                else:
+                    found_unindexed = False
+                    stack = [str(sessions_dir)]
+                    while stack and not found_unindexed:
+                        cur_dir = stack.pop()
+                        try:
+                            with os.scandir(cur_dir) as it:
+                                for entry in it:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                    elif entry.name.endswith((".jsonl", ".jsonl.zst")):
+                                        if not indexed_thread_ids and not indexed_rollout_realpaths:
+                                            found_unindexed = True
+                                            break
+                                        e_name = entry.name
+                                        e_base = e_name[:-4] if e_name.endswith(".zst") else e_name
+                                        e_real = os.path.realpath(entry.path)
+                                        if (
+                                            e_real in indexed_rollout_realpaths
+                                            or e_name in indexed_rollout_names
+                                            or e_base in indexed_rollout_names
+                                        ):
+                                            continue
+                                        # Fallback: match thread UUID/ID embedded at end of Codex rollout filename
+                                        stem_no_ext = e_base[:-6] if e_base.endswith(".jsonl") else e_base
+                                        if any(stem_no_ext.endswith(tid) for tid in indexed_thread_ids):
+                                            continue
+                                        found_unindexed = True
+                                        break
+                        except OSError:
+                            _record_ext_diag_error(diagnostics, "codex_sessions_unreadable")
+                            break
+                    if found_unindexed:
+                        _record_ext_diag_error(diagnostics, "codex_unindexed_rollouts")
+        except OSError:
+            _record_ext_diag_error(diagnostics, "codex_sessions_unreadable")
 
     out: List[Tuple[float, SessionSummary]] = []
     seen: set[str] = set()
+    cwd_memo: Dict[str, Tuple[Optional[WorkspaceNode], str, str]] = {}
     for tid, ut_raw, cwd_s, raw_title, mdl_s, _br_s in rows:
         if not tid or tid in seen:
             continue
         seen.add(tid)
         ut = ut_raw / 1000.0 if ut_raw > 10_000_000_000 else ut_raw
-        ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(cwd_s, workspaces, home_dir)
+        ws_hit = cwd_memo.get(cwd_s)
+        if ws_hit is None:
+            ws_hit = _match_cwd_to_workspace(cwd_s, workspaces, home_dir)
+            cwd_memo[cwd_s] = ws_hit
+        ws_obj, ws_id, ws_lbl = ws_hit
         clean_title = _clean_one_line(raw_title, 76) or f"Codex {tid[:8]}"
         full_id = f"codex:{tid}"
         summary: SessionSummary = {
@@ -387,75 +601,97 @@ def _extract_claude_text(content: Any) -> str:
     return ""
 
 
-def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
+def _inspect_claude_jsonl_head(
+    jf: pathlib.Path,
+    *,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    _batch_puts: Optional[List[Tuple[str, Any, Any]]] = None,
+    _pre_stat_sig: Optional[Tuple[str, int, int, int, int, int]] = None,
+    _home_real_pref: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     key = str(jf)
-    stat_sig = file_stat_sig(jf)
+    stat_sig = _pre_stat_sig if _pre_stat_sig is not None else _ext_readable_stat_sig(jf)
     if stat_sig is None:
+        _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
         return None
-    mtime_ns, sz = stat_sig[3], stat_sig[4]
+    mtime_ns, sz, st_mode = stat_sig[3], stat_sig[4], stat_sig[5]
     mtime_sec = mtime_ns / 1_000_000_000.0
 
     with _EXT_LOCK:
         hit = _CLAUDE_FILE_CACHE.get(key)
-    if hit is not None and hit[0] == mtime_ns and hit[1] == sz:
-        return dict(hit[2]) if hit[2] is not None else None
+    if hit is not None and len(hit) == 5 and hit[0] == mtime_ns and hit[1] == sz and hit[2] == st_mode:
+        if hit[4]:
+            _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
+        if hit[3] is not None and not str(hit[3].get("cwd") or "").strip():
+            _record_ext_diag_error(diagnostics, "claude_workspace_unverified")
+        return dict(hit[3]) if hit[3] is not None else None
 
-    use_disk_cache = is_path_under_home(jf)
-    if use_disk_cache:
-        disk_hit = cache_get(pathlib.Path.home(), "ext_claude", "v1", stat_sig[0], stat_sig)
-        if isinstance(disk_hit, dict):
+    use_disk_cache = (
+        stat_sig[0].startswith(_home_real_pref)
+        if _home_real_pref is not None
+        else is_path_under_home(jf)
+    )
+    if use_disk_cache and _batch_puts is None:
+        disk_hit = cache_get(pathlib.Path.home(), "ext_claude", "v2", stat_sig[0], stat_sig)
+        if isinstance(disk_hit, dict) and not disk_hit.get("malformedLines"):
             with _EXT_LOCK:
                 if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
                     _CLAUDE_FILE_CACHE.clear()
-                _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, disk_hit)
+                _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, st_mode, disk_hit, False)
+            if not str(disk_hit.get("cwd") or "").strip():
+                _record_ext_diag_error(diagnostics, "claude_workspace_unverified")
             return dict(disk_hit)
 
     cwd = ""
     title = ""
     first_prompt = ""
     turn_cnt = 0
+    malformed_lines = 0
     last_ts = mtime_sec
     user_samples: List[str] = []
     sample_chars = 0
     try:
         with jf.open("rb", buffering=256 * 1024) as fh:
             for raw_ln in fh:
-                if not raw_ln or raw_ln.isspace():
+                if not raw_ln or raw_ln[0] in (10, 13) or (raw_ln[0] in (32, 9) and not raw_ln.strip()):
                     continue
-                if cwd != "":
-                    head = raw_ln[:512]
-                    if (
-                        b'"user"' not in head
-                        and b'"custom-title"' not in head
-                        and b'"ai-title"' not in head
-                        and b'"summary"' not in head
-                        and (len(raw_ln) <= 512 or b'"type":"' in head or b'"type": "' in head)
-                    ):
-                        continue
-                    # Skip tool_result-only lines BEFORE json.loads().
-                    # Unescaped :"tool_result" / : "tool_result" can only appear as JSON syntax
-                    # (never inside escaped user text), and _inspect_claude_jsonl_head always skips
-                    # user messages containing any tool_result block.
-                    if (
-                        b'"custom-title"' not in head
-                        and b'"ai-title"' not in head
-                        and b'"summary"' not in head
-                    ):
+                if cwd != "" and len(raw_ln) >= 24 and raw_ln[0] == 123 and raw_ln[1] == 34:
+                    tail_end = len(raw_ln)
+                    while tail_end > 0 and raw_ln[tail_end - 1] in (10, 13, 32, 9):
+                        tail_end -= 1
+                    if tail_end > 2 and raw_ln[tail_end - 1] == 125:
+                        head = raw_ln[:512]
                         if (
-                            b':"tool_result"' in head
-                            or b': "tool_result"' in head
-                            or (
-                                b'"tool_result"' in raw_ln
-                                and b'\\"tool_result\\"' not in raw_ln
-                                and b'"text"' not in raw_ln
+                            b'"user"' not in head
+                            and b'"custom-title"' not in head
+                            and b'"ai-title"' not in head
+                            and b'"summary"' not in head
+                            and (len(raw_ln) <= 512 or b'"type":"' in head or b'"type": "' in head)
+                            and b'":' in head
+                        ):
+                            continue
+                        if (
+                            b'"custom-title"' not in head
+                            and b'"ai-title"' not in head
+                            and b'"summary"' not in head
+                            and (
+                                b':"tool_result"' in head
+                                or b': "tool_result"' in head
+                                or (
+                                    b'"tool_result"' in raw_ln
+                                    and b'\\"tool_result\\"' not in raw_ln
+                                    and b'"text"' not in raw_ln
+                                )
                             )
                         ):
                             continue
                 try:
                     obj = json.loads(raw_ln)
                 except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                    malformed_lines += 1
                     continue
                 if not isinstance(obj, dict):
+                    malformed_lines += 1
                     continue
                 if not cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
                     cwd = obj["cwd"].strip()
@@ -489,6 +725,7 @@ def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
                             user_samples.append(snippet)
                             sample_chars += len(snippet)
     except OSError:
+        _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
         return None
 
     eff_title = _clean_one_line(title or first_prompt, 76)
@@ -506,13 +743,58 @@ def _inspect_claude_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
             "userCorpus": " ".join(user_samples),
         }
 
-    with _EXT_LOCK:
-        if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
-            _CLAUDE_FILE_CACHE.clear()
-        _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, meta)
-    if meta is not None and use_disk_cache:
-        cache_put(pathlib.Path.home(), "ext_claude", "v1", stat_sig[0], stat_sig, meta)
+    had_malformed = malformed_lines > 0
+    if had_malformed:
+        _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
+    if meta is not None and not str(meta.get("cwd") or "").strip():
+        _record_ext_diag_error(diagnostics, "claude_workspace_unverified")
+
+    if meta is not None and not had_malformed:
+        with _EXT_LOCK:
+            if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
+                _CLAUDE_FILE_CACHE.clear()
+            _CLAUDE_FILE_CACHE[key] = (mtime_ns, sz, st_mode, meta, False)
+        if use_disk_cache:
+            if _batch_puts is not None:
+                _batch_puts.append((stat_sig[0], stat_sig, meta))
+            else:
+                cache_put(pathlib.Path.home(), "ext_claude", "v2", stat_sig[0], stat_sig, meta)
     return dict(meta) if meta is not None else None
+
+
+def _ext_cache_put_many(namespace: str, entries: Sequence[Tuple[str, Any, Any]], *, version: str = "v2") -> None:
+    if not entries:
+        return
+    home = pathlib.Path.home()
+    try:
+        from . import parse_cache as _pc
+        fn = getattr(_pc, "cache_put_many", None)
+        if callable(fn):
+            fn(namespace, entries, home=home, version=version)
+            return
+    except Exception as exc:
+        _LOG.debug("external_sessions cache_put_many fallback: %s", exc)
+    for ck, sig, val in entries:
+        cache_put(home, namespace, version, ck, sig, val)
+
+
+def _ext_cache_get_many(namespace: str, items: Sequence[Tuple[str, Any]], *, version: str = "v2") -> Dict[str, Any]:
+    if not items:
+        return {}
+    home = pathlib.Path.home()
+    try:
+        from . import parse_cache as _pc
+        fn = getattr(_pc, "cache_get_many", None)
+        if callable(fn):
+            return fn(namespace, items, home=home, version=version)
+    except Exception as exc:
+        _LOG.debug("external_sessions cache_get_many fallback: %s", exc)
+    out: Dict[str, Any] = {}
+    for ck, sig in items:
+        val = cache_get(home, namespace, version, ck, sig)
+        if val is not None:
+            out[ck] = val
+    return out
 
 
 def _scan_claude_summaries(
@@ -523,10 +805,15 @@ def _scan_claude_summaries(
     target_session_id: str = "",
     keyword_filter: str = "",
     source_paths: Optional[Dict[str, pathlib.Path]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    min_mtime_cutoff: float = 0.0,
 ) -> List[Tuple[float, SessionSummary]]:
     proj_root = home_dir / ".claude" / "projects"
     proj_root_str = str(proj_root)
+    if not os.path.lexists(proj_root_str):
+        return []
     if not os.path.isdir(proj_root_str):
+        _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
         return []
 
     candidates: List[Tuple[float, pathlib.Path]] = []
@@ -544,21 +831,140 @@ def _scan_claude_summaries(
                                 st = f_entry.stat()
                                 candidates.append((float(st.st_mtime), pathlib.Path(f_entry.path)))
                             except OSError:
+                                _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
                                 continue
                 except OSError:
+                    _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
                     continue
     except OSError:
+        _record_ext_diag_error(diagnostics, "claude_sessions_unreadable")
         return []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
+    if min_mtime_cutoff > 0.0 and not target_session_id and not keyword_filter and diagnostics is None:
+        candidates = [c for c in candidates if c[0] >= min_mtime_cutoff]
+    if not candidates:
+        return []
+
+    home_real_pref = os.path.realpath(str(pathlib.Path.home())).rstrip(os.sep) + os.sep
+    pre_reqs: List[Tuple[str, Tuple[str, int, int, int, int, int], str]] = []
+    pre_sigs: Dict[str, Tuple[str, int, int, int, int, int]] = {}
+    max_inspect = len(candidates) if (target_session_id or keyword_filter) else min(len(candidates), max(limit * 2, 80))
+    for _mt, jf in candidates[:max_inspect]:
+        key = str(jf)
+        stat_sig = _ext_readable_stat_sig(jf)
+        if stat_sig is None:
+            continue
+        pre_sigs[key] = stat_sig
+        if not stat_sig[0].startswith(home_real_pref):
+            continue
+        with _EXT_LOCK:
+            hit = _CLAUDE_FILE_CACHE.get(key)
+        if hit is None or len(hit) != 5 or hit[0] != stat_sig[3] or hit[1] != stat_sig[4] or hit[2] != stat_sig[5]:
+            pre_reqs.append((stat_sig[0], stat_sig, key))
+    if pre_reqs:
+        batch_hits = _ext_cache_get_many("ext_claude", [(dk, dsig) for dk, dsig, _ in pre_reqs], version="v2")
+        if batch_hits:
+            with _EXT_LOCK:
+                for dk, dsig, key in pre_reqs:
+                    dh = batch_hits.get(dk)
+                    if isinstance(dh, dict) and not dh.get("malformedLines"):
+                        if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
+                            _CLAUDE_FILE_CACHE.clear()
+                        _CLAUDE_FILE_CACHE[key] = (dsig[3], dsig[4], dsig[5], dh, False)
+
+    claude_batch_puts: List[Tuple[str, Any, Any]] = []
+    raw_off_ext = os.environ.get("AGENT_LENS_NO_NATIVE", "").strip().lower()
+    if not (raw_off_ext and raw_off_ext not in ("0", "false", "no")):
+        to_native_c: List[Tuple[pathlib.Path, Tuple[str, int, int, int, int, int], str]] = []
+        for _mt, jf in candidates[:max_inspect]:
+            key = str(jf)
+            ss_c = pre_sigs.get(key)
+            if ss_c is None:
+                continue
+            with _EXT_LOCK:
+                ch = _CLAUDE_FILE_CACHE.get(key)
+            if ch is None or len(ch) != 5 or ch[0] != ss_c[3] or ch[1] != ss_c[4] or ch[2] != ss_c[5]:
+                to_native_c.append((jf, ss_c, key))
+        if len(to_native_c) >= 2:
+            try:
+                from . import _native as _nat
+                fn_ext = getattr(_nat, "scan_external_heads_batch", None)
+                if callable(fn_ext):
+                    nat_entries = [{"id": key, "app": "claude", "path": str(jf)} for jf, _ss, key in to_native_c]
+                    nat_rows = fn_ext(nat_entries, home_dir=home_dir)
+                    if isinstance(nat_rows, list) and len(nat_rows) == len(to_native_c):
+                        for (jf, ss_c, key), nr in zip(to_native_c, nat_rows):
+                            if not isinstance(nr, dict) or nr.get("error") or nr.get("ioError") or nr.get("fallback"):
+                                continue
+                            mal_c = int(nr.get("malformedLines") or 0)
+                            if mal_c > 0:
+                                continue
+                            nst = nr.get("stat")
+                            if not isinstance(nst, (list, tuple)) or len(nst) < 5 or tuple(int(x) for x in nst[:5]) != ss_c[1:6]:
+                                continue
+                            cwd_c = str(nr.get("cwd") or "").strip()
+                            title_c = str(nr.get("title") or "").strip()
+                            last_ts_c = max(ss_c[3] / 1_000_000_000.0, float(nr.get("maxTs") or 0.0))
+                            first_p = ""
+                            turn_c = 0
+                            u_samples: List[str] = []
+                            s_chars = 0
+                            for raw_ut in nr.get("userTexts") or ():
+                                if isinstance(raw_ut, (list, tuple)):
+                                    ut_s = next(
+                                        (t for t in (str(x or "").strip() for x in raw_ut) if t and not _is_noise_user_text(t)),
+                                        "",
+                                    )
+                                else:
+                                    cand_u = str(raw_ut or "").strip()
+                                    ut_s = cand_u if (cand_u and not _is_noise_user_text(cand_u)) else ""
+                                if ut_s:
+                                    turn_c += 1
+                                    if not first_p:
+                                        first_p = ut_s
+                                    if s_chars < 4096:
+                                        snip = ut_s[:240].lower()
+                                        u_samples.append(snip)
+                                        s_chars += len(snip)
+                            eff_t = _clean_one_line(title_c or first_p, 76)
+                            if not eff_t and turn_c == 0:
+                                continue
+                            meta_c = {
+                                "sid": jf.stem,
+                                "path": str(jf),
+                                "cwd": cwd_c,
+                                "title": eff_t or f"Claude {jf.stem[:8]}",
+                                "mtime": last_ts_c,
+                                "turnCount": max(1, turn_c),
+                                "userCorpus": " ".join(u_samples),
+                            }
+                            with _EXT_LOCK:
+                                if len(_CLAUDE_FILE_CACHE) >= _MAX_CLAUDE_CACHE:
+                                    _CLAUDE_FILE_CACHE.clear()
+                                _CLAUDE_FILE_CACHE[key] = (ss_c[3], ss_c[4], ss_c[5], meta_c, False)
+                            if ss_c[0].startswith(home_real_pref):
+                                claude_batch_puts.append((ss_c[0], ss_c, meta_c))
+            except Exception as exc:
+                _LOG.debug("scan_external_heads_batch (claude) fallback: %s", exc)
+
     out: List[Tuple[float, SessionSummary]] = []
+    cwd_memo: Dict[str, Tuple[Optional[WorkspaceNode], str, str]] = {}
     inspected = 0
     for _mt, jf in candidates:
         is_target = bool(target_session_id and target_session_id.lower() in jf.stem.lower())
         if not is_target and not keyword_filter and inspected >= max(limit * 2, 80):
+            if diagnostics is not None:
+                diagnostics["truncated"] = True
             break
         inspected += 1
-        meta = _inspect_claude_jsonl_head(jf)
+        meta = _inspect_claude_jsonl_head(
+            jf,
+            diagnostics=diagnostics,
+            _batch_puts=claude_batch_puts,
+            _pre_stat_sig=pre_sigs.get(str(jf)),
+            _home_real_pref=home_real_pref,
+        )
         if meta is None:
             continue
         if keyword_filter and not is_target:
@@ -567,7 +973,12 @@ def _scan_claude_summaries(
             if kw_low not in hay:
                 continue
 
-        ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(meta["cwd"], workspaces, home_dir)
+        mcwd = meta["cwd"]
+        ws_hit = cwd_memo.get(mcwd)
+        if ws_hit is None:
+            ws_hit = _match_cwd_to_workspace(mcwd, workspaces, home_dir)
+            cwd_memo[mcwd] = ws_hit
+        ws_obj, ws_id, ws_lbl = ws_hit
         full_id = f"claude:{meta['sid']}"
         if source_paths is not None:
             source_paths[full_id] = jf
@@ -602,7 +1013,11 @@ def _scan_claude_summaries(
         }
         out.append((ut, summary))
         if len(out) >= limit and (not target_session_id or any(target_session_id.lower() in s[1]["id"].lower() for s in out)):
+            if diagnostics is not None and inspected < len(candidates):
+                diagnostics["truncated"] = True
             break
+    if claude_batch_puts:
+        _ext_cache_put_many("ext_claude", claude_batch_puts, version="v2")
     return out
 
 
@@ -615,27 +1030,45 @@ def _extract_pi_sid_from_filename(jf: pathlib.Path) -> str:
     return stem
 
 
-def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
+def _inspect_pi_jsonl_head(
+    jf: pathlib.Path,
+    *,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    _batch_puts: Optional[List[Tuple[str, Any, Any]]] = None,
+    _pre_stat_sig: Optional[Tuple[str, int, int, int, int, int]] = None,
+    _home_real_pref: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     key = str(jf)
-    stat_sig = file_stat_sig(jf)
+    stat_sig = _pre_stat_sig if _pre_stat_sig is not None else _ext_readable_stat_sig(jf)
     if stat_sig is None:
+        _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
         return None
-    mtime_ns, sz = stat_sig[3], stat_sig[4]
+    mtime_ns, sz, st_mode = stat_sig[3], stat_sig[4], stat_sig[5]
     mtime_sec = mtime_ns / 1_000_000_000.0
 
     with _EXT_LOCK:
         hit = _PI_FILE_CACHE.get(key)
-    if hit is not None and hit[0] == mtime_ns and hit[1] == sz:
-        return dict(hit[2]) if hit[2] is not None else None
+    if hit is not None and len(hit) == 5 and hit[0] == mtime_ns and hit[1] == sz and hit[2] == st_mode:
+        if hit[4]:
+            _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
+        if hit[3] is not None and not str(hit[3].get("cwd") or "").strip():
+            _record_ext_diag_error(diagnostics, "pi_workspace_unverified")
+        return dict(hit[3]) if hit[3] is not None else None
 
-    use_disk_cache = is_path_under_home(jf)
-    if use_disk_cache:
-        disk_hit = cache_get(pathlib.Path.home(), "ext_pi", "v1", stat_sig[0], stat_sig)
-        if isinstance(disk_hit, dict):
+    use_disk_cache = (
+        stat_sig[0].startswith(_home_real_pref)
+        if _home_real_pref is not None
+        else is_path_under_home(jf)
+    )
+    if use_disk_cache and _batch_puts is None:
+        disk_hit = cache_get(pathlib.Path.home(), "ext_pi", "v2", stat_sig[0], stat_sig)
+        if isinstance(disk_hit, dict) and not disk_hit.get("malformedLines"):
             with _EXT_LOCK:
                 if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
                     _PI_FILE_CACHE.clear()
-                _PI_FILE_CACHE[key] = (mtime_ns, sz, disk_hit)
+                _PI_FILE_CACHE[key] = (mtime_ns, sz, st_mode, disk_hit, False)
+            if not str(disk_hit.get("cwd") or "").strip():
+                _record_ext_diag_error(diagnostics, "pi_workspace_unverified")
             return dict(disk_hit)
 
     sid = _extract_pi_sid_from_filename(jf)
@@ -643,6 +1076,7 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     model = "Pi"
     first_prompt = ""
     turn_cnt = 0
+    malformed_lines = 0
     last_ts = mtime_sec
     user_samples: List[str] = []
     sample_chars = 0
@@ -650,21 +1084,27 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
     try:
         with jf.open("rb", buffering=256 * 1024) as fh:
             for raw_ln in fh:
-                if not raw_ln or raw_ln.isspace():
+                if not raw_ln or raw_ln[0] in (10, 13) or (raw_ln[0] in (32, 9) and not raw_ln.strip()):
                     continue
-                head = raw_ln[:320]
-                if (
-                    b'"session"' not in head
-                    and b'"model_change"' not in head
-                    and b'"user"' not in head
-                    and (len(raw_ln) <= 320 or b'"type":"' in head or b'"type": "' in head)
-                ):
-                    continue
+                if len(raw_ln) >= 24 and raw_ln[0] == 123 and raw_ln[1] == 34:
+                    tail_end = len(raw_ln)
+                    while tail_end > 0 and raw_ln[tail_end - 1] in (10, 13, 32, 9):
+                        tail_end -= 1
+                    if tail_end > 2 and raw_ln[tail_end - 1] == 125:
+                        head = raw_ln[:256]
+                        if (
+                            b'"type":"message"' in head
+                            and b'"role":"user"' not in head
+                            and (b'"role":"assistant"' in head or b'"role":"toolResult"' in head)
+                        ):
+                            continue
                 try:
                     obj = json.loads(raw_ln)
                 except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                    malformed_lines += 1
                     continue
                 if not isinstance(obj, dict):
+                    malformed_lines += 1
                     continue
                 ev_t = str(obj.get("type") or "")
                 if obj.get("timestamp"):
@@ -696,6 +1136,7 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
                             user_samples.append(snippet)
                             sample_chars += len(snippet)
     except OSError:
+        _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
         return None
 
     eff_title = _clean_one_line(first_prompt, 76)
@@ -714,12 +1155,22 @@ def _inspect_pi_jsonl_head(jf: pathlib.Path) -> Optional[Dict[str, Any]]:
             "userCorpus": " ".join(user_samples),
         }
 
-    with _EXT_LOCK:
-        if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
-            _PI_FILE_CACHE.clear()
-        _PI_FILE_CACHE[key] = (mtime_ns, sz, meta)
-    if meta is not None and use_disk_cache:
-        cache_put(pathlib.Path.home(), "ext_pi", "v1", stat_sig[0], stat_sig, meta)
+    had_malformed = malformed_lines > 0
+    if had_malformed:
+        _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
+    if meta is not None and not str(meta.get("cwd") or "").strip():
+        _record_ext_diag_error(diagnostics, "pi_workspace_unverified")
+
+    if meta is not None and not had_malformed:
+        with _EXT_LOCK:
+            if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
+                _PI_FILE_CACHE.clear()
+            _PI_FILE_CACHE[key] = (mtime_ns, sz, st_mode, meta, False)
+        if use_disk_cache:
+            if _batch_puts is not None:
+                _batch_puts.append((stat_sig[0], stat_sig, meta))
+            else:
+                cache_put(pathlib.Path.home(), "ext_pi", "v2", stat_sig[0], stat_sig, meta)
     return dict(meta) if meta is not None else None
 
 
@@ -731,10 +1182,15 @@ def _scan_pi_summaries(
     target_session_id: str = "",
     keyword_filter: str = "",
     source_paths: Optional[Dict[str, pathlib.Path]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    min_mtime_cutoff: float = 0.0,
 ) -> List[Tuple[float, SessionSummary]]:
     pi_root = home_dir / ".pi" / "agent" / "sessions"
     pi_root_str = str(pi_root)
+    if not os.path.lexists(pi_root_str):
+        return []
     if not os.path.isdir(pi_root_str):
+        _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
         return []
 
     candidates: List[Tuple[float, pathlib.Path]] = []
@@ -752,14 +1208,127 @@ def _scan_pi_summaries(
                                 st = f_entry.stat()
                                 candidates.append((float(st.st_mtime), pathlib.Path(f_entry.path)))
                             except OSError:
+                                _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
                                 continue
                 except OSError:
+                    _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
                     continue
     except OSError:
+        _record_ext_diag_error(diagnostics, "pi_sessions_unreadable")
         return []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
+    if min_mtime_cutoff > 0.0 and not target_session_id and not keyword_filter and diagnostics is None:
+        candidates = [c for c in candidates if c[0] >= min_mtime_cutoff]
+    if not candidates:
+        return []
+
+    home_real_pref = os.path.realpath(str(pathlib.Path.home())).rstrip(os.sep) + os.sep
+    pre_reqs: List[Tuple[str, Tuple[str, int, int, int, int, int], str]] = []
+    pre_sigs: Dict[str, Tuple[str, int, int, int, int, int]] = {}
+    max_inspect = len(candidates) if (target_session_id or keyword_filter) else min(len(candidates), max(limit * 2, 80))
+    for _mt, jf in candidates[:max_inspect]:
+        key = str(jf)
+        stat_sig = _ext_readable_stat_sig(jf)
+        if stat_sig is None:
+            continue
+        pre_sigs[key] = stat_sig
+        if not stat_sig[0].startswith(home_real_pref):
+            continue
+        with _EXT_LOCK:
+            hit = _PI_FILE_CACHE.get(key)
+        if hit is None or len(hit) != 5 or hit[0] != stat_sig[3] or hit[1] != stat_sig[4] or hit[2] != stat_sig[5]:
+            pre_reqs.append((stat_sig[0], stat_sig, key))
+    if pre_reqs:
+        batch_hits = _ext_cache_get_many("ext_pi", [(dk, dsig) for dk, dsig, _ in pre_reqs], version="v2")
+        if batch_hits:
+            with _EXT_LOCK:
+                for dk, dsig, key in pre_reqs:
+                    dh = batch_hits.get(dk)
+                    if isinstance(dh, dict) and not dh.get("malformedLines"):
+                        if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
+                            _PI_FILE_CACHE.clear()
+                        _PI_FILE_CACHE[key] = (dsig[3], dsig[4], dsig[5], dh, False)
+
+    pi_batch_puts: List[Tuple[str, Any, Any]] = []
+    raw_off_pi = os.environ.get("AGENT_LENS_NO_NATIVE", "").strip().lower()
+    if not (raw_off_pi and raw_off_pi not in ("0", "false", "no")):
+        to_native_p: List[Tuple[pathlib.Path, Tuple[str, int, int, int, int, int], str]] = []
+        for _mt, jf in candidates[:max_inspect]:
+            key = str(jf)
+            ss_p = pre_sigs.get(key)
+            if ss_p is None:
+                continue
+            with _EXT_LOCK:
+                ph = _PI_FILE_CACHE.get(key)
+            if ph is None or len(ph) != 5 or ph[0] != ss_p[3] or ph[1] != ss_p[4] or ph[2] != ss_p[5]:
+                to_native_p.append((jf, ss_p, key))
+        if len(to_native_p) >= 2:
+            try:
+                from . import _native as _nat
+                fn_ext = getattr(_nat, "scan_external_heads_batch", None)
+                if callable(fn_ext):
+                    nat_entries = [{"id": key, "app": "pi", "path": str(jf)} for jf, _ss, key in to_native_p]
+                    nat_rows = fn_ext(nat_entries, home_dir=home_dir)
+                    if isinstance(nat_rows, list) and len(nat_rows) == len(to_native_p):
+                        for (jf, ss_p, key), nr in zip(to_native_p, nat_rows):
+                            if not isinstance(nr, dict) or nr.get("error") or nr.get("ioError") or nr.get("fallback"):
+                                continue
+                            mal_p = int(nr.get("malformedLines") or 0)
+                            if mal_p > 0:
+                                continue
+                            nst = nr.get("stat")
+                            if not isinstance(nst, (list, tuple)) or len(nst) < 5 or tuple(int(x) for x in nst[:5]) != ss_p[1:6]:
+                                continue
+                            sid_p = str(nr.get("sid") or "").strip() or _extract_pi_sid_from_filename(jf)
+                            cwd_p = str(nr.get("cwd") or "").strip()
+                            mdl_p = str(nr.get("model") or "").strip() or "Pi"
+                            last_ts_p = max(ss_p[3] / 1_000_000_000.0, float(nr.get("maxTs") or 0.0))
+                            first_p = ""
+                            turn_p = 0
+                            u_samples: List[str] = []
+                            s_chars = 0
+                            for raw_ut in nr.get("userTexts") or ():
+                                if isinstance(raw_ut, (list, tuple)):
+                                    ut_s = next(
+                                        (t for t in (str(x or "").strip() for x in raw_ut) if t and not _is_noise_user_text(t)),
+                                        "",
+                                    )
+                                else:
+                                    cand_u = str(raw_ut or "").strip()
+                                    ut_s = cand_u if (cand_u and not _is_noise_user_text(cand_u)) else ""
+                                if ut_s:
+                                    turn_p += 1
+                                    if not first_p:
+                                        first_p = ut_s
+                                    if s_chars < 4096:
+                                        snip = ut_s[:240].lower()
+                                        u_samples.append(snip)
+                                        s_chars += len(snip)
+                            eff_t = _clean_one_line(first_p, 76)
+                            if not eff_t and turn_p == 0:
+                                continue
+                            meta_p = {
+                                "sid": sid_p,
+                                "path": str(jf),
+                                "cwd": cwd_p,
+                                "model": mdl_p,
+                                "title": eff_t or f"Pi {sid_p[:8]}",
+                                "mtime": last_ts_p,
+                                "turnCount": max(1, turn_p),
+                                "userCorpus": " ".join(u_samples),
+                            }
+                            with _EXT_LOCK:
+                                if len(_PI_FILE_CACHE) >= _MAX_PI_CACHE:
+                                    _PI_FILE_CACHE.clear()
+                                _PI_FILE_CACHE[key] = (ss_p[3], ss_p[4], ss_p[5], meta_p, False)
+                            if ss_p[0].startswith(home_real_pref):
+                                pi_batch_puts.append((ss_p[0], ss_p, meta_p))
+            except Exception as exc:
+                _LOG.debug("scan_external_heads_batch (pi) fallback: %s", exc)
+
     out: List[Tuple[float, SessionSummary]] = []
+    cwd_memo: Dict[str, Tuple[Optional[WorkspaceNode], str, str]] = {}
     inspected = 0
     for _mt, jf in candidates:
         file_sid = _extract_pi_sid_from_filename(jf)
@@ -768,9 +1337,17 @@ def _scan_pi_summaries(
             and (target_session_id.lower() in file_sid.lower() or target_session_id.lower() in jf.stem.lower())
         )
         if not is_target and not keyword_filter and inspected >= max(limit * 2, 80):
+            if diagnostics is not None:
+                diagnostics["truncated"] = True
             break
         inspected += 1
-        meta = _inspect_pi_jsonl_head(jf)
+        meta = _inspect_pi_jsonl_head(
+            jf,
+            diagnostics=diagnostics,
+            _batch_puts=pi_batch_puts,
+            _pre_stat_sig=pre_sigs.get(str(jf)),
+            _home_real_pref=home_real_pref,
+        )
         if meta is None:
             continue
         if target_session_id and target_session_id.lower() in str(meta["sid"]).lower():
@@ -782,7 +1359,12 @@ def _scan_pi_summaries(
             if kw_low not in hay:
                 continue
 
-        ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(meta["cwd"], workspaces, home_dir)
+        mcwd = meta["cwd"]
+        ws_hit = cwd_memo.get(mcwd)
+        if ws_hit is None:
+            ws_hit = _match_cwd_to_workspace(mcwd, workspaces, home_dir)
+            cwd_memo[mcwd] = ws_hit
+        ws_obj, ws_id, ws_lbl = ws_hit
         full_id = f"pi:{meta['sid']}"
         if source_paths is not None:
             source_paths[full_id] = jf
@@ -819,7 +1401,11 @@ def _scan_pi_summaries(
         if len(out) >= limit and (
             not target_session_id or any(target_session_id.lower() in s[1]["id"].lower() for s in out)
         ):
+            if diagnostics is not None and inspected < len(candidates):
+                diagnostics["truncated"] = True
             break
+    if pi_batch_puts:
+        _ext_cache_put_many("ext_pi", pi_batch_puts, version="v2")
     return out
 
 
@@ -831,12 +1417,15 @@ def scan_external_session_summaries(
     session_filter: Optional[str] = None,
     keyword_filter: str = "",
     activity: bool = False,
+    diagnostics: Optional[Dict[str, Any]] = None,
+    _out_paths: Optional[Dict[str, pathlib.Path]] = None,
 ) -> List[SessionSummary]:
-    paths = {} if activity else None
+    paths: Optional[Dict[str, pathlib.Path]] = _out_paths if _out_paths is not None else ({} if activity else None)
     prov, clean_target = _normalize_external_query_id(session_filter or "")
     codex_items: List[Tuple[float, SessionSummary]] = []
     claude_items: List[Tuple[float, SessionSummary]] = []
     pi_items: List[Tuple[float, SessionSummary]] = []
+    cap = max(limit, 20)
 
     if prov in ("", "codex"):
         codex_items = _scan_codex_summaries(
@@ -846,7 +1435,13 @@ def scan_external_session_summaries(
             target_thread_id=clean_target if prov in ("", "codex") else "",
             keyword_filter=keyword_filter,
             source_paths=paths,
+            diagnostics=diagnostics,
         )
+
+    # Never prune Claude/Pi by file mtime alone: a file touched earlier can contain
+    # a newer internal JSON timestamp than recent Codex threads.
+    min_mtime_cutoff = 0.0
+
     if prov in ("", "claude"):
         claude_items = _scan_claude_summaries(
             home_dir,
@@ -855,6 +1450,8 @@ def scan_external_session_summaries(
             target_session_id=clean_target if prov in ("", "claude") else "",
             keyword_filter=keyword_filter,
             source_paths=paths,
+            diagnostics=diagnostics,
+            min_mtime_cutoff=min_mtime_cutoff,
         )
     if prov in ("", "pi"):
         pi_items = _scan_pi_summaries(
@@ -864,11 +1461,14 @@ def scan_external_session_summaries(
             target_session_id=clean_target if prov in ("", "pi") else "",
             keyword_filter=keyword_filter,
             source_paths=paths,
+            diagnostics=diagnostics,
+            min_mtime_cutoff=min_mtime_cutoff,
         )
 
     combined = [*codex_items, *claude_items, *pi_items]
     combined.sort(key=lambda x: x[0], reverse=True)
-    cap = max(limit, 20)
+    if diagnostics is not None and len(combined) > cap:
+        diagnostics["truncated"] = True
     top = [s for _, s in combined[:cap]]
     if clean_target:
         t_low = clean_target.lower()
@@ -877,11 +1477,21 @@ def scan_external_session_summaries(
             if s["id"] not in top_ids and t_low in s["id"].lower():
                 top.append(s)
                 top_ids.add(s["id"])
-    if paths:
+    if activity and paths:
+        from .activity import batch_recent_traces
+        home_resolved = home_dir.resolve()
+        valid_paths = []
+        id_to_path: Dict[str, pathlib.Path] = {}
         for summary in top:
             path = paths.get(summary["id"])
-            if path and path.resolve().is_relative_to(home_dir.resolve()):
-                summary.update(signals(recent_trace(path)))
+            if path and path.resolve().is_relative_to(home_resolved):
+                id_to_path[summary["id"]] = path
+                valid_paths.append(path)
+        traces = batch_recent_traces(valid_paths)
+        for summary in top:
+            p = id_to_path.get(summary["id"])
+            if p is not None:
+                summary.update(signals(traces.get(p)))
     return top
 
 

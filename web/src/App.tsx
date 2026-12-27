@@ -1,38 +1,34 @@
 import {
-  lazy,
-  Suspense,
+  startTransition,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type FocusEvent,
   type PointerEvent,
 } from "react";
-import { prefetchManageInventory, prefetchSnapshot } from "./api/client";
-import { prefetchMatters } from "./api/mattersClient";
-import { Overview } from "./components/Overview";
+import {
+  advanceNavToken,
+  clearBootFetches,
+  clearCommitStaging,
+  hasUrlMockStateParam,
+  raceShort,
+  startNavHandoffFetch,
+} from "./api/bootFetch";
 import { BountyTopBar, type TopNavRoute } from "./components/BountyTopBar";
 import type { ManageIntent, TpTheme } from "./types/lens";
 import { t, normalizeLocale, setLocale, useLocale, type Locale } from "./i18n/locale";
-
-const MattersView = lazy(() =>
-  import("./components/MattersView").then((module) => ({ default: module.MattersView })),
-);
-const ReplayView = lazy(() =>
-  import("./components/ReplayView").then((module) => ({ default: module.ReplayView })),
-);
-const IntakeView = lazy(() =>
-  import("./components/intake/IntakeView").then((module) => ({ default: module.IntakeView })),
-);
-const ConversationArchive = lazy(() =>
-  import("./components/ConversationArchive").then((module) => ({ default: module.ConversationArchive })),
-);
-const ManageView = lazy(() =>
-  import("./components/ManageView").then((module) => ({ default: module.ManageView })),
-);
-const GuideView = lazy(() =>
-  import("./components/GuideView").then((module) => ({ default: module.GuideView })),
-);
+import {
+  areRouteChunksLoaded,
+  cancelPendingPostSettlePreload,
+  preloadRoute,
+  resolveRoute,
+  resolveRouteChunkKeys,
+  useRouteChunkState,
+  type RouteChunkKey,
+} from "./routeRegistry";
 
 export { setLocale, useLocale };
 export type { Locale };
@@ -57,15 +53,6 @@ const readLocationState = (): LocationState =>
     ? { pathname: "/", search: "" }
     : { pathname: window.location.pathname || "/", search: window.location.search || "" };
 
-const resolveRoute = (p: string): TopNavRoute => {
-  const c = p.replace(/\/+$/, "") || "/";
-  if (c === "/matters" || c.startsWith("/matters/")) return "matters";
-  if (c === "/sessions" || c.startsWith("/sessions/")) return "sessions";
-  if (c === "/manage" || c.startsWith("/manage/")) return "manage";
-  if (c === "/guide" || c.startsWith("/guide/")) return "guide";
-  return "overview";
-};
-
 function readInitialTheme(): TpTheme {
   if (typeof window === "undefined") return "paper";
   try {
@@ -83,6 +70,7 @@ function buildRouteUrl(
   route: TopNavRoute,
   opts: {
     mockState: string | null;
+    rawMockState?: string | null;
     lang?: string | null;
     sessionId?: string | null;
     diagnose?: boolean;
@@ -110,26 +98,14 @@ function buildRouteUrl(
     add("view", opts.matterView);
     add("matter", opts.matterCode);
   }
-  add("mockState", opts.mockState);
+  if (opts.rawMockState !== undefined && opts.rawMockState !== null) {
+    params.set("mockState", opts.rawMockState);
+  } else {
+    add("mockState", opts.mockState);
+  }
   add("lang", opts.lang);
   const qs = params.toString();
   return qs ? `${ROUTE_PATHS[route]}?${qs}` : ROUTE_PATHS[route];
-}
-
-function scheduleIdleTask(fn: () => void, timeoutMs = 400): () => void {
-  if (typeof window === "undefined") return () => undefined;
-  const win = window as Window & {
-    requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number;
-    cancelIdleCallback?: (id: number) => void;
-  };
-  if (typeof win.requestIdleCallback === "function") {
-    const id = win.requestIdleCallback(fn, { timeout: timeoutMs });
-    return () => {
-      win.cancelIdleCallback?.(id);
-    };
-  }
-  const timer = window.setTimeout(fn, 0);
-  return () => window.clearTimeout(timer);
 }
 
 const readTrimParam = (search: string, key: string): string | null => {
@@ -137,34 +113,81 @@ const readTrimParam = (search: string, key: string): string | null => {
   return v || null;
 };
 
-const parseTurnParam = (search: string): number | null => {
-  const raw = readTrimParam(search, "turn");
-  if (!raw || !/^\d+$/.test(raw)) return null;
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : null;
-};
-
 export function App() {
   const locale = useLocale();
   const [theme, setTheme] = useState<TpTheme>(readInitialTheme);
   const [loc, setLoc] = useState<LocationState>(readLocationState);
+  const [tabRoute, setTabRoute] = useState<TopNavRoute>(() => resolveRoute(readLocationState().pathname));
   const [manageIntent, setManageIntent] = useState<ManageIntent | null>(null);
   const [sessionsRefreshTick, setSessionsRefreshTick] = useState(0);
+  const navSeqRef = useRef(0);
+  const pendingCommitTokenRef = useRef(0);
+
+  // Flush staged handoffs synchronously right AFTER the newly mounted child route
+  // has committed (and its useState + useLayoutEffect have consumed them) — 0 ms
+  // post-mount retention AND 0 duplicate SPA API fetches!
+  useLayoutEffect(() => {
+    const tok = pendingCommitTokenRef.current;
+    if (tok) {
+      pendingCommitTokenRef.current = 0;
+      clearCommitStaging(tok);
+    }
+  }, [loc]);
 
   const activeRoute = useMemo(() => resolveRoute(loc.pathname), [loc.pathname]);
   useEffect(() => {
-    document.title = "Backread · " + t(`common.nav.${activeRoute}`, undefined, locale);
-  }, [activeRoute, locale]);
-  const { mockState, langParam, sessionFilter, turnFilter, matterFilter } = useMemo(
-    () => ({
-      mockState: readTrimParam(loc.search, "mockState"),
-      langParam: normalizeLocale(readTrimParam(loc.search, "lang")) === "zh-CN" ? "zh-CN" : null,
-      sessionFilter: readTrimParam(loc.search, "session"),
-      turnFilter: parseTurnParam(loc.search),
-      matterFilter: readTrimParam(loc.search, "matter"),
-    }),
-    [loc.search],
-  );
+    setTabRoute(activeRoute);
+  }, [activeRoute]);
+
+  useEffect(() => {
+    document.title = "Backread · " + t(`common.nav.${tabRoute}`, undefined, locale);
+  }, [tabRoute, locale]);
+
+  const {
+    mockState,
+    rawMockState,
+    langParam,
+    sessionFilter,
+    turnFilter,
+    matterFilter,
+    isReplay,
+    isIntake,
+  } = useMemo(() => {
+    const params = new URLSearchParams(loc.search);
+    const hasMs = params.has("mockState");
+    const rawMs = hasMs ? (params.get("mockState") ?? "") : null;
+    const ms = rawMs?.trim() || null;
+    const rawLang = params.get("lang")?.trim() || null;
+    const normLang = normalizeLocale(rawLang);
+    const rawTurn = params.get("turn")?.trim() || null;
+    const parsedTurn =
+      rawTurn && /^\d+$/.test(rawTurn) && Number(rawTurn) > 0 ? Number(rawTurn) : null;
+    return {
+      mockState: ms,
+      rawMockState: rawMs,
+      langParam: normLang ?? rawLang,
+      sessionFilter: params.get("session")?.trim() || null,
+      turnFilter: parsedTurn,
+      matterFilter: params.get("matter")?.trim() || null,
+      isReplay: params.has("replay") && !ms,
+      isIntake: params.get("view")?.trim() === "intake",
+    };
+  }, [loc.search]);
+
+  const activeChunkKey: RouteChunkKey = useMemo(() => {
+    if (activeRoute === "matters") {
+      if (isReplay) return "replay";
+      if (isIntake) return "intake";
+      return "matters";
+    }
+    return activeRoute;
+  }, [activeRoute, isReplay, isIntake]);
+
+  const {
+    Component: ActiveViewComponent,
+    error: activeChunkError,
+    retry: retryActiveChunk,
+  } = useRouteChunkState(activeChunkKey);
 
   useEffect(() => {
     const isDark = theme === "dark-film";
@@ -181,8 +204,19 @@ export function App() {
 
   useEffect(() => {
     const onPop = () => {
+      navSeqRef.current += 1;
+      const popSeq = navSeqRef.current;
+      advanceNavToken();
+      clearBootFetches();
+      cancelPendingPostSettlePreload();
       const nextLoc = readLocationState();
-      setLoc(nextLoc);
+      const nextRoute = resolveRoute(nextLoc.pathname);
+      setTabRoute(nextRoute);
+      void preloadRoute(nextRoute, nextLoc.search);
+      startTransition(() => {
+        if (popSeq !== navSeqRef.current) return;
+        setLoc(nextLoc);
+      });
       const popLang = normalizeLocale(readTrimParam(nextLoc.search, "lang"));
       if (popLang) setLocale(popLang);
     };
@@ -197,23 +231,10 @@ export function App() {
 
   const prefetchRouteData = useCallback(
     (route: TopNavRoute) => {
-      if (route === "matters") {
-        void prefetchMatters(mockState, true);
-      } else if (route === "sessions" && mockState) {
-        void prefetchSnapshot({ includeSystem: true, mockState });
-      } else if (route === "manage") {
-        void prefetchManageInventory();
-      }
+      void preloadRoute(route, mockState ? `?mockState=${encodeURIComponent(mockState)}` : "");
     },
     [mockState],
   );
-
-  useEffect(() => {
-    return scheduleIdleTask(() => {
-      if (activeRoute !== "matters" && activeRoute !== "overview") void prefetchMatters(mockState, true);
-      if (mockState && activeRoute !== "sessions") void prefetchSnapshot({ includeSystem: true, mockState });
-    });
-  }, [activeRoute, mockState]);
 
   const prefetchTarget = useCallback(
     (target: EventTarget | null) => {
@@ -236,7 +257,10 @@ export function App() {
 
   const sourceRef = readTrimParam(loc.search, "ref");
   const revision = readTrimParam(loc.search, "revision");
-  const reading = sourceRef || revision ? { ref: sourceRef ?? "", revision: revision ?? "" } : undefined;
+  const reading = useMemo(
+    () => (sourceRef || revision ? { ref: sourceRef ?? "", revision: revision ?? "" } : undefined),
+    [sourceRef, revision],
+  );
 
   const navigate = useCallback(
     (
@@ -251,8 +275,19 @@ export function App() {
         matterView?: "intake" | null;
       },
     ) => {
-      const nextUrl = buildRouteUrl(route, { mockState, lang: langParam, ...opts });
-      if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      const nextUrl = buildRouteUrl(route, { mockState, rawMockState, lang: langParam, ...opts });
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      // Re-clicking the already-active URL/route must not trigger unconsumed handoff fetches
+      if (
+        (nextUrl === currentUrl && route === tabRoute) ||
+        (!opts && route === activeRoute && route === tabRoute && (route === "manage" || route === "guide"))
+      ) {
+        return;
+      }
+      clearBootFetches();
+      cancelPendingPostSettlePreload();
+      const navToken = advanceNavToken();
+      if (nextUrl !== currentUrl) {
         if (opts?.reading && window.history.state?.fromReading && window.location.pathname === "/sessions") {
           window.history.replaceState(window.history.state, "", nextUrl);
         } else {
@@ -263,10 +298,125 @@ export function App() {
           );
         }
       }
-      setLoc(readLocationState());
+      const nextLoc = readLocationState();
+      const seq = ++navSeqRef.current;
+      const chunkKeys = resolveRouteChunkKeys(nextLoc.pathname, nextLoc.search);
+      const chunksReady = areRouteChunksLoaded(chunkKeys);
+
+      // Kick strictly nav-bound in-flight fetches in parallel with any chunk loading
+      let dataPromise: Promise<unknown> | null = null;
+      if (!mockState && !hasUrlMockStateParam(nextLoc.search)) {
+        if (route === "overview") {
+          dataPromise = Promise.all([
+            startNavHandoffFetch("/api/recent-work?view=reading", navToken),
+            startNavHandoffFetch("/api/checkup", navToken),
+          ]);
+        } else if (route === "matters" && !opts?.matterView) {
+          void startNavHandoffFetch("/api/matters/playbooks", navToken);
+          dataPromise = startNavHandoffFetch("/api/matters", navToken);
+        } else if (route === "sessions" && !opts?.diagnose && !opts?.reading) {
+          void startNavHandoffFetch("/api/matters", navToken);
+          void startNavHandoffFetch("/api/replay/links", navToken);
+          dataPromise = startNavHandoffFetch("/api/conversations?q=&app=&system=0&offset=0", navToken);
+        } else if (route === "manage") {
+          void startNavHandoffFetch("/api/manage/usage-telemetry", navToken);
+          dataPromise = Promise.all([
+            startNavHandoffFetch("/api/manage/inventory?usage=0", navToken),
+            startNavHandoffFetch("/api/observer/status", navToken),
+            startNavHandoffFetch("/api/bridge/capabilities", navToken),
+            startNavHandoffFetch("/api/checkup", navToken),
+          ]);
+        }
+      }
+
+      // Guardrail 5: update active tab & aria-current IMMEDIATELY before view swap
+      setTabRoute(route);
+
+      if (chunksReady && !dataPromise) {
+        pendingCommitTokenRef.current = navToken;
+        startTransition(() => {
+          if (seq !== navSeqRef.current) return;
+          setLoc(nextLoc);
+        });
+        return;
+      }
+
+      const chunkPromise = chunksReady
+        ? Promise.resolve()
+        : preloadRoute(route, nextLoc.search);
+      const waitTarget = dataPromise ? Promise.all([chunkPromise, dataPromise]) : chunkPromise;
+
+      void raceShort(waitTarget, 45).then(() => {
+        if (seq !== navSeqRef.current) return;
+        pendingCommitTokenRef.current = navToken;
+        if (areRouteChunksLoaded(chunkKeys)) {
+          setLoc(nextLoc);
+        } else {
+          startTransition(() => {
+            if (seq !== navSeqRef.current) return;
+            setLoc(nextLoc);
+          });
+        }
+      });
     },
-    [mockState, langParam],
+    [mockState, rawMockState, langParam, activeRoute, tabRoute],
   );
+
+  const handleOverviewMatter = useCallback(
+    (matterCode?: string) => navigate("matters", { matterCode }),
+    [navigate],
+  );
+  const handleOverviewSession = useCallback(
+    (
+      sessionId?: string,
+      diagnose?: boolean,
+      event?: string,
+      turn?: number,
+      citation?: { ref: string; revision: string },
+    ) => navigate("sessions", { sessionId, diagnose, event, turn, reading: citation }),
+    [navigate],
+  );
+  const handleOverviewCheckup = useCallback(() => {
+    setManageIntent({ tab: "health" });
+    navigate("manage");
+  }, [navigate]);
+  const handleExitToMatters = useCallback(() => navigate("matters"), [navigate]);
+  const handleSelectMatter = useCallback(
+    (matterCode: string) => navigate("matters", { matterCode }),
+    [navigate],
+  );
+  const handleOpenIntake = useCallback(
+    () => navigate("matters", { matterView: "intake" }),
+    [navigate],
+  );
+  const handleJumpToSessionTurn = useCallback(
+    (sessionId: string, turnIndex?: number | null) =>
+      navigate("sessions", { sessionId, turn: turnIndex ?? null }),
+    [navigate],
+  );
+  const handleClearSessionFilter = useCallback(() => navigate("sessions"), [navigate]);
+  const handleBackToReading = useCallback(() => {
+    if (window.history.state?.fromReading) window.history.back();
+    else navigate("overview");
+  }, [navigate]);
+  const handleChooseTurn = useCallback(
+    (sessionId: string, turn: number) => navigate("sessions", { sessionId, turn, reading }),
+    [navigate, reading],
+  );
+  const handleJumpToManage = useCallback(
+    (intent: ManageIntent) => {
+      setManageIntent(intent);
+      navigate("manage");
+    },
+    [navigate],
+  );
+  const handleJumpToMatter = useCallback(
+    (code?: string | null) => navigate("matters", { matterCode: code ?? null }),
+    [navigate],
+  );
+  const handleConsumeManageIntent = useCallback(() => setManageIntent(null), []);
+  const handleManageMutated = useCallback(() => setSessionsRefreshTick((n) => n + 1), []);
+  const handleBackToCockpit = useCallback(() => navigate("overview"), [navigate]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -291,15 +441,28 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate]);
 
+  const loadingFallback = activeChunkError ? (
+    <div className="state-panel" role="alert">
+      <p>{locale === "zh-CN" ? "视图加载失败，请重试。" : "Could not load this view. Please retry."}</p>
+      <button type="button" className="mt-btn" onClick={retryActiveChunk}>
+        {t("common.action.retry", undefined, locale)}
+      </button>
+    </div>
+  ) : (
+    <div className="state-panel" role="status">
+      {t("common.status.loading", undefined, locale)}
+    </div>
+  );
+
   return (
     <div
       className="al-shell"
-      data-route={activeRoute}
+      data-route={tabRoute}
       onPointerOver={(e: PointerEvent<HTMLDivElement>) => prefetchTarget(e.target)}
       onFocus={(e: FocusEvent<HTMLDivElement>) => prefetchTarget(e.target)}
     >
       <BountyTopBar
-        activeRoute={activeRoute}
+        activeRoute={tabRoute}
         onNavigate={(r) => navigate(r)}
         theme={theme}
         onChangeTheme={setTheme}
@@ -307,78 +470,60 @@ export function App() {
         onChangeLocale={handleChangeLocale}
       />
       <main className="al-stage">
-        <Suspense
-          fallback={
-            <div className="state-panel" role="status">
-              {t("common.status.loading")}
-            </div>
-          }
-        >
-          {activeRoute === "overview" && (
-            <section className="bh-shell">
-              <div className="bh-stage">
-                <Overview
-                  mockState={mockState}
-                  onMatter={(matterCode) => navigate("matters", { matterCode })}
-                  onSession={(sessionId, diagnose, event, turn, citation) =>
-                    navigate("sessions", { sessionId, diagnose, event, turn, reading: citation })
-                  }
-                />
-              </div>
-            </section>
-          )}
-          {activeRoute === "matters" &&
-            (new URLSearchParams(loc.search).has("replay") && !mockState ? (
-              <ReplayView onExit={() => navigate("matters")} />
-            ) : new URLSearchParams(loc.search).get("view") === "intake" ? (
-              <IntakeView mockState={mockState} onExitToMatters={() => navigate("matters")} />
-            ) : (
-              <MattersView
+        {!ActiveViewComponent ? (
+          loadingFallback
+        ) : activeChunkKey === "overview" ? (
+          <section className="bh-shell">
+            <div className="bh-stage">
+              <ActiveViewComponent
                 mockState={mockState}
-                initialMatterCode={matterFilter}
-                onClearInitialMatter={() => navigate("matters")}
-                onSelectMatter={(matterCode) => navigate("matters", { matterCode })}
-                onOpenIntake={() => navigate("matters", { matterView: "intake" })}
-                onJumpToSessionTurn={(sessionId, turnIndex) =>
-                  navigate("sessions", { sessionId, turn: turnIndex ?? null })
-                }
+                onMatter={handleOverviewMatter}
+                onSession={handleOverviewSession}
+                onOpenCheckup={handleOverviewCheckup}
               />
-            ))}
-          {activeRoute === "sessions" && (
-            <ConversationArchive
-              eventFocus={readTrimParam(loc.search, "event")}
-              diagnose={readTrimParam(loc.search, "diagnose") === "1"}
-              mockState={mockState}
-              sessionFilter={sessionFilter}
-              turnFilter={turnFilter}
-              refreshTick={sessionsRefreshTick}
-              onClearFilter={() => navigate("sessions")}
-              reading={reading}
-              onBackToReading={() => {
-                if (window.history.state?.fromReading) window.history.back();
-                else navigate("overview");
-              }}
-              onChooseTurn={(sessionId, turn) => navigate("sessions", { sessionId, turn, reading })}
-              onJumpToManage={(intent) => {
-                setManageIntent(intent);
-                navigate("manage");
-              }}
-              onJumpToMatter={(code) => navigate("matters", { matterCode: code ?? null })}
-            />
-          )}
-          {activeRoute === "manage" && (
-            <ManageView
-              active={true}
-              escapeSuppressed={false}
-              refreshTick={0}
-              intent={manageIntent}
-              onConsumeIntent={() => setManageIntent(null)}
-              onMutated={() => setSessionsRefreshTick((n) => n + 1)}
-              onBackToCockpit={() => navigate("overview")}
-            />
-          )}
-          {activeRoute === "guide" && <GuideView onNavigate={(r) => navigate(r)} />}
-        </Suspense>
+            </div>
+          </section>
+        ) : activeChunkKey === "replay" ? (
+          <ActiveViewComponent onExit={handleExitToMatters} />
+        ) : activeChunkKey === "intake" ? (
+          <ActiveViewComponent mockState={mockState} onExitToMatters={handleExitToMatters} />
+        ) : activeChunkKey === "matters" ? (
+          <ActiveViewComponent
+            mockState={mockState}
+            initialMatterCode={matterFilter}
+            onClearInitialMatter={handleExitToMatters}
+            onSelectMatter={handleSelectMatter}
+            onOpenIntake={handleOpenIntake}
+            onJumpToSessionTurn={handleJumpToSessionTurn}
+          />
+        ) : activeChunkKey === "sessions" ? (
+          <ActiveViewComponent
+            eventFocus={readTrimParam(loc.search, "event")}
+            diagnose={readTrimParam(loc.search, "diagnose") === "1"}
+            mockState={mockState}
+            sessionFilter={sessionFilter}
+            turnFilter={turnFilter}
+            refreshTick={sessionsRefreshTick}
+            onClearFilter={handleClearSessionFilter}
+            reading={reading}
+            onBackToReading={handleBackToReading}
+            onChooseTurn={handleChooseTurn}
+            onJumpToManage={handleJumpToManage}
+            onJumpToMatter={handleJumpToMatter}
+          />
+        ) : activeChunkKey === "manage" ? (
+          <ActiveViewComponent
+            active={true}
+            escapeSuppressed={false}
+            refreshTick={0}
+            intent={manageIntent}
+            onConsumeIntent={handleConsumeManageIntent}
+            onMutated={handleManageMutated}
+            onBackToCockpit={handleBackToCockpit}
+          />
+        ) : activeChunkKey === "guide" ? (
+          <ActiveViewComponent onNavigate={navigate} />
+        ) : null}
       </main>
     </div>
   );

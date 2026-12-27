@@ -69,6 +69,7 @@ export function DateRangePicker({
   }, [open]);
 
   const monthGrid = useMemo(() => {
+    if (!open) return [];
     const first = new Date(viewYear, viewMonth, 1);
     const startWeekday = first.getDay();
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
@@ -78,7 +79,7 @@ export function DateRangePicker({
       cells.push({ iso: isoFromDate(new Date(viewYear, viewMonth, d)), day: d });
     }
     return cells;
-  }, [viewYear, viewMonth]);
+  }, [open, viewYear, viewMonth]);
 
   const shiftMonth = (delta: number) => {
     const next = new Date(viewYear, viewMonth + delta, 1);

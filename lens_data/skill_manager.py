@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import concurrent.futures
 import copy
 import datetime as dt
+import functools
 import hashlib
 import io
 import json
@@ -26,7 +28,23 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from .agents_registry import detect_agent_capabilities
-from .config_scanner import direct_config_path, hook_entries, hook_files, discover_projects, iter_skills_from_manifest, scan_configured_hooks
+from .config_scanner import (
+    batch_stat_map,
+    batch_stat_sigs,
+    batch_stats_match,
+    direct_config_path,
+    discover_projects,
+    hook_entries,
+    hook_files,
+    invalidate_config_scanner_cache,
+    iter_skills_from_manifest,
+    iter_workspace_skill_subdirs,
+    parse_cache_get_many_compat,
+    parse_cache_put_many_compat,
+    prune_redundant_missing_watched,
+    read_text_stat_cached,
+    scan_configured_hooks,
+)
 from .origin import load_official_plugins_index, resolve_rule_origin, resolve_skill_origin
 from .schema import (
     AuditFinding,
@@ -43,6 +61,7 @@ from .schema import (
 from .settings import SUBDIR_SKIP_NAMES as _SUBDIR_SKIP_NAMES, LensSettings, display_home_path, load_settings
 
 _LOG = logging.getLogger(__name__)
+_ORIG_DETECT_AGENT_CAPS = detect_agent_capabilities
 
 MAX_GITHUB_DEPTH, MAX_SKILL_SCAN_DEPTH, MAX_GITHUB_FILES, MAX_COLLECTION_CANDIDATES = 3, 3, 40, 50
 MAX_DOWNLOAD_FILE_BYTES, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES = 5 * 1024 * 1024, 10 * 1024 * 1024, 25 * 1024 * 1024
@@ -58,12 +77,22 @@ _AUTH_URL_ERROR_MSG = (
     "Download or zip the skill as .zip / SKILL.md and drag-and-drop or choose the file to install."
 )
 
+_GIT_IGNORE_LOCK = threading.Lock()
 _GIT_IGNORE_CACHE: Dict[Tuple[str, str], Tuple[Any, str, str, Dict[str, Any]]] = {}
+_GIT_IGNORE_DIRECT_CACHE: Dict[Tuple[str, str, str], Tuple[Tuple[Tuple[str, int, int, int], ...], Dict[str, Any]]] = {}
+_MAX_GIT_IGNORE_DIRECT_CACHE = 256
 _CONFIG_WRITE_LOCK = threading.Lock()
 _MANAGE_INVENTORY_CACHE_LOCK = threading.Lock()
-_MANAGE_INVENTORY_CACHE: Dict[Any, Tuple[Tuple[Tuple[str, int, int], ...], float, Dict[str, Any]]] = {}
-_MANAGE_INVENTORY_CACHE_TTL_SEC = 3.0
+_MANAGE_INVENTORY_CACHE: Dict[Any, Tuple[Tuple[Tuple[str, int, int, int], ...], Dict[str, Any]]] = {}
+_ATTACH_META_CACHE: Dict[int, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
 _MAX_MANAGE_INVENTORY_CACHE_ENTRIES = 32
+_EMPTY_USAGE_RO: Dict[str, Any] = {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}
+_DIR_SHA_CACHE_LOCK = threading.Lock()
+_DIR_SHA_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int, int], ...], str]] = {}
+_MAX_DIR_SHA_CACHE = 512
+_CODEX_CATALOG_CACHE_LOCK = threading.Lock()
+_CODEX_CATALOG_CACHE: Dict[str, Tuple[Tuple[Tuple[str, int, int, int], ...], List[Dict[str, str]]]] = {}
+_MAX_CODEX_CATALOG_CACHE = 16
 
 HttpFetcher = Callable[[str, Dict[str, str]], Tuple[int, bytes, Dict[str, str]]]
 
@@ -71,34 +100,44 @@ HttpFetcher = Callable[[str, Dict[str, str]], Tuple[int, bytes, Dict[str, str]]]
 def invalidate_manage_inventory_cache() -> None:
     with _MANAGE_INVENTORY_CACHE_LOCK:
         _MANAGE_INVENTORY_CACHE.clear()
+        _ATTACH_META_CACHE.clear()
+    with _DIR_SHA_CACHE_LOCK:
+        _DIR_SHA_CACHE.clear()
+    with _CODEX_CATALOG_CACHE_LOCK:
+        _CODEX_CATALOG_CACHE.clear()
+    invalidate_config_scanner_cache()
+    try:
+        from .audit import invalidate_audit_cache
+
+        invalidate_audit_cache()
+    except ImportError as exc:
+        _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
 
 
 def clear_git_ignore_cache() -> None:
-    _GIT_IGNORE_CACHE.clear()
+    with _GIT_IGNORE_LOCK:
+        _GIT_IGNORE_CACHE.clear()
+        _GIT_IGNORE_DIRECT_CACHE.clear()
     invalidate_manage_inventory_cache()
 
 
-def _inv_paths_sig(paths: Sequence[str]) -> Tuple[Tuple[str, int, int], ...]:
-    out = []
-    for p in paths:
-        try:
-            st = os.stat(p)
-            out.append((p, int(st.st_mtime_ns), int(st.st_size)))
-        except OSError:
-            out.append((p, 0, 0))
+def _inv_paths_sig(paths: Sequence[str], *, home_dir: Optional[pathlib.Path] = None) -> Tuple[Tuple[str, int, int, int], ...]:
+    return batch_stat_sigs(paths, home_dir=home_dir)
+
+
+def _inv_paths_still_match(expected: Tuple[Tuple[str, int, int, int], ...], *, home_dir: Optional[pathlib.Path] = None) -> bool:
+    return batch_stats_match(expected, home_dir=home_dir)
+
+
+def _deserialize_inv_watched(raw: Any) -> Optional[Tuple[Tuple[str, int, int, int], ...]]:
+    if not isinstance(raw, list):
+        return None
+    out: List[Tuple[str, int, int, int]] = []
+    for row in raw:
+        if not isinstance(row, (list, tuple)) or len(row) != 4 or not isinstance(row[0], str):
+            return None
+        out.append((row[0], int(row[1]), int(row[2]), int(row[3])))
     return tuple(out)
-
-
-def _inv_paths_still_match(expected: Tuple[Tuple[str, int, int], ...]) -> bool:
-    for p, mtime_ns, size in expected:
-        try:
-            st = os.stat(p)
-            if int(st.st_mtime_ns) != mtime_ns or int(st.st_size) != size:
-                return False
-        except OSError:
-            if mtime_ns != 0 or size != 0:
-                return False
-    return True
 
 
 def _stat_sig(path: Optional[pathlib.Path]) -> Optional[Tuple[int, int]]:
@@ -157,26 +196,46 @@ def safe_slug(raw: str, fallback: str = "skill") -> str:
 
 
 def compute_dir_sha256(dir_path: pathlib.Path) -> str:
-    hasher = hashlib.sha256()
     root_real = os.path.realpath(str(dir_path))
     if not os.path.isdir(root_real):
         return ""
+    with _DIR_SHA_CACHE_LOCK:
+        hit = _DIR_SHA_CACHE.get(root_real)
+    if hit is not None and batch_stats_match(hit[0]):
+        return hit[1]
+
+    hasher = hashlib.sha256()
     entries: List[Tuple[str, str]] = []
+    watched: List[Tuple[str, int, int, int]] = []
+    _stat = os.stat
     for dp, dns, fns in os.walk(root_real):
         dns[:] = sorted(d for d in dns if not d.startswith(".") and d not in _SUBDIR_SKIP_NAMES)
+        try:
+            st_d = _stat(dp)
+            watched.append((dp, int(st_d.st_mtime_ns), int(st_d.st_size), int(st_d.st_mode)))
+        except OSError:
+            watched.append((dp, 0, 0, 0))
         rel_dir = os.path.relpath(dp, root_real)
         for fn in sorted(fns):
             if fn.startswith(".") or fn == ".agent-lens-source.json":
                 continue
+            full_f = os.path.join(dp, fn)
             rel_posix = fn if rel_dir == "." else pathlib.PurePosixPath(rel_dir.replace(os.sep, "/"), fn).as_posix()
-            entries.append((rel_posix, os.path.join(dp, fn)))
+            entries.append((rel_posix, full_f))
     for rel_posix, full_f in sorted(entries, key=lambda it: it[0]):
         try:
+            st_f = _stat(full_f)
+            watched.append((full_f, int(st_f.st_mtime_ns), int(st_f.st_size), int(st_f.st_mode)))
             data = pathlib.Path(full_f).read_bytes()
         except OSError:
             continue
         hasher.update(rel_posix.encode("utf-8") + b"\x00" + str(len(data)).encode("ascii") + b"\x00" + data + b"\x00")
-    return hasher.hexdigest()
+    digest = hasher.hexdigest()
+    with _DIR_SHA_CACHE_LOCK:
+        if len(_DIR_SHA_CACHE) >= _MAX_DIR_SHA_CACHE:
+            _DIR_SHA_CACHE.clear()
+        _DIR_SHA_CACHE[root_real] = (tuple(watched), digest)
+    return digest
 
 
 def _default_http_fetcher(url: str, headers: Dict[str, str], timeout: int = 15) -> Tuple[int, bytes, Dict[str, str]]:
@@ -264,30 +323,121 @@ def _parse_skill_metadata(text: str, fallback_name: str) -> Tuple[str, str, str]
     return fm_name, (fm_name or heading or fallback_name), (desc or first_body or "On-demand workflow and script skill package")
 
 
-def _codex_skill_catalog(home: pathlib.Path) -> List[Dict[str, str]]:
+def _codex_skill_catalog(home: pathlib.Path, *, watched_out: Optional[List[str]] = None) -> List[Dict[str, str]]:
     """Keep host-owned files separate from managed mounts and estimated usage."""
-    catalog = []
-    for kind, pattern in (
-        ("system", ".codex/skills/.system/*/SKILL.md"),
-        ("cache", ".codex/plugins/cache/*/*/*/skills/*/SKILL.md"),
-    ):
-        for path in sorted(home.glob(pattern)):
+    home_key = str(home)
+    with _CODEX_CATALOG_CACHE_LOCK:
+        hit = _CODEX_CATALOG_CACHE.get(home_key)
+    if hit is not None and batch_stats_match(hit[0], home_dir=home):
+        if watched_out is not None:
+            watched_out.extend(t[0] for t in hit[0])
+        return [dict(item) for item in hit[1]]
+
+    catalog: List[Dict[str, str]] = []
+    watched: List[str] = [str(home / ".codex" / "skills" / ".system"), str(home / ".codex" / "plugins" / "cache")]
+    found_paths: List[Tuple[str, pathlib.Path]] = []
+
+    sys_root = home / ".codex" / "skills" / ".system"
+    try:
+        with os.scandir(str(sys_root)) as it:
+            sys_entries = sorted(it, key=lambda e: e.name)
+        for ent in sys_entries:
+            if ent.name.startswith("."):
+                continue
+            sk = os.path.join(ent.path, "SKILL.md")
+            watched.append(ent.path)
+            if os.path.isfile(sk):
+                watched.append(sk)
+                found_paths.append(("system", pathlib.Path(sk)))
+    except OSError as exc:
+        _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
+
+    cache_root = home / ".codex" / "plugins" / "cache"
+    try:
+        with os.scandir(str(cache_root)) as it1:
+            lvl1 = sorted(it1, key=lambda e: e.name)
+        for e1 in lvl1:
+            if e1.name.startswith("."):
+                continue
+            watched.append(e1.path)
             try:
-                if not path.is_file() or not direct_config_path(path, home):
-                    continue
-                with path.open(encoding="utf-8", errors="replace") as stream:
-                    header = stream.read(8192)
+                with os.scandir(e1.path) as it2:
+                    lvl2 = sorted(it2, key=lambda e: e.name)
             except OSError:
                 continue
-            _, name, desc = _parse_skill_metadata(header, path.parent.name)
-            catalog.append({
-                "name": scrub_sensitive_text(name),
-                "description": scrub_sensitive_text(desc),
-                "kind": kind,
-                "plugin": path.parents[3].name if kind == "cache" else "",
-                "version": path.parents[2].name if kind == "cache" else "",
-                "path": display_home_path(path, home),
-            })
+            for e2 in lvl2:
+                if e2.name.startswith("."):
+                    continue
+                watched.append(e2.path)
+                try:
+                    with os.scandir(e2.path) as it3:
+                        lvl3 = sorted(it3, key=lambda e: e.name)
+                except OSError:
+                    continue
+                for e3 in lvl3:
+                    if e3.name.startswith("."):
+                        continue
+                    watched.append(e3.path)
+                    sk_root = os.path.join(e3.path, "skills")
+                    watched.append(sk_root)
+                    try:
+                        with os.scandir(sk_root) as it4:
+                            lvl4 = sorted(it4, key=lambda e: e.name)
+                    except OSError:
+                        continue
+                    for e4 in lvl4:
+                        if e4.name.startswith("."):
+                            continue
+                        watched.append(e4.path)
+                        sk = os.path.join(e4.path, "SKILL.md")
+                        if os.path.isfile(sk):
+                            watched.append(sk)
+                            found_paths.append(("cache", pathlib.Path(sk)))
+    except OSError as exc:
+        _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
+
+    home_real_str = os.path.realpath(str(home))
+    home_str = str(home)
+    home_prefix = home_str.rstrip(os.sep) + os.sep
+    for kind, path in found_paths:
+        try:
+            p_str = str(path)
+            if p_str.startswith(home_prefix):
+                rel_p = p_str[len(home_prefix) :]
+                if os.path.realpath(p_str) != os.path.join(home_real_str, rel_p):
+                    continue
+            elif not direct_config_path(path, home):
+                continue
+            with open(p_str, "r", encoding="utf-8", errors="replace") as stream:
+                header = stream.read(8192)
+        except OSError:
+            continue
+        _, name, desc = _parse_skill_metadata(header, path.parent.name)
+        catalog.append({
+            "name": scrub_sensitive_text(name),
+            "description": scrub_sensitive_text(desc),
+            "kind": kind,
+            "plugin": path.parents[3].name if kind == "cache" else "",
+            "version": path.parents[2].name if kind == "cache" else "",
+            "path": display_home_path(path, home),
+        })
+
+    # Keep watched set lean: roots + distinct skills/ parent dirs + SKILL.md files
+    parent_skill_roots = list(dict.fromkeys(str(p.parents[1]) for _, p in found_paths if len(p.parents) > 1))
+    lean_watched = [
+        str(home / ".codex" / "skills" / ".system"),
+        str(home / ".codex" / "plugins" / "cache"),
+        *parent_skill_roots,
+        *(str(p) for _, p in found_paths),
+    ]
+    dedup_w = list(dict.fromkeys(lean_watched))
+    w_sig = prune_redundant_missing_watched(batch_stat_sigs(dedup_w, home_dir=home))
+    with _CODEX_CATALOG_CACHE_LOCK:
+        if len(_CODEX_CATALOG_CACHE) >= _MAX_CODEX_CATALOG_CACHE:
+            _CODEX_CATALOG_CACHE.clear()
+        _CODEX_CATALOG_CACHE[home_key] = (w_sig, [dict(item) for item in catalog])
+    if watched_out is not None:
+        watched_out.extend(t[0] for t in w_sig)
     return catalog
 
 
@@ -485,6 +635,664 @@ def _safe_rel_path(rel_path: str) -> pathlib.PurePosixPath:
     if p.is_absolute() or any(part in ("", ".", "..") for part in p.parts):
         raise ValueError(f"Unsafe relative file path: {rel_path}")
     return p
+
+
+_GIT_ENV_OVERRIDE_KEYS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+)
+_GIT_SECTION_RE = re.compile(r"^\[\s*([^\s\"'\]]+)(?:\s+\"([^\"]*)\")?\s*\]$")
+_GIT_KV_RE = re.compile(r"^([A-Za-z0-9-]+)\s*=\s*(.*)$")
+
+
+def _git_env_sig() -> str:
+    parts = [
+        f"{k}={os.environ.get(k, '')}"
+        for k in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_NOSYSTEM", *_GIT_ENV_OVERRIDE_KEYS)
+    ]
+    return "|".join(parts)
+
+
+def _parse_git_bool(raw: str) -> Optional[bool]:
+    low = raw.strip().strip('"').lower()
+    if low in ("true", "yes", "on", "1"):
+        return True
+    if low in ("false", "no", "off", "0", ""):
+        return False
+    return None
+
+
+def _parse_git_config_file(
+    cfg_path: pathlib.Path,
+    *,
+    git_home: Optional[pathlib.Path] = None,
+    watched_out: Optional[List[str]] = None,
+    _depth: int = 0,
+    _seen: Optional[Set[str]] = None,
+) -> Tuple[bool, Optional[str], Optional[bool], bool, bool]:
+    """Strictly read-only parse of a gitconfig file (with safe `[include]` / `[includeIf]` inspection).
+
+    Returns `(ambiguous, excludesfile_raw_or_None, ignorecase_or_None, has_bare_true, has_worktree)`.
+    """
+    if _depth > 4:
+        return True, None, None, False, False
+    seen = _seen if _seen is not None else set()
+    p_str = str(cfg_path)
+    if watched_out is not None:
+        watched_out.append(p_str)
+    try:
+        if not cfg_path.is_file():
+            return False, None, None, False, False
+        real_p = os.path.realpath(p_str)
+        if real_p in seen:
+            return False, None, None, False, False
+        seen = seen | {real_p}
+        raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True, None, None, False, False
+
+    eff_home = git_home or pathlib.Path(os.environ.get("HOME") or str(pathlib.Path.home())).expanduser()
+    section = ""
+    excludesfile: Optional[str] = None
+    ignorecase: Optional[bool] = None
+    bare_true = False
+    has_worktree = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if (ms := _GIT_SECTION_RE.match(s)):
+            section = ms.group(1).lower()
+            continue
+        if section not in ("core", "include", "includeif"):
+            continue
+        if "#" in s or ";" in s:
+            if '"' not in s:
+                s = re.split(r"[#;]", s, maxsplit=1)[0].strip()
+        if not (mkv := _GIT_KV_RE.match(s)):
+            continue
+        key = mkv.group(1).lower()
+        val = mkv.group(2).strip()
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1]
+
+        if section in ("include", "includeif") and key == "path" and val:
+            inc_p = expand_home_path(val, eff_home)
+            if not inc_p.is_absolute():
+                inc_p = (cfg_path.parent / inc_p).resolve()
+            inc_amb, inc_ex, inc_ic, inc_bare, inc_wt = _parse_git_config_file(
+                inc_p,
+                git_home=eff_home,
+                watched_out=watched_out,
+                _depth=_depth + 1,
+                _seen=seen,
+            )
+            if inc_amb:
+                return True, None, None, False, False
+            if section == "include":
+                if inc_ex is not None:
+                    excludesfile = inc_ex
+                if inc_ic is not None:
+                    ignorecase = inc_ic
+                if inc_bare:
+                    bare_true = True
+                if inc_wt:
+                    has_worktree = True
+            else:
+                # For conditional [includeIf], if the target file sets NO core ignore/repo keys
+                # (e.g. only [user] name/email), it cannot affect gitignore evaluation regardless
+                # of whether the condition matches! Otherwise fall back to git.
+                if inc_ex is not None or inc_ic is not None or inc_bare or inc_wt:
+                    return True, None, None, False, False
+            continue
+
+        if section != "core":
+            continue
+        if key == "excludesfile":
+            excludesfile = val
+        elif key == "ignorecase":
+            bval = _parse_git_bool(val)
+            if bval is None:
+                return True, None, None, False, False
+            ignorecase = bval
+        elif key == "bare":
+            bval = _parse_git_bool(val)
+            if bval is None:
+                return True, None, None, False, False
+            bare_true = bval
+        elif key == "worktree":
+            if val:
+                has_worktree = True
+    return False, excludesfile, ignorecase, bare_true, has_worktree
+
+
+def _read_global_git_ignore_config() -> Tuple[bool, Optional[pathlib.Path], Optional[bool], List[str]]:
+    """Read system/XDG/user gitconfig to resolve global excludesfile & ignorecase without subprocesses."""
+    for key in _GIT_ENV_OVERRIDE_KEYS:
+        if os.environ.get(key):
+            return True, None, None, []
+    git_home = pathlib.Path(os.environ.get("HOME") or str(pathlib.Path.home())).expanduser()
+    xdg_cfg = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or str(git_home / ".config")).expanduser()
+    cfg_files: List[pathlib.Path] = []
+    if not os.environ.get("GIT_CONFIG_NOSYSTEM"):
+        cfg_files.append(pathlib.Path("/etc/gitconfig"))
+    cfg_files.extend([xdg_cfg / "git" / "config", git_home / ".gitconfig"])
+
+    watched: List[str] = []
+    excl_raw: Optional[str] = None
+    ignorecase: Optional[bool] = None
+    for cf in cfg_files:
+        amb, ex, ic, _, _ = _parse_git_config_file(cf, git_home=git_home, watched_out=watched)
+        if amb:
+            return True, None, None, watched
+        if ex is not None:
+            excl_raw = ex
+        if ic is not None:
+            ignorecase = ic
+
+    excl_path: Optional[pathlib.Path]
+    if excl_raw is None:
+        excl_path = xdg_cfg / "git" / "ignore"
+    elif excl_raw == "":
+        excl_path = None
+    else:
+        excl_path = expand_home_path(excl_raw, git_home)
+    if excl_path is not None:
+        watched.append(str(excl_path))
+    return False, excl_path, ignorecase, list(dict.fromkeys(watched))
+
+
+def _locate_git_repo_direct(ws_real: pathlib.Path) -> Tuple[str, Optional[pathlib.Path], Optional[pathlib.Path], Optional[pathlib.Path], List[str]]:
+    """Walk upward from `ws_real` to find enclosing git repository without spawning git.
+
+    Returns `(status, toplevel, git_dir, common_dir, watched_paths)` where status is
+    `"repo"`, `"not_repo"`, or `"ambiguous"`.
+    """
+    if ".git" in ws_real.parts:
+        return "ambiguous", None, None, None, []
+    watched: List[str] = []
+    cur = ws_real
+    while True:
+        git_entry = cur / ".git"
+        watched.append(str(git_entry))
+        try:
+            if git_entry.is_dir():
+                head = git_entry / "HEAD"
+                if head.is_file():
+                    return "repo", cur, git_entry, git_entry, watched
+                return "ambiguous", None, None, None, watched
+            if git_entry.is_file():
+                txt = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if not txt.startswith("gitdir:"):
+                    return "ambiguous", None, None, None, watched
+                gd_raw = pathlib.Path(txt.split(":", 1)[1].strip())
+                gd = gd_raw if gd_raw.is_absolute() else (cur / gd_raw).resolve()
+                head = gd / "HEAD"
+                watched.append(str(gd))
+                if not head.is_file():
+                    return "ambiguous", None, None, None, watched
+                common = gd
+                cf = gd / "commondir"
+                watched.append(str(cf))
+                if cf.is_file():
+                    cd_raw = pathlib.Path(cf.read_text(encoding="utf-8", errors="replace").strip())
+                    common = cd_raw if cd_raw.is_absolute() else (gd / cd_raw).resolve()
+                    watched.append(str(common))
+                return "repo", cur, gd, common, watched
+        except OSError:
+            return "ambiguous", None, None, None, watched
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return "not_repo", None, None, None, watched
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_gitignore_glob(pat: str, ignorecase: bool) -> Optional[re.Pattern[str]]:
+    """Compile a gitignore glob (including standard `**/`, `/**`, `/**/`) into a strict regex, or None if ambiguous."""
+    out: List[str] = ["^"]
+    i, n = 0, len(pat)
+    while i < n:
+        if pat.startswith("**", i):
+            prev_ok = (i == 0) or (pat[i - 1] == "/")
+            next_i = i + 2
+            next_ok = (next_i == n) or (pat[next_i] == "/")
+            if not (prev_ok and next_ok):
+                return None
+            if i == 0 and next_i < n and pat[next_i] == "/":
+                out.append("(?:.+/)?")
+                i = next_i + 1
+            elif next_i == n:
+                out.append(".*")
+                i = next_i
+            elif i > 0 and pat[i - 1] == "/" and next_i < n and pat[next_i] == "/":
+                # Replace the preceding escaped '/' with '(?:/|/.+/)'
+                if out and out[-1] == re.escape("/"):
+                    out[-1] = "(?:/|/.+/)"
+                else:
+                    return None
+                i = next_i + 1
+            else:
+                return None
+            continue
+        ch = pat[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                if pat[j] in ("/", "\\") or (pat[j] == "[" and j + 1 < n and pat[j + 1] in (":", ".", "=")):
+                    return None
+                j += 1
+            if j >= n:
+                return None
+            body = pat[i + 1 : j]
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            if body.startswith("^"):
+                out.append(f"(?!/)([{body}])")
+            else:
+                out.append(f"[{body}]")
+            i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    try:
+        return re.compile("".join(out), re.IGNORECASE if ignorecase else 0)
+    except re.error:
+        return None
+
+
+def _eval_gitignore_for_agents_probe(
+    ignore_files: Sequence[Tuple[pathlib.Path, Tuple[str, ...]]],
+    probe_parts: Tuple[str, ...],
+    ignorecase: bool,
+) -> Optional[bool]:
+    """Conservatively evaluate whether `probe_parts` is ignored by `ignore_files`.
+
+    Returns `True` (definitely ignored), `False` (definitely not ignored), or `None`
+    (ambiguous/complex pattern -> caller must fall back to `git check-ignore`).
+    """
+    matched_positive = False
+    saw_negation = False
+
+    for ig_path, scope_parts in ignore_files:
+        try:
+            with open(str(ig_path), "r", encoding="utf-8", errors="replace") as fh:
+                raw_text = fh.read()
+        except FileNotFoundError:
+            continue
+        except IsADirectoryError:
+            continue
+        except OSError:
+            return None
+
+        sub_parts = probe_parts[len(scope_parts) :]
+        if not sub_parts:
+            continue
+        prefixes: List[Tuple[str, bool]] = [
+            ("/".join(sub_parts[:k]), k < len(sub_parts))
+            for k in range(1, len(sub_parts) + 1)
+        ]
+        segments: List[Tuple[str, bool]] = [
+            (seg, idx < len(sub_parts) - 1)
+            for idx, seg in enumerate(sub_parts)
+        ]
+
+        prefixes_low: List[Tuple[str, bool]] = [(c.lower(), d) for c, d in prefixes]
+        segments_low: List[Tuple[str, bool]] = [(s.lower(), d) for s, d in segments]
+
+        for raw_line in raw_text.splitlines():
+            if not raw_line:
+                continue
+            if raw_line.startswith("#"):
+                continue
+            if "\\" in raw_line:
+                return None
+            line = raw_line.rstrip(" ")
+            if not line:
+                continue
+            if line.startswith("!"):
+                saw_negation = True
+                continue
+            dir_only = line.endswith("/")
+            if dir_only:
+                line = line.rstrip("/")
+                if not line:
+                    continue
+
+            anchored = "/" in line
+            if line.startswith("/"):
+                anchored = True
+                line = line.lstrip("/")
+                if not line:
+                    continue
+
+            # Fast path 1: literal pattern (no *, ?, [) — avoids regex compile/match completely
+            if "*" not in line and "?" not in line and "[" not in line:
+                if ignorecase:
+                    l_low = line.lower()
+                    target_list = prefixes_low if anchored else segments_low
+                    for cand, is_dir in target_list:
+                        if dir_only and not is_dir:
+                            continue
+                        if cand == l_low:
+                            matched_positive = True
+                            break
+                else:
+                    target_list = prefixes if anchored else segments
+                    for cand, is_dir in target_list:
+                        if dir_only and not is_dir:
+                            continue
+                        if cand == line:
+                            matched_positive = True
+                            break
+                continue
+
+            # Fast path 2: simple unanchored suffix glob `*.ext` (e.g., *.pyc, *.tmp, *.swp, *.md)
+            if not anchored and line.startswith("*.") and "*" not in line[2:] and "?" not in line[2:] and "[" not in line[2:]:
+                sfx = line[1:].lower() if ignorecase else line[1:]
+                target_list = segments_low if ignorecase else segments
+                for seg, is_dir in target_list:
+                    if dir_only and not is_dir:
+                        continue
+                    if seg.endswith(sfx):
+                        matched_positive = True
+                        break
+                continue
+
+            rx = _compile_gitignore_glob(line, ignorecase)
+            if rx is None:
+                return None
+
+            if anchored:
+                for cand, is_dir in prefixes:
+                    if dir_only and not is_dir:
+                        continue
+                    if rx.match(cand):
+                        matched_positive = True
+                        break
+            else:
+                for seg, is_dir in segments:
+                    if dir_only and not is_dir:
+                        continue
+                    if rx.match(seg):
+                        matched_positive = True
+                        break
+
+    if matched_positive and saw_negation:
+        return None
+    return matched_positive
+
+
+def _git_ignore_direct_eval(
+    ws_path: pathlib.Path,
+    home_dir: pathlib.Path,
+    global_cfg: Tuple[bool, Optional[pathlib.Path], Optional[bool], List[str]],
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Direct strictly read-only gitignore inspection. Returns `(result_or_None_if_ambiguous, watched_paths)`."""
+    default_res = {"isGitRepo": False, "agentsIgnored": True, "gitExcludePath": ""}
+    g_amb, g_excl, g_ic, g_watched = global_cfg
+    if g_amb:
+        return None, list(g_watched)
+
+    ws_real = pathlib.Path(os.path.realpath(str(ws_path)))
+    status, toplevel, git_dir, common_dir, loc_watched = _locate_git_repo_direct(ws_real)
+    watched: List[str] = [*g_watched, *loc_watched]
+    if status == "ambiguous":
+        return None, watched
+    if status == "not_repo" or toplevel is None or git_dir is None or common_dir is None:
+        return default_res, watched
+
+    # Check symlinks along .agents / .agents/skills (conservative fallback)
+    ag_dir = ws_real / ".agents"
+    ag_sk = ag_dir / "skills"
+    watched.extend([str(ag_dir), str(ag_sk)])
+    try:
+        if ag_dir.is_symlink() or ag_sk.is_symlink():
+            return None, watched
+    except OSError:
+        return None, watched
+
+    # Parse repo config (common_dir/config + git_dir/config.worktree)
+    repo_cfgs = [common_dir / "config"]
+    if git_dir != common_dir:
+        repo_cfgs.append(git_dir / "config.worktree")
+    excl_path_global = g_excl
+    ignorecase = g_ic
+    git_home = pathlib.Path(os.environ.get("HOME") or str(pathlib.Path.home())).expanduser()
+    for rcf in repo_cfgs:
+        amb, r_ex, r_ic, r_bare, r_wt = _parse_git_config_file(rcf, git_home=git_home, watched_out=watched)
+        if amb or r_bare or r_wt:
+            return None, watched
+        if r_ex is not None:
+            excl_path_global = expand_home_path(r_ex, git_home) if r_ex else None
+            if excl_path_global is not None:
+                watched.append(str(excl_path_global))
+        if r_ic is not None:
+            ignorecase = r_ic
+
+    # Default ignorecase to False when unset (git init on macOS writes ignorecase = true explicitly)
+    eff_ignorecase = bool(ignorecase) if ignorecase is not None else False
+    exclude_path = common_dir / "info" / "exclude"
+    watched.append(str(exclude_path))
+
+    try:
+        rel_obj = ws_real.relative_to(toplevel)
+        rel_parts = tuple(rel_obj.parts)
+    except ValueError:
+        return None, watched
+    probe_parts = rel_parts + (".agents", "skills", "__agent_lens_probe__", "SKILL.md")
+
+    ignore_files: List[Tuple[pathlib.Path, Tuple[str, ...]]] = []
+    if excl_path_global is not None:
+        ignore_files.append((excl_path_global, ()))
+    ignore_files.append((exclude_path, ()))
+
+    cur_dir = toplevel
+    cur_scope: Tuple[str, ...] = ()
+    gi = cur_dir / ".gitignore"
+    watched.append(str(gi))
+    ignore_files.append((gi, cur_scope))
+    for seg in rel_parts:
+        cur_dir = cur_dir / seg
+        cur_scope = cur_scope + (seg,)
+        gi = cur_dir / ".gitignore"
+        watched.append(str(gi))
+        ignore_files.append((gi, cur_scope))
+
+    for extra_parts in ((".agents",), (".agents", "skills")):
+        sub_dir = ws_real.joinpath(*extra_parts)
+        gi = sub_dir / ".gitignore"
+        watched.append(str(gi))
+        ignore_files.append((gi, rel_parts + extra_parts))
+
+    verdict = _eval_gitignore_for_agents_probe(ignore_files, probe_parts, eff_ignorecase)
+    if verdict is None:
+        return None, watched
+    return {
+        "isGitRepo": True,
+        "agentsIgnored": bool(verdict),
+        "gitExcludePath": display_path(exclude_path, home_dir),
+    }, watched
+
+
+def _run_git_safe_fallback_collect_watched(ws_path: pathlib.Path, ep: Optional[pathlib.Path], tgi: Optional[pathlib.Path], global_watched: Sequence[str]) -> List[str]:
+    watched = [
+        *global_watched,
+        str(ws_path / ".git"),
+        str(ws_path / ".gitignore"),
+        str(ws_path / ".agents" / ".gitignore"),
+        str(ws_path / ".agents" / "skills" / ".gitignore"),
+    ]
+    if (loc_ex := _resolve_local_git_exclude_path(ws_path)) is not None:
+        watched.append(str(loc_ex))
+    if ep is not None:
+        watched.append(str(ep))
+    if tgi is not None:
+        watched.append(str(tgi))
+    return list(dict.fromkeys(watched))
+
+
+def get_manage_usage_telemetry(
+    store: Any,
+    workspaces: Sequence[WorkspaceNode],
+    base_inv: Dict[str, Any],
+    *,
+    default_repo_path: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    """Compute the compact usage-telemetry delta for `GET /api/manage/usage-telemetry`.
+
+    Merging this payload onto `?usage=0` inventory produces 100% identical settled state
+    as full `GET /api/manage/inventory` (`usage=1`).
+    """
+    _ = default_repo_path
+    known_slugs = [str(sk.get("slug") or "") for sk in (base_inv.get("skills") or ()) if sk.get("slug")]
+    mcp_aliases: Dict[str, str] = {}
+    for m in base_inv.get("mcpServers") or ():
+        if not isinstance(m, dict):
+            continue
+        canon = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+        if not canon:
+            continue
+        p_own = str(m.get("pluginName") or "").strip().lower()
+        for cand in (canon, canon.replace("-", "_"), canon.replace("_", "-"), p_own, p_own.replace("-", "_")):
+            if cand:
+                mcp_aliases[cand] = canon
+    usage_tel = store.get_config_usage_telemetry(
+        workspaces,
+        known_skill_slugs=known_slugs,
+        mcp_server_aliases=mcp_aliases,
+    )
+    return build_manage_usage_telemetry_delta(base_inv, usage_tel)
+
+
+def build_manage_usage_telemetry_delta(
+    base_inv: Dict[str, Any],
+    usage_telemetry: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Format raw `store.get_config_usage_telemetry` output into the exact Manage delta contract."""
+    ut = usage_telemetry if isinstance(usage_telemetry, dict) else {}
+    ws_tel_raw = ut.get("workspaces") if isinstance(ut.get("workspaces"), dict) else {}
+    sk_tel_raw = ut.get("skills") if isinstance(ut.get("skills"), dict) else {}
+    mcp_tel_raw = ut.get("mcp") if isinstance(ut.get("mcp"), dict) else {}
+
+    ws_delta: Dict[str, Dict[str, Any]] = {}
+    for w in base_inv.get("workspaces") or ():
+        wid = str(w.get("id") or "")
+        if not wid:
+            continue
+        wt = ws_tel_raw.get(wid)
+        wt_d = wt if isinstance(wt, dict) else {}
+        ws_delta[wid] = {
+            "sessionCount": int(wt_d.get("sessionCount") or 0),
+            "runningSessionCount": int(wt_d.get("runningSessionCount") or 0),
+            "lastActiveIso": str(wt_d.get("lastActiveIso") or ""),
+        }
+
+    skills_by_id: Dict[str, Dict[str, Any]] = {}
+    for sk in base_inv.get("skills") or ():
+        sid = str(sk.get("id") or "")
+        slug = str(sk.get("slug") or "")
+        u_s = sk_tel_raw.get(slug.lower()) or sk_tel_raw.get(slugify_id(slug))
+        if sid and isinstance(u_s, dict):
+            skills_by_id[sid] = u_s
+
+    mcp_by_id: Dict[str, Dict[str, Any]] = {}
+    for m in base_inv.get("mcpServers") or ():
+        mid = str(m.get("id") or "")
+        srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+        p_owner = str(m.get("pluginName") or "").strip().lower()
+        u_m = (
+            mcp_tel_raw.get(srv_name)
+            or mcp_tel_raw.get(slugify_id(srv_name))
+            or mcp_tel_raw.get(srv_name.replace("-", "_"))
+            or (mcp_tel_raw.get(p_owner) if p_owner else None)
+            or (mcp_tel_raw.get(slugify_id(p_owner)) if p_owner else None)
+        )
+        if mid and isinstance(u_m, dict):
+            mcp_by_id[mid] = u_m
+
+    total_s = int(ut.get("totalSessions") or 0)
+    running_s = int(ut.get("runningSessions") or 0)
+    return {
+        "totalSessions": total_s,
+        "runningSessions": running_s,
+        "usageTelemetry": {"totalSessions": total_s, "runningSessions": running_s},
+        "workspaces": ws_delta,
+        "skills": sk_tel_raw,
+        "skillsById": skills_by_id,
+        "mcp": mcp_tel_raw,
+        "mcpById": mcp_by_id,
+    }
+
+
+def merge_manage_usage_telemetry(inv_no_usage: Dict[str, Any], delta: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge a `get_manage_usage_telemetry` delta onto a `?usage=0` inventory payload."""
+    empty_u = {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}
+    out = copy.deepcopy(inv_no_usage)
+    ws_map = delta.get("workspaces") if isinstance(delta.get("workspaces"), dict) else {}
+    for w in out.get("workspaces") or ():
+        wt = ws_map.get(str(w.get("id") or ""))
+        wt_d = wt if isinstance(wt, dict) else {}
+        w["sessionCount"] = int(wt_d.get("sessionCount") or 0)
+        w["runningSessionCount"] = int(wt_d.get("runningSessionCount") or 0)
+        w["lastActiveIso"] = str(wt_d.get("lastActiveIso") or "")
+
+    sk_by_id = delta.get("skillsById") if isinstance(delta.get("skillsById"), dict) else {}
+    sk_raw = delta.get("skills") if isinstance(delta.get("skills"), dict) else {}
+    out["skills"] = [
+        {
+            **sk,
+            "usage": copy.deepcopy(
+                sk_by_id.get(str(sk.get("id") or ""))
+                or sk_raw.get(str(sk.get("slug") or "").lower())
+                or sk_raw.get(slugify_id(str(sk.get("slug") or "")))
+                or empty_u
+            ),
+        }
+        for sk in (out.get("skills") or ())
+    ]
+
+    mcp_by_id = delta.get("mcpById") if isinstance(delta.get("mcpById"), dict) else {}
+    mcp_raw = delta.get("mcp") if isinstance(delta.get("mcp"), dict) else {}
+    mcp_out = []
+    for m in out.get("mcpServers") or ():
+        mid = str(m.get("id") or "")
+        srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+        p_owner = str(m.get("pluginName") or "").strip().lower()
+        u_m = (
+            mcp_by_id.get(mid)
+            or mcp_raw.get(srv_name)
+            or mcp_raw.get(slugify_id(srv_name))
+            or mcp_raw.get(srv_name.replace("-", "_"))
+            or (mcp_raw.get(p_owner) if p_owner else None)
+            or (mcp_raw.get(slugify_id(p_owner)) if p_owner else None)
+            or empty_u
+        )
+        mcp_out.append({**m, "usage": copy.deepcopy(u_m)})
+    out["mcpServers"] = mcp_out
+
+    ut = delta.get("usageTelemetry") if isinstance(delta.get("usageTelemetry"), dict) else delta
+    out["usageTelemetry"] = {
+        "totalSessions": int(ut.get("totalSessions") or 0),
+        "runningSessions": int(ut.get("runningSessions") or 0),
+    }
+    return out
 
 
 class SkillManager:
@@ -1308,31 +2116,206 @@ class SkillManager:
     def _run_git_safe(self, cwd: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args], capture_output=True, text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}, timeout=self._get_settings().git_timeout_sec, check=False)
 
+    def _inspect_workspace_git_ignore_subprocess(self, ws_path: pathlib.Path) -> Tuple[Dict[str, Any], Optional[pathlib.Path], Optional[pathlib.Path], bool]:
+        default_res = {"isGitRepo": False, "agentsIgnored": True, "gitExcludePath": ""}
+        try:
+            rev = self._run_git_safe(ws_path, "rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude", "--show-toplevel")
+            lines = [ln.strip() for ln in (rev.stdout or "").splitlines() if ln.strip()]
+            if rev.returncode != 0 or len(lines) < 2 or lines[0].lower() != "true":
+                return default_res, None, None, True
+            ep = pathlib.Path(lines[1])
+            ep = ep if ep.is_absolute() else (ws_path / ep).resolve()
+            tgi = pathlib.Path(lines[2]) / ".gitignore" if len(lines) >= 3 else None
+            chk = self._run_git_safe(ws_path, "check-ignore", "-q", ".agents/skills/__agent_lens_probe__/SKILL.md")
+            return {"isGitRepo": True, "agentsIgnored": chk.returncode == 0, "gitExcludePath": display_path(ep, self.home_dir)}, ep, tgi, True
+        except (OSError, subprocess.SubprocessError):
+            return default_res, None, None, False
+
     def _inspect_workspace_git_ignore(self, ws_path: pathlib.Path) -> Dict[str, Any]:
         default_res = {"isGitRepo": False, "agentsIgnored": True, "gitExcludePath": ""}
         try:
             if not ws_path.is_dir():
                 return default_res
-            ck = (os.path.realpath(str(ws_path)), str(self.home_dir))
-            base_sigs = (_stat_sig(ws_path / ".gitignore"), _stat_sig(ws_path / ".agents" / ".gitignore"), _stat_sig(ws_path / ".git"), _stat_sig(_resolve_local_git_exclude_path(ws_path)))
-            if (cached := _GIT_IGNORE_CACHE.get(ck)) is not None:
-                csig, cex, ctgi, cres = cached
-                if (*base_sigs, _stat_sig(pathlib.Path(cex)) if cex else None, _stat_sig(pathlib.Path(ctgi)) if ctgi else None) == csig:
-                    return dict(cres)
-            rev = self._run_git_safe(ws_path, "rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude", "--show-toplevel")
-            lines = [ln.strip() for ln in (rev.stdout or "").splitlines() if ln.strip()]
-            if rev.returncode != 0 or len(lines) < 2 or lines[0].lower() != "true":
-                _GIT_IGNORE_CACHE[ck] = ((*base_sigs, None, None), "", "", dict(default_res))
-                return default_res
-            ep = pathlib.Path(lines[1])
-            ep = ep if ep.is_absolute() else (ws_path / ep).resolve()
-            tgi = pathlib.Path(lines[2]) / ".gitignore" if len(lines) >= 3 else None
-            chk = self._run_git_safe(ws_path, "check-ignore", "-q", ".agents/skills/__agent_lens_probe__/SKILL.md")
-            res = {"isGitRepo": True, "agentsIgnored": chk.returncode == 0, "gitExcludePath": display_path(ep, self.home_dir)}
-            _GIT_IGNORE_CACHE[ck] = ((*base_sigs, _stat_sig(ep), _stat_sig(tgi)), str(ep), str(tgi) if tgi else "", dict(res))
-            return res
+            # Respect monkeypatched or subclass-overridden `_run_git_safe` hooks verbatim
+            if getattr(self._run_git_safe, "__func__", None) is not _ORIG_RUN_GIT_SAFE:
+                ck = (os.path.realpath(str(ws_path)), str(self.home_dir))
+                base_sigs = (_stat_sig(ws_path / ".gitignore"), _stat_sig(ws_path / ".agents" / ".gitignore"), _stat_sig(ws_path / ".git"), _stat_sig(_resolve_local_git_exclude_path(ws_path)))
+                with _GIT_IGNORE_LOCK:
+                    cached = _GIT_IGNORE_CACHE.get(ck)
+                if cached is not None:
+                    csig, cex, ctgi, cres = cached
+                    if (*base_sigs, _stat_sig(pathlib.Path(cex)) if cex else None, _stat_sig(pathlib.Path(ctgi)) if ctgi else None) == csig:
+                        return dict(cres)
+                res, ep, tgi, ok = self._inspect_workspace_git_ignore_subprocess(ws_path)
+                if ok:
+                    with _GIT_IGNORE_LOCK:
+                        _GIT_IGNORE_CACHE[ck] = ((*base_sigs, _stat_sig(ep), _stat_sig(tgi)), str(ep) if ep else "", str(tgi) if tgi else "", dict(res))
+                return res
+            res_map, _ = self._inspect_workspaces_git_ignore_batch([ws_path])
+            return dict(res_map.get(str(ws_path), default_res))
         except (OSError, subprocess.SubprocessError):
             return default_res
+
+    def _inspect_workspaces_git_ignore_batch(
+        self,
+        ws_paths: Sequence[pathlib.Path],
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+        """Batch read-only git-ignore inspection with 0 common-case git subprocesses & parse_cache."""
+        default_res = {"isGitRepo": False, "agentsIgnored": True, "gitExcludePath": ""}
+        results: Dict[str, Dict[str, Any]] = {}
+        all_watched: List[str] = []
+        if not ws_paths:
+            return results, all_watched
+
+        # If _run_git_safe is overridden/mocked, delegate per workspace to respect the hook
+        if getattr(self._run_git_safe, "__func__", None) is not _ORIG_RUN_GIT_SAFE:
+            for wp in ws_paths:
+                results[str(wp)] = self._inspect_workspace_git_ignore(wp)
+            return results, all_watched
+
+        env_sig = _git_env_sig()
+        home_str = str(self.home_dir)
+        valid_items: List[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str]] = []
+        for wp in ws_paths:
+            wp_str = str(wp)
+            try:
+                if not wp.is_dir():
+                    results[wp_str] = dict(default_res)
+                    continue
+                real_str = os.path.realpath(wp_str)
+            except OSError:
+                results[wp_str] = dict(default_res)
+                continue
+            mem_key = (real_str, home_str, env_sig)
+            pc_key = hashlib.sha256(f"{real_str}|{home_str}|{env_sig}".encode("utf-8")).hexdigest()[:32]
+            valid_items.append((wp, wp_str, real_str, mem_key, pc_key))
+
+        # 1. Check in-memory stat-validated cache using ONE batched stat call
+        mem_cands: List[Tuple[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str], Tuple[Tuple[str, int, int], ...], Dict[str, Any]]] = []
+        need_pc: List[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str]] = []
+        with _GIT_IGNORE_LOCK:
+            for item in valid_items:
+                hit = _GIT_IGNORE_DIRECT_CACHE.get(item[3])
+                if hit is not None:
+                    mem_cands.append((item, hit[0], hit[1]))
+                else:
+                    need_pc.append(item)
+        if mem_cands:
+            u_paths = [p for _, w_sig, _ in mem_cands for p, _, _, _ in w_sig]
+            cur_map = batch_stat_map(u_paths, home_dir=self.home_dir)
+            for item, w_sig, res_d in mem_cands:
+                ok = True
+                for p, mt, sz, md in w_sig:
+                    c = cur_map.get(p)
+                    if c is None or c[0] != mt or c[1] != sz or c[2] != md:
+                        ok = False
+                        break
+                if ok:
+                    results[item[1]] = dict(res_d)
+                    all_watched.extend(t[0] for t in w_sig)
+                else:
+                    need_pc.append(item)
+
+        if not need_pc:
+            return results, all_watched
+
+        # 2. Batch-fetch misses from parse_cache (`git_ignore_v1`) & verify in ONE batched stat call
+        pc_req = [(it[4], "v2") for it in need_pc]
+        pc_hits = parse_cache_get_many_compat(self.home_dir, "git_ignore_v1", "2", pc_req)
+        pc_cands: List[Tuple[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str], Tuple[Tuple[str, int, int, int], ...], Dict[str, Any]]] = []
+        still_miss: List[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str]] = []
+        for item in need_pc:
+            pc_ent = pc_hits.get(item[4])
+            if isinstance(pc_ent, dict) and isinstance(pc_ent.get("res"), dict):
+                w_sig = _deserialize_inv_watched(pc_ent.get("watched"))
+                if w_sig is not None:
+                    pc_cands.append((item, w_sig, dict(pc_ent["res"])))
+                    continue
+            still_miss.append(item)
+        if pc_cands:
+            u_paths = [p for _, w_sig, _ in pc_cands for p, _, _, _ in w_sig]
+            cur_map = batch_stat_map(u_paths, home_dir=self.home_dir)
+            for item, w_sig, res_d in pc_cands:
+                ok = True
+                for p, mt, sz, md in w_sig:
+                    c = cur_map.get(p)
+                    if c is None or c[0] != mt or c[1] != sz or c[2] != md:
+                        ok = False
+                        break
+                if ok:
+                    results[item[1]] = res_d
+                    all_watched.extend(t[0] for t in w_sig)
+                    with _GIT_IGNORE_LOCK:
+                        if len(_GIT_IGNORE_DIRECT_CACHE) >= _MAX_GIT_IGNORE_DIRECT_CACHE:
+                            _GIT_IGNORE_DIRECT_CACHE.clear()
+                        _GIT_IGNORE_DIRECT_CACHE[item[3]] = (w_sig, dict(res_d))
+                else:
+                    still_miss.append(item)
+
+        if not still_miss:
+            return results, all_watched
+
+        # 3. Direct read-only evaluation (0 subprocesses for unambiguous repos)
+        global_cfg = _read_global_git_ignore_config()
+        ambiguous: List[Tuple[pathlib.Path, str, str, Tuple[str, str, str], str]] = []
+        pc_puts: List[Tuple[str, str, Any]] = []
+
+        for item in still_miss:
+            wp, wp_str, real_str, mem_key, pc_key = item
+            direct_res, w_paths = _git_ignore_direct_eval(wp, self.home_dir, global_cfg)
+            if direct_res is not None:
+                dedup_w = list(dict.fromkeys(w_paths))
+                w_sig = prune_redundant_missing_watched(batch_stat_sigs(dedup_w, home_dir=self.home_dir))
+                results[wp_str] = dict(direct_res)
+                all_watched.extend(t[0] for t in w_sig)
+                with _GIT_IGNORE_LOCK:
+                    if len(_GIT_IGNORE_DIRECT_CACHE) >= _MAX_GIT_IGNORE_DIRECT_CACHE:
+                        _GIT_IGNORE_DIRECT_CACHE.clear()
+                    _GIT_IGNORE_DIRECT_CACHE[mem_key] = (w_sig, dict(direct_res))
+                pc_puts.append((pc_key, "v2", {"watched": [list(t) for t in w_sig], "res": direct_res}))
+            else:
+                ambiguous.append(item)
+
+        # 4. Bounded parallel git fallback ONLY for ambiguous/negated/complex workspaces
+        if ambiguous:
+            g_watched = global_cfg[3]
+            if len(ambiguous) == 1:
+                wp, wp_str, _, mem_key, pc_key = ambiguous[0]
+                res, ep, tgi, ok = self._inspect_workspace_git_ignore_subprocess(wp)
+                results[wp_str] = dict(res)
+                if ok:
+                    dedup_w = _run_git_safe_fallback_collect_watched(wp, ep, tgi, g_watched)
+                    w_sig = batch_stat_sigs(dedup_w, home_dir=self.home_dir)
+                    all_watched.extend(dedup_w)
+                    with _GIT_IGNORE_LOCK:
+                        if len(_GIT_IGNORE_DIRECT_CACHE) >= _MAX_GIT_IGNORE_DIRECT_CACHE:
+                            _GIT_IGNORE_DIRECT_CACHE.clear()
+                        _GIT_IGNORE_DIRECT_CACHE[mem_key] = (w_sig, dict(res))
+                    pc_puts.append((pc_key, "v2", {"watched": [list(t) for t in w_sig], "res": res}))
+            else:
+                max_workers = min(8, len(ambiguous))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    fut_map = {
+                        pool.submit(self._inspect_workspace_git_ignore_subprocess, item[0]): item
+                        for item in ambiguous
+                    }
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        wp, wp_str, _, mem_key, pc_key = fut_map[fut]
+                        res, ep, tgi, ok = fut.result()
+                        results[wp_str] = dict(res)
+                        if ok:
+                            dedup_w = _run_git_safe_fallback_collect_watched(wp, ep, tgi, g_watched)
+                            w_sig = batch_stat_sigs(dedup_w, home_dir=self.home_dir)
+                            all_watched.extend(dedup_w)
+                            with _GIT_IGNORE_LOCK:
+                                if len(_GIT_IGNORE_DIRECT_CACHE) >= _MAX_GIT_IGNORE_DIRECT_CACHE:
+                                    _GIT_IGNORE_DIRECT_CACHE.clear()
+                                _GIT_IGNORE_DIRECT_CACHE[mem_key] = (w_sig, dict(res))
+                            pc_puts.append((pc_key, "v2", {"watched": [list(t) for t in w_sig], "res": res}))
+
+        if pc_puts:
+            parse_cache_put_many_compat(self.home_dir, "git_ignore_v1", "2", pc_puts)
+        return results, all_watched
 
     def _inspect_link_git_state(self, link_path: pathlib.Path) -> Dict[str, Any]:
         default_res = {"isGitRepo": False, "ignoredOrTracked": True, "pattern": "", "toplevel": None, "excludePath": None}
@@ -1534,6 +2517,7 @@ class SkillManager:
             if str(lnk) not in desired_symlinks and lnk.is_symlink() and os.path.realpath(str(lnk)) == dest_real:
                 lnk.unlink()
         ge_applied, ge_warns = self._reconcile_git_exclude_for_mounts(applied, workspaces, exclude_in_git_info)
+        invalidate_manage_inventory_cache()
         return {"ok": True, "slug": slug, "subpath": item.get("subpath", ""), "storePath": str(dest_dir), "appliedMounts": applied, "skippedNotes": skipped, "backupDir": backup_str, "gitExcludeApplied": ge_applied, "gitUnignoredWarnings": ge_warns}
 
     def install_skill(self, raw_source: str, scopes: Dict[str, Any], agents: Optional[Sequence[str]], workspaces: Sequence[WorkspaceNode], overwrite: bool = False, exclude_in_git_info: bool = False, upload_token: Optional[str] = None, selected_subpaths: Optional[Sequence[str]] = None) -> Dict[str, Any]:
@@ -1659,6 +2643,7 @@ class SkillManager:
             applied, p_notes = self._project_targets(desired, canon_dir, canon_dir.name, eff_slug, overwrite=False)
             skipped.extend(p_notes)
             ge_applied, ge_warns = self._reconcile_git_exclude_for_mounts(applied, workspaces, exclude_in_git_info)
+            invalidate_manage_inventory_cache()
             return {"ok": True, "appliedMounts": applied, "removedMounts": removed, "skippedNotes": skipped, "gitExcludeApplied": ge_applied, "gitUnignoredWarnings": ge_warns}
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1686,6 +2671,7 @@ class SkillManager:
                         notes.append(note)
                 except OSError as exc:
                     notes.append(f"Sync failed ({display_path(cp, self.home_dir)}): {exc}")
+            invalidate_manage_inventory_cache()
             return {"ok": True, "slug": eff_slug, "syncedCopies": synced, "skippedNotes": notes, "backupDir": str(bdir) if bdir else ""}
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1709,7 +2695,9 @@ class SkillManager:
                     shutil.move(str(canon_dir), str(bdir / f"uninstalled-{eff_slug}"))
                     backup_str = str(bdir)
                 else:
+                    invalidate_manage_inventory_cache()
                     return {"ok": True, "removedMounts": removed, "backupDir": "", "note": "Skill lives in an external source repo; all mounts removed while keeping the source directory intact."}
+            invalidate_manage_inventory_cache()
             return {"ok": True, "removedMounts": removed, "backupDir": backup_str}
         except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1744,6 +2732,7 @@ class SkillManager:
                     if backup.read_bytes() != original or target.read_bytes() != original or target.is_symlink():
                         break
                     _atomic_write_text(target, updated, prefix=".hook-save-", copy_mode_from=target)
+                    invalidate_manage_inventory_cache()
                     return 200, {"ok": True, "backupPath": str(backup)}
             except (ValueError, OSError, RecursionError):
                 return 400, {"ok": False, "error": "hook_save_failed"}
@@ -1792,43 +2781,29 @@ class SkillManager:
                     if bfile.read_bytes() != original or target.read_bytes() != original or target.is_symlink():
                         return 409, {"ok": False, "error": "rule_changed"}
                 _atomic_write_text(target, content, prefix=".rule-save-", mode=mode)
+                invalidate_manage_inventory_cache()
                 return 200, {"ok": True, "path": str(target), "lines": _line_count_text(content), "backupPath": backup_str}
         except OSError as exc:
             return 500, {"ok": False, "error": f"Save failed: {exc}"}
 
-    def _iter_workspace_subdirs(self, ws_path: pathlib.Path, max_depth: Optional[int] = None) -> List[Tuple[pathlib.Path, str]]:
-        cfg = self._get_settings()
-        eff_max, skip = (cfg.subdir_max_depth if max_depth is None else max_depth), cfg.get_subdir_skip_names()
-        res: List[Tuple[pathlib.Path, str]] = []
-        try:
-            if not ws_path.is_dir():
-                return res
-        except OSError:
-            return res
-
-        def _walk(cur: pathlib.Path, rel: List[str], depth: int) -> None:
-            if depth > eff_max:
-                return
-            try:
-                children = sorted(cur.iterdir(), key=lambda x: x.name)
-            except OSError:
-                return
-            for ch in children:
-                if ch.name.startswith(".") or ch.name in skip or ch.name.lower() in skip:
-                    continue
-                try:
-                    if not ch.is_dir() or ch.is_symlink():
-                        continue
-                except OSError:
-                    continue
-                nxt = rel + [ch.name]
-                if (ch / ".agents" / "skills").is_dir() or (ch / ".agents" / "skills.json").is_file() or (ch / ".claude" / "skills").is_dir():
-                    res.append((ch, "/".join(nxt)))
-                if depth < eff_max:
-                    _walk(ch, nxt, depth + 1)
-
-        _walk(ws_path, [], 1)
-        return res
+    def _iter_workspace_subdirs(
+        self,
+        ws_path: pathlib.Path,
+        max_depth: Optional[int] = None,
+        *,
+        settings: Optional[LensSettings] = None,
+        req_cache: Optional[Dict[Any, Any]] = None,
+        watched_out: Optional[List[Tuple[str, int, int]]] = None,
+    ) -> List[Tuple[pathlib.Path, str]]:
+        cfg = settings if settings is not None else self._get_settings()
+        eff_max = cfg.subdir_max_depth if max_depth is None else max_depth
+        return iter_workspace_skill_subdirs(
+            ws_path,
+            max_depth=eff_max,
+            skip_names=cfg.get_subdir_skip_names(),
+            req_cache=req_cache,
+            watched_out=watched_out,
+        )
 
     def _check_single_skill_update(self, canon_dir: pathlib.Path, slug: str, workspaces: Sequence[WorkspaceNode]) -> Dict[str, Any]:
         canon_real, store_real = os.path.realpath(str(canon_dir)), os.path.realpath(str(self.store_dir))
@@ -1959,6 +2934,7 @@ class SkillManager:
 
             cp_bak = pathlib.Path(backup_str) / "workspace-copies" if backup_str else None
             synced = [str(cp) for cp in self._find_all_managed_copies_for(os.path.realpath(str(canon_dir)), workspaces) if self._sync_managed_copy(canon_dir, cp, eff_slug, overwrite=True, backup_root_dir=cp_bak)[0]]
+            invalidate_manage_inventory_cache()
             return {"ok": True, "slug": eff_slug, "storePath": str(canon_dir), "oldLines": old_lines, "newLines": new_lines, "remoteCommitSha": cinfo.get("remoteCommitSha", ""), "remoteCommitDate": cinfo.get("remoteCommitDate", ""), "backupDir": backup_str, "syncedCopies": synced}
         except (ValueError, FileNotFoundError, PermissionError, RuntimeError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1990,6 +2966,45 @@ class SkillManager:
             default_repo_path=default_repo_path,
         )
 
+    @staticmethod
+    def _build_attach_meta(inv: Dict[str, Any]) -> Dict[str, Any]:
+        ws_keys: List[Tuple[str, str]] = []
+        for w in inv.get("workspaces") or ():
+            fp = str(w.get("fullPath") or "").strip()
+            if fp:
+                try:
+                    w_key = os.path.realpath(fp).rstrip("/").casefold()
+                except OSError:
+                    w_key = fp.rstrip("/").casefold()
+            else:
+                w_key = ""
+            ws_keys.append((str(w.get("id") or ""), w_key))
+        sk_keys: List[Tuple[str, str]] = []
+        for sk in inv.get("skills") or ():
+            raw_s = str(sk.get("slug") or "")
+            sk_keys.append((raw_s.lower(), slugify_id(raw_s)))
+        mcp_keys: List[Tuple[str, str, str, str, str]] = []
+        for m in inv.get("mcpServers") or ():
+            srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+            p_owner = str(m.get("pluginName") or "").strip().lower()
+            mcp_keys.append((
+                srv_name,
+                slugify_id(srv_name),
+                srv_name.replace("-", "_"),
+                p_owner,
+                slugify_id(p_owner) if p_owner else "",
+            ))
+        return {"ws": tuple(ws_keys), "skills": tuple(sk_keys), "mcp": tuple(mcp_keys)}
+
+    @classmethod
+    def _register_attach_meta(cls, inv: Dict[str, Any]) -> Dict[str, Any]:
+        meta = cls._build_attach_meta(inv)
+        with _MANAGE_INVENTORY_CACHE_LOCK:
+            if len(_ATTACH_META_CACHE) >= _MAX_MANAGE_INVENTORY_CACHE_ENTRIES:
+                _ATTACH_META_CACHE.clear()
+            _ATTACH_META_CACHE[id(inv)] = (inv, meta)
+        return meta
+
     def _attach_usage_telemetry(
         self,
         inv: Dict[str, Any],
@@ -1999,6 +3014,10 @@ class SkillManager:
     ) -> Dict[str, Any]:
         if usage_telemetry is None and default_repo_path is None:
             return inv if _no_copy else copy.deepcopy(inv)
+        with _MANAGE_INVENTORY_CACHE_LOCK:
+            cached_meta_entry = _ATTACH_META_CACHE.get(id(inv))
+        meta = cached_meta_entry[1] if (cached_meta_entry is not None and cached_meta_entry[0] is inv) else None
+
         out = dict(inv) if _no_copy else copy.deepcopy(inv)
         target_repo_key = ""
         if default_repo_path is not None:
@@ -2009,24 +3028,45 @@ class SkillManager:
 
         ws_tel = (usage_telemetry.get("workspaces") if isinstance(usage_telemetry, dict) and isinstance(usage_telemetry.get("workspaces"), dict) else None)
         default_ws_id = ""
+        ws_list = out.get("workspaces") or ()
+        ws_meta = meta["ws"] if (meta is not None and len(meta["ws"]) == len(ws_list)) else None
         ws_out = []
-        for w in out.get("workspaces") or ():
-            w_row = dict(w)
-            if target_repo_key and (fp := str(w_row.get("fullPath") or "").strip()):
-                try:
-                    w_key = os.path.realpath(fp).rstrip("/").casefold()
-                except OSError:
-                    w_key = fp.rstrip("/").casefold()
-                if w_key == target_repo_key:
+        if ws_meta is not None:
+            for w, (w_id, w_key) in zip(ws_list, ws_meta):
+                w_row = dict(w)
+                if target_repo_key and w_key == target_repo_key:
                     w_row["isCurrentRepo"] = True
-                    default_ws_id = default_ws_id or str(w_row.get("id") or "")
-            if ws_tel is not None:
-                wt = ws_tel.get(str(w_row.get("id") or ""))
-                wt_d = wt if isinstance(wt, dict) else {}
-                w_row["sessionCount"] = int(wt_d.get("sessionCount") or 0)
-                w_row["runningSessionCount"] = int(wt_d.get("runningSessionCount") or 0)
-                w_row["lastActiveIso"] = str(wt_d.get("lastActiveIso") or "")
-            ws_out.append(w_row)
+                    if not default_ws_id:
+                        default_ws_id = w_id
+                if ws_tel is not None:
+                    wt = ws_tel.get(w_id)
+                    if isinstance(wt, dict):
+                        w_row["sessionCount"] = int(wt.get("sessionCount") or 0)
+                        w_row["runningSessionCount"] = int(wt.get("runningSessionCount") or 0)
+                        w_row["lastActiveIso"] = str(wt.get("lastActiveIso") or "")
+                    else:
+                        w_row["sessionCount"] = 0
+                        w_row["runningSessionCount"] = 0
+                        w_row["lastActiveIso"] = ""
+                ws_out.append(w_row)
+        else:
+            for w in ws_list:
+                w_row = dict(w)
+                if target_repo_key and (fp := str(w_row.get("fullPath") or "").strip()):
+                    try:
+                        w_key = os.path.realpath(fp).rstrip("/").casefold()
+                    except OSError:
+                        w_key = fp.rstrip("/").casefold()
+                    if w_key == target_repo_key:
+                        w_row["isCurrentRepo"] = True
+                        default_ws_id = default_ws_id or str(w_row.get("id") or "")
+                if ws_tel is not None:
+                    wt = ws_tel.get(str(w_row.get("id") or ""))
+                    wt_d = wt if isinstance(wt, dict) else {}
+                    w_row["sessionCount"] = int(wt_d.get("sessionCount") or 0)
+                    w_row["runningSessionCount"] = int(wt_d.get("runningSessionCount") or 0)
+                    w_row["lastActiveIso"] = str(wt_d.get("lastActiveIso") or "")
+                ws_out.append(w_row)
         out["workspaces"] = ws_out
         if default_ws_id:
             out["defaultWorkspaceId"] = default_ws_id
@@ -2036,29 +3076,57 @@ class SkillManager:
 
         sk_tel = usage_telemetry.get("skills") if isinstance(usage_telemetry.get("skills"), dict) else {}
         mcp_tel = usage_telemetry.get("mcp") if isinstance(usage_telemetry.get("mcp"), dict) else {}
-        empty_u = {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}
-        out["skills"] = [
-            {
-                **sk,
-                "usage": sk_tel.get(str(sk.get("slug") or "").lower())
-                or sk_tel.get(slugify_id(str(sk.get("slug") or "")))
-                or dict(empty_u),
-            }
-            for sk in (out.get("skills") or ())
-        ]
+        sk_list = out.get("skills") or ()
+        sk_meta = meta["skills"] if (meta is not None and len(meta["skills"]) == len(sk_list)) else None
+        if sk_meta is not None:
+            if _no_copy:
+                out["skills"] = [
+                    {**sk, "usage": sk_tel.get(k1) or sk_tel.get(k2) or _EMPTY_USAGE_RO}
+                    for sk, (k1, k2) in zip(sk_list, sk_meta)
+                ]
+            else:
+                out["skills"] = [
+                    {**sk, "usage": sk_tel.get(k1) or sk_tel.get(k2) or {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}}
+                    for sk, (k1, k2) in zip(sk_list, sk_meta)
+                ]
+        else:
+            out["skills"] = [
+                {
+                    **sk,
+                    "usage": sk_tel.get(str(sk.get("slug") or "").lower())
+                    or sk_tel.get(slugify_id(str(sk.get("slug") or "")))
+                    or (_EMPTY_USAGE_RO if _no_copy else {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}}),
+                }
+                for sk in sk_list
+            ]
+
+        mcp_list = out.get("mcpServers") or ()
+        mcp_meta = meta["mcp"] if (meta is not None and len(meta["mcp"]) == len(mcp_list)) else None
         mcp_out = []
-        for m in out.get("mcpServers") or ():
-            srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
-            p_owner = str(m.get("pluginName") or "").strip().lower()
-            u_m = (
-                mcp_tel.get(srv_name)
-                or mcp_tel.get(slugify_id(srv_name))
-                or mcp_tel.get(srv_name.replace("-", "_"))
-                or (mcp_tel.get(p_owner) if p_owner else None)
-                or (mcp_tel.get(slugify_id(p_owner)) if p_owner else None)
-                or dict(empty_u)
-            )
-            mcp_out.append({**m, "usage": u_m})
+        if mcp_meta is not None:
+            for m, (k1, k2, k3, p1, p2) in zip(mcp_list, mcp_meta):
+                u_m = (
+                    mcp_tel.get(k1)
+                    or mcp_tel.get(k2)
+                    or mcp_tel.get(k3)
+                    or (mcp_tel.get(p1) if p1 else None)
+                    or (mcp_tel.get(p2) if p2 else None)
+                    or (_EMPTY_USAGE_RO if _no_copy else {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}})
+                )
+                mcp_out.append({**m, "usage": u_m})
+        else:
+            for m in mcp_list:
+                srv_name = str(m.get("name") or m.get("title") or "").replace("MCP · ", "").strip().lower()
+                p_owner = str(m.get("pluginName") or "").strip().lower()
+                u_m = (
+                    mcp_tel.get(srv_name)
+                    or mcp_tel.get(slugify_id(srv_name))
+                    or mcp_tel.get(srv_name.replace("-", "_"))
+                    or (mcp_tel.get(p_owner) if p_owner else None)
+                    or (mcp_tel.get(slugify_id(p_owner)) if p_owner else None)
+                    or (_EMPTY_USAGE_RO if _no_copy else {"globalSessions": 0, "globalCalls": 0, "lastUsedIso": "", "byWorkspace": {}})
+                )
+                mcp_out.append({**m, "usage": u_m})
         out["mcpServers"] = mcp_out
         out["usageTelemetry"] = {
             "totalSessions": int(usage_telemetry.get("totalSessions") or 0),
@@ -2076,19 +3144,86 @@ class SkillManager:
         default_repo_path: Optional[pathlib.Path] = None,
     ) -> Dict[str, Any]:
         gb_items = global_baseline.get("items") if isinstance(global_baseline, dict) else ()
+        gb_tb = global_baseline.get("tokenBudget") if isinstance(global_baseline, dict) else None
+        gb_tb_key = tuple(gb_tb.items()) if isinstance(gb_tb, dict) else gb_tb
+        gb_sig_tuple = tuple([
+            (
+                it.get("id") or "",
+                it.get("kind") or "",
+                it.get("fullPath") or "",
+                it.get("pluginName") or "",
+                it.get("title") or "",
+                it.get("scope") or "",
+                it.get("excerpt") or "",
+                it.get("subtitle") or "",
+                it.get("origin") or "",
+                it.get("originLabel") or "",
+                it.get("tokens") or 0,
+            )
+            for it in (gb_items or ())
+            if isinstance(it, dict)
+        ])
         inv_key = (
             str(self.home_dir), str(self.code_root), str(self.global_agents_dir), str(self.gemini_dir), str(self.store_dir), str(self.backup_root),
-            tuple((str(ws.get("id") or ""), str(ws.get("fullPath") or ""), int(ws.get("mountedCount") or 0)) for ws in workspaces),
-            tuple((str(it.get("id") or ""), str(it.get("fullPath") or "")) for it in (gb_items or ()) if isinstance(it, dict)),
-            tuple((str(f.get("id") or ""), str(f.get("path") or ""), str(f.get("category") or "")) for f in audit_findings),
+            tuple([
+                (
+                    ws.get("id") or "",
+                    ws.get("label") or "",
+                    ws.get("relPath") or "",
+                    ws.get("fullPath") or "",
+                    int(ws.get("mountedCount") or 0),
+                    ws.get("projectName") or "",
+                    tuple(ws.get("projectFolders") or ()),
+                    tuple(ws["tokenBudget"].items()) if isinstance(ws.get("tokenBudget"), dict) else ws.get("tokenBudget"),
+                )
+                for ws in workspaces
+            ]),
+            gb_sig_tuple,
+            gb_tb_key,
+            tuple([(f.get("id") or "", f.get("path") or "", f.get("category") or "", f.get("title") or "", f.get("detail") or "") for f in audit_findings]),
             os.environ.get("PATH", ""), id(detect_agent_capabilities),
+            _git_env_sig(),
         )
-        now_m = time.monotonic()
         with _MANAGE_INVENTORY_CACHE_LOCK:
             hit = _MANAGE_INVENTORY_CACHE.get(inv_key)
-        if hit is not None and (now_m - hit[1]) < _MANAGE_INVENTORY_CACHE_TTL_SEC and _inv_paths_still_match(hit[0]):
-            return self._attach_usage_telemetry(hit[2], usage_telemetry, _no_copy, default_repo_path=default_repo_path)
+        if hit is not None and _inv_paths_still_match(hit[0], home_dir=self.home_dir):
+            return self._attach_usage_telemetry(hit[1], usage_telemetry, _no_copy, default_repo_path=default_repo_path)
 
+        allow_pc = (
+            detect_agent_capabilities is _ORIG_DETECT_AGENT_CAPS
+            and getattr(self._run_git_safe, "__func__", None) is _ORIG_RUN_GIT_SAFE
+        )
+        pc_key = ""
+        if allow_pc:
+            from . import parse_cache as _pc
+
+            pc_key_obj = (
+                str(self.home_dir), str(self.code_root), str(self.global_agents_dir), str(self.gemini_dir), str(self.store_dir), str(self.backup_root),
+                [(str(ws.get("id") or ""), str(ws.get("label") or ""), str(ws.get("relPath") or ""), str(ws.get("fullPath") or ""), int(ws.get("mountedCount") or 0), ws.get("projectName"), ws.get("projectFolders") or [], ws.get("tokenBudget")) for ws in workspaces],
+                gb_sig_tuple,
+                gb_tb,
+                [(str(f.get("id") or ""), str(f.get("path") or ""), str(f.get("category") or ""), str(f.get("title") or ""), str(f.get("detail") or "")) for f in audit_findings],
+                os.environ.get("PATH", ""),
+                _git_env_sig(),
+            )
+            pc_key = hashlib.sha256(json.dumps(pc_key_obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()[:32]
+            pc_hit = _pc.cache_get(self.home_dir, "manage_inv_v1", "3", pc_key, "v3")
+            if isinstance(pc_hit, dict) and isinstance(pc_hit.get("payload"), dict):
+                w_sig = _deserialize_inv_watched(pc_hit.get("watched"))
+                if w_sig is not None and _inv_paths_still_match(w_sig, home_dir=self.home_dir):
+                    inv_pc = pc_hit["payload"]
+                    with _MANAGE_INVENTORY_CACHE_LOCK:
+                        if len(_MANAGE_INVENTORY_CACHE) >= _MAX_MANAGE_INVENTORY_CACHE_ENTRIES:
+                            _MANAGE_INVENTORY_CACHE.clear()
+                        _MANAGE_INVENTORY_CACHE[inv_key] = (w_sig, inv_pc)
+                    self._register_attach_meta(inv_pc)
+                    return self._attach_usage_telemetry(inv_pc, usage_telemetry, _no_copy, default_repo_path=default_repo_path)
+
+        cfg = self._get_settings()
+        ws_paths_list = [pathlib.Path(ws["fullPath"]) for ws in workspaces]
+        subdir_req_cache: Dict[Any, Any] = {}
+        watched_subdir_stats: List[Tuple[str, int, int, int]] = []
+        watched_extra_skill_dirs: List[str] = []
         store_real = os.path.realpath(str(self.store_dir))
         official_idx = load_official_plugins_index(self.gemini_dir)
         skills_by_real: Dict[str, Dict[str, Any]] = {}
@@ -2098,7 +3233,8 @@ class SkillManager:
         def _ensure_skill(cdir: pathlib.Path, fb_slug: str, _depth: int = 0) -> Optional[Dict[str, Any]]:
             try:
                 rdir = pathlib.Path(os.path.realpath(str(cdir)))
-                if not (sk_md := rdir / "SKILL.md").is_file():
+                sk_md = rdir / "SKILL.md"
+                if not os.path.isfile(str(sk_md)):
                     return None
             except OSError:
                 return None
@@ -2107,7 +3243,9 @@ class SkillManager:
                     return _ensure_skill(pathlib.Path(m_cp), str(mm.get("slug") or fb_slug or rdir.name), _depth + 1)
             if (rk := str(rdir)) in skills_by_real:
                 return skills_by_real[rk]
-            txt = sk_md.read_text(encoding="utf-8", errors="replace")
+            txt = read_text_stat_cached(sk_md)
+            if txt is None:
+                return None
             slug = safe_slug(fb_slug or rdir.name)
             _, name, desc = _parse_skill_metadata(txt, slug)
             in_store = _is_within(rk, store_real) and rk != store_real
@@ -2153,9 +3291,15 @@ class SkillManager:
 
         try:
             if self.store_dir.is_dir():
-                for e in sorted(self.store_dir.iterdir(), key=lambda x: x.name):
-                    if not e.name.startswith(".") and e.is_dir():
-                        _ensure_skill(e, e.name)
+                with os.scandir(str(self.store_dir)) as it:
+                    store_entries = sorted(it, key=lambda x: x.name)
+                for se in store_entries:
+                    if not se.name.startswith("."):
+                        try:
+                            if se.is_dir(follow_symlinks=True):
+                                _ensure_skill(pathlib.Path(se.path), se.name)
+                        except OSError:
+                            continue
         except OSError as exc:
             _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
 
@@ -2174,48 +3318,71 @@ class SkillManager:
         for sk_dir, agent, bridged in ((g_a, "antigravity", False), (self.home_dir / ".codex" / "skills", "codex", False), (g_c, "claude", _is_bridged_dir(g_c, g_a))):
             try:
                 if sk_dir.is_dir():
-                    for e in sorted(sk_dir.iterdir(), key=lambda x: x.name):
-                        if e.name.startswith("."):
+                    with os.scandir(str(sk_dir)) as it:
+                        sk_entries = sorted(it, key=lambda x: x.name)
+                    for ent in sk_entries:
+                        if ent.name.startswith("."):
                             continue
+                        watched_extra_skill_dirs.append(ent.path)
+                        e = pathlib.Path(ent.path)
                         marker = self._read_managed_marker(e)
                         if marker and (m_cp := str(marker.get("canonicalPath") or "").strip()) and pathlib.Path(m_cp).is_dir():
-                            if (rec := _ensure_skill(pathlib.Path(m_cp), str(marker.get("slug") or e.name))) is not None:
+                            if (rec := _ensure_skill(pathlib.Path(m_cp), str(marker.get("slug") or ent.name))) is not None:
                                 if not (agent == "antigravity" and rec["canonicalPath"] in gm_real):
                                     prim = not bridged
                                     df, dk = _inspect_drift(m_cp, e, marker) if prim else (False, "")
                                     _add_mount(rec, "global", agent, e, shared=bridged, via_c=prim, drifted=df, dkind=dk)
-                        elif (rec := _ensure_skill(e, e.name)) is not None:
+                        elif (rec := _ensure_skill(e, ent.name)) is not None:
                             if not (agent == "antigravity" and rec["canonicalPath"] in gm_real):
                                 _add_mount(rec, "global", agent, e, shared=bridged)
             except OSError:
                 continue
 
         def _scan_scope(scope: str, base: pathlib.Path, ws_id: str, ws_lbl: str, rel_dir: str = "") -> None:
-            mpath, mset = base / ".agents" / "skills.json", set()
-            for ms, md, mp in iter_skills_from_manifest(mpath, mpath.parent, self.home_dir, skip_symlinks=True):
-                marker = self._read_managed_marker(md)
-                if marker and (m_cp := str(marker.get("canonicalPath") or "").strip()) and pathlib.Path(m_cp).is_dir():
-                    if (rec := _ensure_skill(pathlib.Path(m_cp), str(marker.get("slug") or ms))) is not None and rec["canonicalPath"] not in mset:
-                        df, dk = _inspect_drift(m_cp, md, marker)
-                        _add_mount(rec, scope, "antigravity", md, ws_id, ws_lbl, rel_dir, via_c=True, drifted=df, dkind=dk)
-                elif (rec := _ensure_skill(md, ms)) is not None:
-                    mset.add(rec["canonicalPath"])
-                    _add_mount(rec, scope, "antigravity", mp, ws_id, ws_lbl, rel_dir, via_m=True)
-            a_sk, c_sk = base / ".agents" / "skills", base / ".claude" / "skills"
-            for sk_dir, agent, bridged in ((a_sk, "antigravity", False), (c_sk, "claude", _is_bridged_dir(c_sk, a_sk))):
+            base_str = str(base)
+            has_ag_dir = os.path.isdir(os.path.join(base_str, ".agents"))
+            has_cl_dir = os.path.isdir(os.path.join(base_str, ".claude"))
+            if not has_ag_dir and not has_cl_dir:
+                return
+            mset: Set[str] = set()
+            if has_ag_dir:
+                mpath = base / ".agents" / "skills.json"
+                if os.path.isfile(str(mpath)):
+                    for ms, md, mp in iter_skills_from_manifest(mpath, mpath.parent, self.home_dir, skip_symlinks=True):
+                        marker = self._read_managed_marker(md)
+                        if marker and (m_cp := str(marker.get("canonicalPath") or "").strip()) and pathlib.Path(m_cp).is_dir():
+                            if (rec := _ensure_skill(pathlib.Path(m_cp), str(marker.get("slug") or ms))) is not None and rec["canonicalPath"] not in mset:
+                                df, dk = _inspect_drift(m_cp, md, marker)
+                                _add_mount(rec, scope, "antigravity", md, ws_id, ws_lbl, rel_dir, via_c=True, drifted=df, dkind=dk)
+                        elif (rec := _ensure_skill(md, ms)) is not None:
+                            mset.add(rec["canonicalPath"])
+                            _add_mount(rec, scope, "antigravity", mp, ws_id, ws_lbl, rel_dir, via_m=True)
+            a_sk = base / ".agents" / "skills"
+            c_sk = base / ".claude" / "skills"
+            targets_sc: List[Tuple[pathlib.Path, str, bool]] = []
+            if has_ag_dir:
+                targets_sc.append((a_sk, "antigravity", False))
+            if has_cl_dir:
+                targets_sc.append((c_sk, "claude", _is_bridged_dir(c_sk, a_sk)))
+            for sk_dir, agent, bridged in targets_sc:
                 try:
-                    if not sk_dir.is_dir():
+                    sk_str = str(sk_dir)
+                    if not os.path.isdir(sk_str):
                         continue
-                    for e in sorted(sk_dir.iterdir(), key=lambda x: x.name):
-                        if e.name.startswith("."):
+                    with os.scandir(sk_str) as it:
+                        sk_entries = sorted(it, key=lambda x: x.name)
+                    for ent in sk_entries:
+                        if ent.name.startswith("."):
                             continue
+                        watched_extra_skill_dirs.append(ent.path)
+                        e = pathlib.Path(ent.path)
                         marker = self._read_managed_marker(e) if (agent == "antigravity" or bridged) else None
                         if marker and marker.get("canonicalPath") and pathlib.Path(str(marker["canonicalPath"])).is_dir():
-                            if (rec := _ensure_skill(pathlib.Path(str(marker["canonicalPath"])), str(marker.get("slug") or e.name))) is not None:
+                            if (rec := _ensure_skill(pathlib.Path(str(marker["canonicalPath"])), str(marker.get("slug") or ent.name))) is not None:
                                 prim = agent == "antigravity" and not bridged
                                 df, dk = _inspect_drift(str(marker["canonicalPath"]), e, marker) if prim else (False, "")
                                 _add_mount(rec, scope, agent, e, ws_id, ws_lbl, rel_dir, shared=bridged, via_c=prim, drifted=df, dkind=dk)
-                        elif (rec := _ensure_skill(e, e.name)) is not None:
+                        elif (rec := _ensure_skill(e, ent.name)) is not None:
                             eff_a = "codex" if (agent == "antigravity" and rec["canonicalPath"] in mset) else agent
                             _add_mount(rec, scope, eff_a, e, ws_id, ws_lbl, rel_dir, shared=bridged)
                 except OSError:
@@ -2224,7 +3391,7 @@ class SkillManager:
         for ws in workspaces:
             wp = pathlib.Path(ws["fullPath"])
             _scan_scope("workspace", wp, ws["id"], ws["label"])
-            for sp, rdir in self._iter_workspace_subdirs(wp):
+            for sp, rdir in self._iter_workspace_subdirs(wp, settings=cfg, req_cache=subdir_req_cache, watched_out=watched_subdir_stats):
                 _scan_scope("subdir", sp, ws["id"], ws["label"], rdir)
 
         for it in gb_items or ():
@@ -2271,37 +3438,56 @@ class SkillManager:
         managed_rules, seen_rules = [], set()
         r_orig, r_lbl = resolve_rule_origin()
 
-        def _add_rule(rpath: pathlib.Path, title: str, scope: str, slbl: str, ws_id: str, ws_lbl: str) -> None:
+        def _add_rule(
+            rpath: pathlib.Path,
+            title: str,
+            scope: str,
+            slbl: str,
+            ws_id: str,
+            ws_lbl: str,
+            rule_root: pathlib.Path,
+        ) -> None:
             try:
-                if not rpath.is_file() or (rr := os.path.realpath(str(rpath))) in seen_rules:
+                p_str = str(rpath)
+                if not os.path.isfile(p_str) or (rr := os.path.realpath(p_str)) in seen_rules:
                     return
                 seen_rules.add(rr)
-                with rpath.open("rb") as stream:
+                with open(p_str, "rb") as stream:
                     raw = stream.read(MAX_RULE_CONTENT_BYTES + 1)
                 raw_txt = raw[:MAX_RULE_CONTENT_BYTES].decode("utf-8", errors="replace")
-                ro = (not os.access(rpath, os.W_OK) or len(raw) > MAX_RULE_CONTENT_BYTES
-                      or self._is_allowed_rule_path(str(rpath), workspaces) is None)
+                ro = (
+                    not os.access(p_str, os.W_OK)
+                    or len(raw) > MAX_RULE_CONTENT_BYTES
+                    or not direct_config_path(rpath, rule_root)
+                )
             except OSError:
                 return
             managed_rules.append({
                 "id": f"rule-{slugify_id((ws_id or 'global') + '-' + rpath.parent.name + '-' + rpath.name)}", "title": title, "scope": scope, "scopeLabel": slbl,
                 "revision": hashlib.sha256(raw).hexdigest(),
-                "workspaceId": ws_id, "workspaceLabel": ws_lbl, "origin": r_orig, "originLabel": r_lbl, "path": str(rpath),
+                "workspaceId": ws_id, "workspaceLabel": ws_lbl, "origin": r_orig, "originLabel": r_lbl, "path": p_str,
                 "displayPath": display_path(rpath, self.home_dir), "lines": _line_count_text(raw_txt), "tokens": max(1, len(raw_txt) // 4),
                 "readOnlyOnDisk": ro, "content": raw_txt, "fileUrl": to_file_url(rpath),
             })
 
         for path in self._global_rules():
-            _add_rule(path, f"{path.name} Global Rules", "global", "Global Rule", "", "Global")
+            if os.path.isfile(str(path)):
+                _add_rule(path, f"{path.name} Global Rules", "global", "Global Rule", "", "Global", self.home_dir)
         for ws in workspaces:
-            wp = pathlib.Path(ws["fullPath"])
+            wp_str = ws["fullPath"]
+            wp = pathlib.Path(wp_str)
             for fn in ("AGENTS.md", "AGENTS.override.md", "GEMINI.md", "CLAUDE.md", ".claude/CLAUDE.md"):
-                _add_rule(wp / fn, f"{ws['label']} · {fn}", "workspace", "Workspace Rule", ws["id"], ws["label"])
+                cand_s = os.path.join(wp_str, fn)
+                if os.path.isfile(cand_s):
+                    _add_rule(pathlib.Path(cand_s), f"{ws['label']} · {fn}", "workspace", "Workspace Rule", ws["id"], ws["label"], wp)
             try:
-                if (rd := wp / ".agents" / "rules").is_dir():
-                    for rf in sorted(rd.iterdir(), key=lambda x: x.name):
-                        if not rf.name.startswith(".") and rf.suffix.lower() == ".md":
-                            _add_rule(rf, f"{ws['label']} · {rf.name}", "workspace", "Workspace Rule", ws["id"], ws["label"])
+                rd_str = os.path.join(wp_str, ".agents", "rules")
+                if os.path.isdir(rd_str):
+                    with os.scandir(rd_str) as it:
+                        r_entries = sorted(it, key=lambda x: x.name)
+                    for re_ent in r_entries:
+                        if not re_ent.name.startswith(".") and re_ent.name.lower().endswith(".md"):
+                            _add_rule(pathlib.Path(re_ent.path), f"{ws['label']} · {re_ent.name}", "workspace", "Workspace Rule", ws["id"], ws["label"], wp)
             except OSError as exc:
                 _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
 
@@ -2328,33 +3514,66 @@ class SkillManager:
 
         _add_hooks(scan_configured_hooks(self.home_dir, self.gemini_dir, None), "", "Global")
         for ws in workspaces:
-            _add_hooks(scan_configured_hooks(self.home_dir, self.gemini_dir, pathlib.Path(ws["fullPath"])), ws["id"], ws["label"])
+            _add_hooks(scan_configured_hooks(self.home_dir, self.gemini_dir, pathlib.Path(ws["fullPath"]), include_global=False), ws["id"], ws["label"])
 
-        cfg = self._get_settings()
+        git_ignore_map, git_ignore_watched = self._inspect_workspaces_git_ignore_batch(ws_paths_list)
+        codex_watched: List[str] = []
+        codex_catalog = _codex_skill_catalog(self.home_dir, watched_out=codex_watched)
+
         inv_payload = {
             "storeDir": str(self.store_dir), "storeDisplayPath": display_home_path(self.store_dir, self.home_dir),
             "configInfo": cfg.to_config_info(home_dir=self.home_dir, store_dir=self.store_dir, backup_root=self.backup_root, code_root=self.code_root),
             "agentCapabilities": detect_agent_capabilities(self.home_dir),
             "skills": managed_skills, "rules": managed_rules, "hooks": managed_hooks,
-            "codexCatalog": _codex_skill_catalog(self.home_dir),
+            "codexCatalog": codex_catalog,
             "plugins": [dict(it) for it in (gb_items or ()) if isinstance(it, dict) and it.get("kind") == "plugin"],
             "mcpServers": [dict(it) for it in (gb_items or ()) if isinstance(it, dict) and it.get("kind") == "mcp"],
             "projects": discover_projects(self.gemini_dir),
             "tokenBudget": global_baseline.get("tokenBudget") if isinstance(global_baseline, dict) else None,
-            "workspaces": [{"id": ws["id"], "label": ws["label"], "relPath": ws["relPath"], "fullPath": ws["fullPath"], "mountedCount": int(ws.get("mountedCount") or 0), "projectName": ws.get("projectName"), "projectFolders": ws.get("projectFolders") or [], "tokenBudget": ws.get("tokenBudget"), **self._inspect_workspace_git_ignore(pathlib.Path(ws["fullPath"]))} for ws in workspaces],
+            "workspaces": [
+                {
+                    "id": ws["id"], "label": ws["label"], "relPath": ws["relPath"], "fullPath": ws["fullPath"],
+                    "mountedCount": int(ws.get("mountedCount") or 0), "projectName": ws.get("projectName"),
+                    "projectFolders": ws.get("projectFolders") or [], "tokenBudget": ws.get("tokenBudget"),
+                    **git_ignore_map.get(ws["fullPath"], {"isGitRepo": False, "agentsIgnored": True, "gitExcludePath": ""}),
+                }
+                for ws in workspaces
+            ],
             "auditFindings": list(audit_findings),
         }
 
         watched = [
             *(str(p) for p in self._global_rules()), *(str(p) for p, _ in hook_files(self.home_dir, self.gemini_dir)),
-            str(self.store_dir), str(self.gemini_dir / "GEMINI.md"), str(self.gemini_dir / "config" / "skills.json"),
-            str(self.gemini_dir / "config" / "config.json"), str(self.global_agents_dir / "skills"), str(self.global_agents_dir / "hooks.json"),
-            str(self.home_dir / ".claude" / "skills"), str(self.home_dir / ".claude" / "settings.json"),
-            str(self.home_dir / ".codex" / "skills"), str(self.home_dir / ".config" / "agent-lens" / "settings.json"),
+            *(str(it["fullPath"]) for it in (gb_items or ()) if isinstance(it, dict) and it.get("fullPath")),
+            str(self.store_dir), str(self.gemini_dir), str(self.gemini_dir / "GEMINI.md"),
+            str(self.gemini_dir / "config"), str(self.gemini_dir / "config" / "skills.json"),
+            str(self.gemini_dir / "config" / "config.json"), str(self.gemini_dir / "config" / "mcp_config.json"),
+            str(self.gemini_dir / "config" / "projects"),
+            str(self.gemini_dir / "antigravity"), str(self.gemini_dir / "antigravity" / "mcp_config.json"),
+            str(self.global_agents_dir), str(self.global_agents_dir / "skills"), str(self.global_agents_dir / "hooks.json"),
+            str(self.home_dir / ".claude"), str(self.home_dir / ".claude" / "skills"), str(self.home_dir / ".claude" / "settings.json"),
+            str(self.home_dir / ".codex"), str(self.home_dir / ".codex" / "skills"),
+            str(self.home_dir / ".config"), str(self.home_dir / ".config" / "agent-lens"),
+            str(self.home_dir / ".config" / "agent-lens" / "settings.json"),
+            *codex_watched,
+            *git_ignore_watched,
+            *watched_extra_skill_dirs,
         ]
+        try:
+            if (pdir := self.gemini_dir / "config" / "projects").is_dir():
+                watched.extend(str(pf) for pf in sorted(pdir.glob("*.json"), key=lambda x: x.name))
+        except OSError as exc:
+            _LOG.debug("Ignored %s: %s", type(exc).__name__, exc)
         for ws in workspaces:
             wp = pathlib.Path(ws["fullPath"])
-            watched.extend(str(wp / s) for s in ("AGENTS.md", "GEMINI.md", "CLAUDE.md", "AGENTS.override.md", ".claude/CLAUDE.md", ".claude/settings.local.json", ".codex/hooks.json", ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".agents/hooks.json", ".claude/skills", ".claude/settings.json", ".gemini/settings.json", ".gitignore"))
+            watched.extend(str(wp / s) for s in (
+                "AGENTS.md", "GEMINI.md", "CLAUDE.md", "AGENTS.override.md",
+                ".claude", ".claude/CLAUDE.md", ".claude/skills", ".claude/settings.json", ".claude/settings.local.json",
+                ".codex", ".codex/hooks.json",
+                ".gemini", ".gemini/settings.json",
+                ".agents", ".agents/rules", ".agents/skills", ".agents/skills.json", ".agents/hooks.json",
+                ".gitignore",
+            ))
             if (ep := _resolve_local_git_exclude_path(wp)) is not None:
                 watched.append(str(ep))
 
@@ -2381,11 +3600,19 @@ class SkillManager:
                     _watch_dir(lp) if m.get("viaCopy") else watched.append(lp)
         watched.extend(str(r["path"]) for r in managed_rules if r.get("path"))
         watched.extend(str(h["filePath"]) for h in managed_hooks if h.get("filePath"))
-        sig = _inv_paths_sig(list(dict.fromkeys(watched)))
+        # Merge already-stat'd subdir entries with remaining paths and prune redundant ENOENT children
+        sub_sig_map = {t[0]: t for t in watched_subdir_stats}
+        extra_w = [p for p in dict.fromkeys(watched) if p not in sub_sig_map]
+        sig = prune_redundant_missing_watched(list(sub_sig_map.values()) + list(_inv_paths_sig(extra_w, home_dir=self.home_dir)))
         with _MANAGE_INVENTORY_CACHE_LOCK:
             if len(_MANAGE_INVENTORY_CACHE) >= _MAX_MANAGE_INVENTORY_CACHE_ENTRIES:
                 _MANAGE_INVENTORY_CACHE.clear()
-            _MANAGE_INVENTORY_CACHE[inv_key] = (sig, time.monotonic(), copy.deepcopy(inv_payload))
+            _MANAGE_INVENTORY_CACHE[inv_key] = (sig, inv_payload)
+        self._register_attach_meta(inv_payload)
+        if allow_pc and pc_key:
+            from . import parse_cache as _pc
+
+            _pc.cache_put(self.home_dir, "manage_inv_v1", "3", pc_key, "v3", {"watched": [list(t) for t in sig], "payload": inv_payload})
         return self._attach_usage_telemetry(inv_payload, usage_telemetry, _no_copy, default_repo_path=default_repo_path)
 
     def _is_allowed_dangling_symlink(self, p: pathlib.Path, workspaces: Sequence[WorkspaceNode]) -> bool:
@@ -2681,3 +3908,6 @@ class SkillManager:
             else:
                 errors.append(f"{slug}: {res.get('error') or 'Install failed'}")
         return {"ok": len(errors) == 0, "dryRun": False, "installed": installed, "updated": updated, "skipped": skipped, "skippedWorkspaces": sorted(all_skipped), "errors": errors, "backupDirs": bdirs}
+
+
+_ORIG_RUN_GIT_SAFE = SkillManager._run_git_safe

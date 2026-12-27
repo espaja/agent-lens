@@ -11,7 +11,6 @@ import {
   X,
 } from "lucide-react";
 import { useLocale } from "../i18n/locale";
-import "../styles/replay.css";
 
 type Packet = {
   id: number;

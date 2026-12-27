@@ -31,8 +31,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         prog="backread",
         description="Backread local workbench and session profiler.",
         epilog=(
-            "Also available: goal, intake, recent, usage, menubar, sync-sessions, matters, "
-            "write-card, replay, release:host. Run a command with --help for details."
+            "Also available: checkup, goal, intake, recent, usage, menubar, sync-sessions, matters, "
+            "write-card, replay, workflow, release:host. Run a command with --help for details."
         ),
     )
     sub = parser.add_subparsers(dest="command")
@@ -67,6 +67,14 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     eff_argv = list(argv) if argv is not None else sys.argv[1:]
+    if eff_argv and eff_argv[0] == "workflow":
+        if len(eff_argv) > 1 and eff_argv[1] in ("status", "enable", "disable"):
+            from .workflow_rules import main as configure_workflow
+
+            return configure_workflow(eff_argv[1:])
+        from .workflow import main as advise_workflow
+
+        return advise_workflow(eff_argv[1:])
     if eff_argv and eff_argv[0] in _MATTER_LEDGER_COMMANDS:
         from .matter_ledger.cli import cli_main as ledger_cli_main
 

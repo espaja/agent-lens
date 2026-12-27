@@ -1,5 +1,6 @@
 import { HookEditor } from "./HookEditor";
-import { ObserverSettings } from "./ObserverSettings";
+import { ObserverSettings, type ObserverInitialData } from "./ObserverSettings";
+import { formatGroupedInt } from "../../utils/timeLabels";
 import {
   useCallback,
   useEffect,
@@ -97,6 +98,9 @@ export interface ManagePatchbayProps {
   onOpenInstall: () => void;
   onOpenBundle: () => void;
   onOpenHealth: () => void;
+  checkupActiveCount?: number;
+  checkupOverdue?: boolean;
+  observerData?: ObserverInitialData;
 }
 
 type ScopeSocketState = "mounted" | "inherited" | "drifted" | "empty";
@@ -104,7 +108,7 @@ type GlobalLibraryFilter = "all" | "mounted" | "unmounted";
 
 const fmtInt = (n?: number) =>
   typeof n === "number" && Number.isFinite(n)
-    ? Math.max(0, Math.round(n)).toLocaleString()
+    ? formatGroupedInt(Math.max(0, Math.round(n)))
     : "0";
 
 function isHostBundledSkill(sk: ManagedSkill): boolean {
@@ -1047,6 +1051,9 @@ export function ManagePatchbay({
   onOpenInstall,
   onOpenBundle,
   onOpenHealth,
+  checkupActiveCount = 0,
+  checkupOverdue = false,
+  observerData,
 }: ManagePatchbayProps) {
   const locale = useLocale();
   const tx = (k: string, vars?: Record<string, string | number>) => t(k, vars, locale);
@@ -1906,17 +1913,21 @@ export function ManagePatchbay({
               )}
             </div>
 
-            {findings.length > 0 && (
-              <button
-                type="button"
-                data-manage-tab="health"
-                className="pb-health-btn has-issues"
-                onClick={onOpenHealth}
-              >
-                <AlertTriangle size={13} aria-hidden="true" />
-                <span>{tx("manage.patchbay.cleanupBtn", { count: findings.length })}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              data-manage-tab="health"
+              className={`pb-health-btn${findings.length > 0 || checkupActiveCount > 0 || checkupOverdue ? " has-issues" : ""}`}
+              onClick={onOpenHealth}
+            >
+              <AlertTriangle size={13} aria-hidden="true" />
+              <span>
+                {findings.length > 0 || checkupActiveCount > 0
+                  ? tx("manage.patchbay.cleanupBtn", { count: Math.max(findings.length, checkupActiveCount) })
+                  : locale === "zh-CN"
+                    ? checkupOverdue ? "周检待运行" : "健康体检"
+                    : checkupOverdue ? "Checkup due" : "Checkup"}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -3150,7 +3161,7 @@ export function ManagePatchbay({
                     })}
                   </div>
                 )}
-                {showHooks && <ObserverSettings onMutated={onMutated} />}
+                {showHooks && <ObserverSettings onMutated={onMutated} externalData={observerData} />}
               </section>
             )}
           </div>

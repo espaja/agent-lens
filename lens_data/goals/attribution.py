@@ -30,6 +30,11 @@ from ..usage_stats import (
     resolve_model_pricing,
     sync_usage_index,
 )
+from ..workspace_artifacts import (
+    ARTIFACT_DIR_NAME,
+    TASK_TAG_RE,
+    discover_workspace_artifacts,
+)
 from .contract import (
     _load_binding_row,
     _sync_revision_and_read,
@@ -39,6 +44,7 @@ from .db import open_goals_db, open_goals_db_ro, utc_now_iso
 from .worktrees import snapshot_and_diff_worktrees
 
 _GOAL_TAG_RE = re.compile(r"\[goal:([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]", re.IGNORECASE)
+_TASK_TAG_RE = TASK_TAG_RE
 _EXIT_CODE_RE = re.compile(r"(?:exit(?:ed)?(?:\s+with)?\s+code|exit_code|returncode)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 _VERIFY_CMD_RE = re.compile(
     r"\b(pytest|unittest|compileall|merge_gate|fast_gate|ast-grep|tsc\b|vitest|jest|"
@@ -200,6 +206,8 @@ def _extract_file_observation(provider: str, session_id: str, path: pathlib.Path
     pending_cmds: Dict[str, Dict[str, Any]] = {}
     commands: List[Dict[str, Any]] = []
     cwd = ""
+    git_branch = ""
+    head_sha = ""
     first_ts: Optional[float] = None
     last_ts: Optional[float] = None
     turn_idx = 0
@@ -292,6 +300,18 @@ def _extract_file_observation(provider: str, session_id: str, path: pathlib.Path
             ts_val = _note_ts(ev.get("timestamp") or ev.get("created_at") or ev.get("time"))
             if not cwd and isinstance(ev.get("cwd"), str) and ev["cwd"].strip():
                 cwd = ev["cwd"].strip()
+            if not git_branch:
+                for bk in ("gitBranch", "git_branch", "branch"):
+                    bv = ev.get(bk)
+                    if isinstance(bv, str) and bv.strip():
+                        git_branch = bv.strip()
+                        break
+            if not head_sha:
+                for sk in ("headSha", "commitSha", "commit_hash", "gitCommit"):
+                    sv = ev.get(sk)
+                    if isinstance(sv, str) and sv.strip():
+                        head_sha = sv.strip()
+                        break
             ev_type = str(ev.get("type") or "")
 
             if provider == "codex":
@@ -299,6 +319,17 @@ def _extract_file_observation(provider: str, session_id: str, path: pathlib.Path
                 if ev_type == "session_meta":
                     if not cwd and isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
                         cwd = payload["cwd"].strip()
+                    git_meta = payload.get("git") if isinstance(payload.get("git"), dict) else {}
+                    if not git_branch:
+                        for bv in (git_meta.get("branch"), payload.get("git_branch"), payload.get("gitBranch")):
+                            if isinstance(bv, str) and bv.strip():
+                                git_branch = bv.strip()
+                                break
+                    if not head_sha:
+                        for sv in (git_meta.get("commit_hash"), git_meta.get("commitHash"), payload.get("headSha")):
+                            if isinstance(sv, str) and sv.strip():
+                                head_sha = sv.strip()
+                                break
                 elif ev_type == "message" and ev.get("role") == "user":
                     _record_user(message_text(ev.get("content")), ts_val)
                 elif ev_type == "event_msg" and payload.get("type") == "user_message":
@@ -420,6 +451,8 @@ def _extract_file_observation(provider: str, session_id: str, path: pathlib.Path
         "rawSessionId": _canonical_sid(provider, session_id),
         "title": scrub_sensitive_text(title)[:120],
         "cwd": scrub_sensitive_text(cwd)[:512] if cwd else "",
+        "gitBranch": scrub_sensitive_text(git_branch)[:160] if git_branch else "",
+        "headSha": head_sha[:64] if head_sha else "",
         "firstTs": first_ts or 0.0,
         "lastTs": last_ts or 0.0,
         "totalTurns": max(1, len(user_turns)),
@@ -610,9 +643,13 @@ def _evaluate_session_match(
     linked_session_ids: Sequence[str],
     binding_started_ts: float,
     resolved_cutoff_ts: Optional[float],
+    active_task_ids: Sequence[str] = (),
+    artifact_roots: Sequence[str] = (),
+    artifact_handoff_sids: Sequence[str] = (),
 ) -> Optional[Tuple[str, str, int, int, Optional[float], Optional[float]]]:
     """Classify a session observation into (auto_level, reason, turn_start, turn_end, start_ts, end_ts) or None."""
     target_code = matter_code.strip().lower()
+    target_tasks = {str(t).strip().lower() for t in active_task_ids if str(t).strip()}
     raw_sid = str(payload.get("rawSessionId") or "")
     disp_sid = str(payload.get("sessionId") or "")
     first_ts = float(payload.get("firstTs") or 0.0)
@@ -620,6 +657,7 @@ def _evaluate_session_match(
     total_turns = max(1, int(payload.get("totalTurns") or 1))
     user_turns = payload.get("userTurns") or []
     read_paths = payload.get("readPaths") or []
+    edited_paths = payload.get("editedPaths") or []
     cwd = str(payload.get("cwd") or "")
     md_real = _norm_path(md_path)
 
@@ -632,6 +670,7 @@ def _evaluate_session_match(
     end_turn_idx: int = total_turns
     start_ts: Optional[float] = None
     end_ts: Optional[float] = None
+    has_other_goal_tag = False
     for ut in user_turns:
         txt = str(ut.get("text") or "")
         t_no = int(ut.get("turn") or 1)
@@ -641,6 +680,8 @@ def _evaluate_session_match(
             if target_code in tags:
                 matching_turn_idx = t_no
                 start_ts = float(t_ts) if isinstance(t_ts, (int, float)) else None
+            elif tags:
+                has_other_goal_tag = True
         else:
             # If user explicitly switched to a different goal later in the same session, stop range before that turn
             other_tags = [tg for tg in tags if tg != target_code]
@@ -659,10 +700,48 @@ def _evaluate_session_match(
             end_ts,
         )
 
-    # 2. Explicit session link already recorded in Matter traces/resumePoint
+    # 1b. Trusted `[task:<task_id>]` anchor matching workspace `.agent-artifacts/` tasks (turn-range scoped)
+    if target_tasks and not has_other_goal_tag:
+        task_match_turn: Optional[int] = None
+        task_match_id = ""
+        task_end_turn = total_turns
+        task_start_ts: Optional[float] = None
+        task_end_ts: Optional[float] = None
+        for ut in user_turns:
+            txt = str(ut.get("text") or "")
+            t_no = int(ut.get("turn") or 1)
+            t_ts = ut.get("ts")
+            t_tags = [m.lower() for m in _TASK_TAG_RE.findall(txt)]
+            if task_match_turn is None:
+                hit_tid = next((tg for tg in t_tags if tg in target_tasks), "")
+                if hit_tid:
+                    task_match_turn = t_no
+                    task_match_id = hit_tid
+                    task_start_ts = float(t_ts) if isinstance(t_ts, (int, float)) else None
+            else:
+                other_t = [tg for tg in t_tags if tg != task_match_id]
+                if other_t and task_match_id not in t_tags:
+                    task_end_turn = max(task_match_turn, t_no - 1)
+                    task_end_ts = float(t_ts) if isinstance(t_ts, (int, float)) else None
+                    break
+        if task_match_turn is not None:
+            return (
+                "linked",
+                f"Trusted [task:{task_match_id}] anchor in turn {task_match_turn}",
+                task_match_turn,
+                task_end_turn,
+                task_start_ts,
+                task_end_ts,
+            )
+
+    # 2. Explicit session link already recorded in Matter traces/resumePoint or `.agent-artifacts/handoffs.jsonl`
     norm_linked = {_canonical_sid("", s).lower() for s in linked_session_ids if s}
     if (raw_sid.lower() in norm_linked) or (disp_sid.lower() in norm_linked):
         return ("linked", "Explicitly referenced by Matter trace/resume link", 1, total_turns, None, None)
+
+    norm_ho_sids = {_canonical_sid("", s).lower() for s in artifact_handoff_sids if s}
+    if not has_other_goal_tag and ((raw_sid.lower() in norm_ho_sids) or (disp_sid.lower() in norm_ho_sids)):
+        return ("linked", "Explicitly recorded in .agent-artifacts/handoffs.jsonl", 1, total_turns, None, None)
 
     # 3. Observed contact with the exact bound Goal Markdown path
     norm_reads = {_norm_path(p) for p in read_paths if p}
@@ -681,6 +760,41 @@ def _evaluate_session_match(
                 float(t_ts) if isinstance(t_ts, (int, float)) else None,
                 None,
             )
+
+    # 3b. Observed contact with workspace `.agent-artifacts/` files in bound repositories
+    if artifact_roots and not has_other_goal_tag:
+        norm_art_roots = [_norm_path(r) for r in artifact_roots if r]
+        all_touched = [*read_paths, *edited_paths]
+        for raw_tp in all_touched:
+            tp_s = str(raw_tp or "").strip()
+            if not tp_s:
+                continue
+            if os.path.isabs(tp_s):
+                ntp = _norm_path(tp_s)
+                for aroot in norm_art_roots:
+                    if aroot and (ntp == aroot or ntp.startswith(aroot + os.sep)):
+                        rel_hint = ntp[len(aroot) + 1 :].replace("\\", "/") if ntp.startswith(aroot + os.sep) else ARTIFACT_DIR_NAME
+                        return (
+                            "observed",
+                            f"Session touched workspace artifact ({ARTIFACT_DIR_NAME}/{rel_hint})",
+                            1,
+                            total_turns,
+                            None,
+                            None,
+                        )
+            else:
+                cleaned_rel = tp_s.replace("\\", "/").lstrip("./")
+                if cleaned_rel.startswith(f"{ARTIFACT_DIR_NAME}/") and (
+                    not cwd or _is_within_any(cwd, [*allowed_repos, *worktree_paths])
+                ):
+                    return (
+                        "observed",
+                        f"Session touched workspace artifact ({cleaned_rel})",
+                        1,
+                        total_turns,
+                        None,
+                        None,
+                    )
 
     # 4. Weak signal (`candidate`): unanchored session inside allowed repo/worktree during active window
     in_window = (last_ts <= 0.0) or (last_ts >= (binding_started_ts - 60.0))
@@ -1058,7 +1172,13 @@ def build_goal_effects_projection(
                 "byAgent": [],
                 "coverage": "unavailable",
             },
-            "verification": {"suggestedVerifyCmd": None, "commandRisk": None, "observedRuns": []},
+            "verification": {
+                "suggestedVerifyCmd": None,
+                "commandRisk": None,
+                "observedRuns": [],
+                "scriptEvidence": [],
+                "flaggedEvidence": [],
+            },
             "alerts": [],
             "candidates": [],
             "providerCoverage": provider_cov,
@@ -1128,6 +1248,63 @@ def build_goal_effects_projection(
         ).fetchall()
         known_wt_paths = [str(r["worktree_path"]) for r in wt_rows if r["worktree_path"]]
 
+        # Read-only discovery of `.agent-artifacts/` in allowed repos (tasks, handoffs, script evidence)
+        artifact_roots: List[str] = []
+        discovered_task_ids: Set[str] = set()
+        artifact_handoff_sids: List[str] = []
+        raw_script_evidence: List[Dict[str, Any]] = []
+        md_bound_task_id = ""
+        md_norm_posix = _norm_path(md_path).replace("\\", "/")
+        art_tasks_marker = f"/{ARTIFACT_DIR_NAME}/tasks/"
+        if art_tasks_marker in md_norm_posix:
+            after_marker = md_norm_posix.split(art_tasks_marker, 1)[1]
+            if after_marker:
+                md_bound_task_id = after_marker.split("/", 1)[0].strip().lower()
+        explicit_contract_tasks = {
+            m.lower()
+            for m in _TASK_TAG_RE.findall(
+                f"{contract_content}\n{matter.get('displayTitle') or ''}\n{matter.get('currentBrief') or ''}"
+            )
+        }
+        scoped_task_filter: Set[str] = set()
+        if md_bound_task_id:
+            scoped_task_filter.add(md_bound_task_id)
+        elif explicit_contract_tasks:
+            scoped_task_filter.update(explicit_contract_tasks)
+
+        seen_art_dirs: Set[str] = set()
+        for repo_cand in allowed_repos:
+            try:
+                disc = discover_workspace_artifacts(repo_cand, home_dir=eff_home)
+            except Exception:
+                continue
+            if not disc.get("present"):
+                continue
+            adir = str(disc.get("artifactDir") or "")
+            if adir and adir not in seen_art_dirs:
+                seen_art_dirs.add(adir)
+                artifact_roots.append(adir)
+            manifest_d = disc.get("manifest") if isinstance(disc.get("manifest"), dict) else {}
+            act_tid = str(manifest_d.get("activeTaskId") or "").strip().lower()
+            if act_tid:
+                discovered_task_ids.add(act_tid)
+            for t_obj in disc.get("tasks") or ():
+                tid_val = str(t_obj.get("taskId") or "").strip().lower()
+                if tid_val:
+                    discovered_task_ids.add(tid_val)
+            for ho in disc.get("handoffs") or ():
+                ho_tid = str(ho.get("taskId") or "").strip().lower()
+                ho_sid = str(ho.get("sessionId") or "").strip()
+                if ho_sid and (not scoped_task_filter or ho_tid in scoped_task_filter):
+                    artifact_handoff_sids.append(ho_sid)
+            for ev in disc.get("evidence") or ():
+                ev_tid = str(ev.get("taskId") or "").strip().lower()
+                if scoped_task_filter and ev_tid not in scoped_task_filter:
+                    continue
+                raw_script_evidence.append(ev)
+
+        effective_task_ids = sorted(scoped_task_filter if scoped_task_filter else discovered_task_ids)
+
         # 2. Match observations & upsert attributions (preserving existing revision_id and user decisions!)
         now_iso = utc_now_iso()
         obs_by_id: Dict[str, Dict[str, Any]] = dict(obs_pairs)
@@ -1143,6 +1320,9 @@ def build_goal_effects_projection(
                 linked_session_ids=matter.get("linkedSessionIds") or (),
                 binding_started_ts=binding_started_ts,
                 resolved_cutoff_ts=resolved_cutoff_ts,
+                active_task_ids=effective_task_ids,
+                artifact_roots=artifact_roots,
+                artifact_handoff_sids=artifact_handoff_sids,
             )
             if match is None:
                 continue
@@ -1252,6 +1432,7 @@ def build_goal_effects_projection(
                     "observedAt": str(arow["created_at"]),
                     "updatedAt": updated_iso,
                     "workspacePath": cwd_str,
+                    "gitBranch": str(payload.get("gitBranch") or ""),
                     "tokens": 0,
                     "knownCostUsd": None,
                 })
@@ -1292,6 +1473,7 @@ def build_goal_effects_projection(
                 if matches_suggested or _VERIFY_CMD_RE.search(c_str):
                     c_ts = c_obj.get("ts")
                     observed_verify_runs.append({
+                        "provenance": "session_observed_cmd",
                         "obsId": obs_id,
                         "provider": prov,
                         "sessionId": disp_sid,
@@ -1326,6 +1508,7 @@ def build_goal_effects_projection(
                 "observedAt": str(arow["created_at"]),
                 "updatedAt": updated_iso,
                 "workspacePath": cwd_str,
+                "gitBranch": str(payload.get("gitBranch") or ""),
                 "editedFiles": edited,
                 "filesEdited": edited,
                 "failureCount": fail_count,
@@ -1391,6 +1574,64 @@ def build_goal_effects_projection(
             source_errors=source_errors,
         )
 
+    verified_script_runs: List[Dict[str, Any]] = []
+    flagged_script_runs: List[Dict[str, Any]] = []
+    for ev in raw_script_evidence:
+        ev_cmd = str(ev.get("commandStr") or "").strip()
+        ev_norm = " ".join(ev_cmd.split()).lower()
+        ev_matches_suggested = bool(suggested_norm and ev_norm and (suggested_norm in ev_norm or ev_norm in suggested_norm))
+        ev_cr = analyze_command_risk(ev_cmd) if ev_cmd else None
+        ev_tail = str(ev.get("stdoutTail") or ev.get("stderrTail") or "").strip()
+        ev_summary = ev_tail.splitlines()[0][:180] if ev_tail else ""
+        ev_prov = _norm_provider(str(ev.get("agent") or "")) if ev.get("agent") else "script"
+        if ev.get("integrityValid") is True and ev.get("producerValid") is True:
+            verified_script_runs.append({
+                "provenance": "script_evidence",
+                "runId": str(ev.get("runId") or ""),
+                "taskId": str(ev.get("taskId") or ""),
+                "provider": ev_prov,
+                "agent": str(ev.get("agent") or "script"),
+                "sessionId": str(ev.get("sessionId") or ""),
+                "producer": str(ev.get("producer") or ""),
+                "command": ev_cmd[:300],
+                "exitCode": ev.get("exitCode"),
+                "passed": bool(ev.get("passed") is True and ev.get("exitCode") == 0),
+                "durationMs": ev.get("durationMs"),
+                "observedAt": str(ev.get("ts") or ""),
+                "branch": str(ev.get("branch") or ""),
+                "headSha": str(ev.get("headSha") or ""),
+                "outputSha256": str(ev.get("outputSha256") or ""),
+                "integrityValid": True,
+                "matchesSuggested": ev_matches_suggested,
+                "summary": ev_summary,
+                "commandRisk": ev_cr,
+                "relPath": str(ev.get("relPath") or ""),
+                "path": str(ev.get("path") or ""),
+            })
+        else:
+            # Flag tampered or non-script-produced evidence distinctly; NEVER count as passed!
+            flagged_script_runs.append({
+                "provenance": "unverified_script_evidence",
+                "runId": str(ev.get("runId") or ""),
+                "taskId": str(ev.get("taskId") or ""),
+                "provider": ev_prov,
+                "agent": str(ev.get("agent") or ""),
+                "sessionId": str(ev.get("sessionId") or ""),
+                "producer": str(ev.get("producer") or ""),
+                "producerValid": bool(ev.get("producerValid")),
+                "command": ev_cmd[:300],
+                "exitCode": ev.get("exitCode"),
+                "passed": False,
+                "integrityValid": False,
+                "tampered": bool(ev.get("tampered")),
+                "integrityIssues": list(ev.get("integrityIssues") or ()),
+                "observedAt": str(ev.get("ts") or ""),
+                "relPath": str(ev.get("relPath") or ""),
+                "path": str(ev.get("path") or ""),
+            })
+
+    combined_observed_runs = [*verified_script_runs, *observed_verify_runs]
+
     suggested_risk = analyze_command_risk(str(suggested_cmd)) if suggested_cmd else None
     return {
         "ok": True,
@@ -1435,7 +1676,9 @@ def build_goal_effects_projection(
         "verification": {
             "suggestedVerifyCmd": suggested_cmd,
             "commandRisk": suggested_risk,
-            "observedRuns": observed_verify_runs[:32],
+            "observedRuns": combined_observed_runs[:48],
+            "scriptEvidence": verified_script_runs[:32],
+            "flaggedEvidence": flagged_script_runs[:32],
         },
         "alerts": alerts,
         "candidates": candidate_sessions,

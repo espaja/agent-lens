@@ -31,7 +31,13 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "subdirMaxDepth": 2,
     },
     "localSkillRoots": [],
-    "audit": {"extraDotfileLinks": [], "localPathPrefixes": ["/Users/", "/home/", "/Volumes/", "/tmp/", "/var/", "/opt/", "/etc/"]},
+    "audit": {
+        "extraDotfileLinks": [],
+        "localPathPrefixes": ["/Users/", "/home/", "/Volumes/", "/tmp/", "/var/", "/opt/", "/etc/"],
+        "retiredConfigTargets": [],
+        "sshAliasConfigs": [],
+        "workRepoDriftRules": [],
+    },
     "server": {"host": "127.0.0.1", "port": 4318, "webPort": 5173},
     "github": {"apiBase": "https://api.github.com", "timeoutSec": 15},
     "limits": {"snapshotSessions": 40, "maxSnapshotSessions": 500, "previewLines": 100, "maxPreviewLines": 500, "gitTimeoutSec": 5},
@@ -108,6 +114,74 @@ def _domain_rules(val: Any, fallback: Sequence[Dict[str, str]]) -> Tuple[Tuple[s
     return tuple(out) if (out or val is fallback) else _domain_rules(fallback, fallback)
 
 
+def _retired_config_targets(val: Any) -> Tuple[Tuple[str, str], ...]:
+    if not isinstance(val, list):
+        return ()
+    out: List[Tuple[str, str]] = []
+    for item in val:
+        if isinstance(item, Mapping):
+            raw_p = str(item.get("path") or "").strip()
+            reason = str(item.get("reason") or "").strip() or "Retired configuration path"
+            if raw_p and "\x00" not in raw_p:
+                out.append((raw_p, reason))
+        elif isinstance(item, str) and item.strip() and "\x00" not in item:
+            out.append((item.strip(), "Retired configuration path"))
+    return tuple(out)
+
+
+def _ssh_alias_configs(val: Any) -> Tuple[Tuple[str, str], ...]:
+    if not isinstance(val, list):
+        return ()
+    out: List[Tuple[str, str]] = []
+    for item in val:
+        if isinstance(item, Mapping):
+            raw_p = str(item.get("path") or "").strip()
+            label = str(item.get("label") or "").strip() or "SSH config"
+            if raw_p and "\x00" not in raw_p:
+                out.append((raw_p, label))
+        elif isinstance(item, str) and item.strip() and "\x00" not in item:
+            out.append((item.strip(), "SSH config"))
+    return tuple(out)
+
+
+def _work_repo_drift_rules(val: Any) -> Tuple[Dict[str, Any], ...]:
+    if not isinstance(val, list):
+        return ()
+    out: List[Dict[str, Any]] = []
+    for item in val:
+        if not isinstance(item, Mapping):
+            continue
+        rule: Dict[str, Any] = {}
+        doc_path = str(item.get("docPath") or "").strip()
+        tool_name = str(item.get("toolName") or "").strip()
+        if doc_path and "\x00" not in doc_path:
+            rule["docPath"] = doc_path
+        if tool_name:
+            rule["toolName"] = tool_name
+        raw_aliases = item.get("toolAliases")
+        if isinstance(raw_aliases, list):
+            aliases = [str(a).strip() for a in raw_aliases if isinstance(a, str) and a.strip()]
+            if aliases:
+                rule["toolAliases"] = tuple(aliases)
+        raw_vdirs = item.get("versionDirs")
+        if isinstance(raw_vdirs, list):
+            vdirs = [str(d).strip() for d in raw_vdirs if isinstance(d, str) and d.strip() and "\x00" not in d]
+            if vdirs:
+                rule["versionDirs"] = tuple(vdirs)
+        vcmd = str(item.get("versionCmd") or "").strip()
+        if vcmd:
+            rule["versionCmd"] = vcmd
+        raw_trig = item.get("missingAgentsTrigger")
+        if isinstance(raw_trig, Mapping):
+            src_f = str(raw_trig.get("sourceFile") or "").strip()
+            needle = str(raw_trig.get("contains") or "").strip()
+            if src_f and needle and "\x00" not in src_f:
+                rule["missingAgentsTrigger"] = {"sourceFile": src_f, "contains": needle}
+        if rule:
+            out.append(rule)
+    return tuple(out)
+
+
 def _resolve_path(raw: Any, home: pathlib.Path, fallback: str) -> pathlib.Path:
     if isinstance(raw, pathlib.Path):
         return raw.expanduser()
@@ -129,6 +203,9 @@ class LensSettings:
     local_skill_roots: Tuple[str, ...]
     extra_dotfile_links: Tuple[str, ...]
     local_path_prefixes: Tuple[str, ...]
+    retired_config_targets: Tuple[Tuple[str, str], ...]
+    ssh_alias_configs: Tuple[Tuple[str, str], ...]
+    work_repo_drift_rules: Tuple[Dict[str, Any], ...]
     host: str
     port: int
     web_port: int
@@ -221,6 +298,9 @@ def load_settings(home_dir: Optional[pathlib.Path] = None, cli_overrides: Option
         local_skill_roots=_str_list(merged.get("localSkillRoots"), d["localSkillRoots"]),
         extra_dotfile_links=_str_list(audit_c.get("extraDotfileLinks"), d["audit"]["extraDotfileLinks"]),
         local_path_prefixes=_str_list(audit_c.get("localPathPrefixes"), d["audit"]["localPathPrefixes"]),
+        retired_config_targets=_retired_config_targets(audit_c.get("retiredConfigTargets")),
+        ssh_alias_configs=_ssh_alias_configs(audit_c.get("sshAliasConfigs")),
+        work_repo_drift_rules=_work_repo_drift_rules(audit_c.get("workRepoDriftRules")),
         host=nonempty(_cli("host") or _env("AGENT_LENS_HOST"), nonempty(srv_c.get("host"), d["server"]["host"])),
         port=_pos_int(_cli("port"), _pos_int(_env("AGENT_LENS_PORT"), f_port, 1, 65535), 1, 65535),
         web_port=_pos_int(_cli("web_port", "webPort"), _pos_int(_env("AGENT_LENS_WEB_PORT", "LENS_WEB_PORT"), f_wport, 1, 65535), 1, 65535),

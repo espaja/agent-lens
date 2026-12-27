@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, RotateCcw, Save, Search } from "lucide-react";
 import { saveUsagePricing } from "../../api/usageClient";
 import { t, type Locale } from "../../i18n/locale";
@@ -90,7 +90,10 @@ function SortIcon({ active, dir }: { active: boolean; dir: "asc" | "desc" }) {
   return dir === "asc" ? <ArrowUp size={11} aria-hidden="true" /> : <ArrowDown size={11} aria-hidden="true" />;
 }
 
-export function UsageTables({
+const EMPTY_MODELS: readonly UsageModelRow[] = [];
+const EMPTY_LOGS: readonly UsageLogItem[] = [];
+
+export const UsageTables = memo(function UsageTables({
   activeTab,
   onChangeTab,
   byModel,
@@ -117,7 +120,7 @@ export function UsageTables({
   });
 
   const modelTable = useHeadlessTable<UsageModelRow, ModelSortKey>({
-    rows: byModel,
+    rows: activeTab === "models" ? byModel : EMPTY_MODELS,
     columns: MODEL_COLUMNS,
     initialSortKey: "cost",
     initialSortDir: "desc",
@@ -126,7 +129,7 @@ export function UsageTables({
   });
 
   const logTable = useHeadlessTable<UsageLogItem, LogSortKey>({
-    rows: logs.items,
+    rows: activeTab === "logs" ? logs.items : EMPTY_LOGS,
     columns: LOG_COLUMNS,
     initialSortKey: "time",
     initialSortDir: "desc",
@@ -826,4 +829,4 @@ export function UsageTables({
       )}
     </section>
   );
-}
+});

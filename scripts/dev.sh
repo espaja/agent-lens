@@ -245,6 +245,28 @@ sys.exit(1)
 PY
 }
 
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,${NO_PROXY}}"
+export no_proxy="127.0.0.1,localhost${no_proxy:+,${no_proxy}}"
+
+if [[ "${MODE}" == "prod" ]]; then
+  if [[ ! -f "${ROOT_DIR}/web/dist/index.html" ]] || [[ -n "$(find web/src web/public web/index.html web/package.json web/package-lock.json web/vite.config.ts -type f -newer web/dist/index.html -print -quit 2>/dev/null)" ]]; then
+    ensure_npm_in_path
+    ensure_web_node_modules
+    echo "[backread] Building production bundle in web/dist ..."
+    npm --prefix "${ROOT_DIR}/web" run build
+  fi
+  PROD_ARGS=()
+  if [[ -n "${HOST_CLI}" ]]; then
+    PROD_ARGS+=(--host "${HOST_CLI}")
+  fi
+  if [[ -n "${PORT_CLI}" ]]; then
+    PROD_ARGS+=(--port "${PORT_CLI}")
+  elif [[ -z "${AGENT_LENS_PORT:-}" ]]; then
+    PROD_ARGS+=(--auto-port)
+  fi
+  exec python3 -m lens_data.server ${PROD_ARGS[@]+"${PROD_ARGS[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
+
 # Resolve defaults with precedence: CLI > Env > ~/.config/agent-lens/settings.json > Built-in defaults
 CFG_HOST="127.0.0.1"
 CFG_PORT="4318"
@@ -300,51 +322,37 @@ cleanup() {
 }
 trap cleanup INT TERM HUP EXIT
 
-export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,${NO_PROXY}}"
-export no_proxy="127.0.0.1,localhost${no_proxy:+,${no_proxy}}"
+ensure_npm_in_path
+ensure_web_node_modules
 
-if [[ "${MODE}" == "prod" ]]; then
-  if [[ ! -f "${ROOT_DIR}/web/dist/index.html" ]] || [[ -n "$(find web/src web/public web/index.html web/package.json web/package-lock.json web/vite.config.ts -type f -newer web/dist/index.html -print -quit 2>/dev/null)" ]]; then
-    ensure_npm_in_path
-    ensure_web_node_modules
-    echo "[backread] Building production bundle in web/dist ..."
-    npm --prefix "${ROOT_DIR}/web" run build
+ORIG_WEB_PORT="${WEB_PORT}"
+if RESOLVED_WEB_PORT="$(resolve_available_port "127.0.0.1" "${WEB_PORT}" "${WEB_PORT_EXPLICIT}" "${PORT}")"; then
+  if [[ "${RESOLVED_WEB_PORT}" != "${ORIG_WEB_PORT}" ]]; then
+    echo "[backread] Port ${ORIG_WEB_PORT} is already in use; using free Web port ${RESOLVED_WEB_PORT} for this session"
+    WEB_PORT="${RESOLVED_WEB_PORT}"
   fi
-  echo "[backread] Serving production workbench at http://${HOST}:${PORT}"
-  python3 -m lens_data.server --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 else
-  ensure_npm_in_path
-  ensure_web_node_modules
-
-  ORIG_WEB_PORT="${WEB_PORT}"
-  if RESOLVED_WEB_PORT="$(resolve_available_port "127.0.0.1" "${WEB_PORT}" "${WEB_PORT_EXPLICIT}" "${PORT}")"; then
-    if [[ "${RESOLVED_WEB_PORT}" != "${ORIG_WEB_PORT}" ]]; then
-      echo "[backread] Port ${ORIG_WEB_PORT} is already in use; using free Web port ${RESOLVED_WEB_PORT} for this session"
-      WEB_PORT="${RESOLVED_WEB_PORT}"
-    fi
+  rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    echo "[backread] Error: Web port 127.0.0.1:${ORIG_WEB_PORT} is already in use. Stop the existing process or pass --web-port <free_port>." >&2
   else
-    rc=$?
-    if [[ "${rc}" -eq 2 ]]; then
-      echo "[backread] Error: Web port 127.0.0.1:${ORIG_WEB_PORT} is already in use. Stop the existing process or pass --web-port <free_port>." >&2
-    else
-      echo "[backread] Error: no free Web port available near 127.0.0.1:${ORIG_WEB_PORT}." >&2
-    fi
-    exit 1
+    echo "[backread] Error: no free Web port available near 127.0.0.1:${ORIG_WEB_PORT}." >&2
   fi
-
-  echo "[backread] Starting data server on http://${HOST}:${PORT}"
-  python3 -m lens_data.server --reload --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
-  BACKEND_PID=$!
-
-  wait_for_backend_ready "${HOST}" "${PORT}" "${BACKEND_PID}"
-
-  echo "[backread] Starting Vite dev server on http://127.0.0.1:${WEB_PORT} (proxying /api -> http://${HOST}:${PORT})"
-  AGENT_LENS_HOST="${HOST}" \
-  AGENT_LENS_PORT="${PORT}" \
-  AGENT_LENS_WEB_PORT="${WEB_PORT}" \
-  LENS_WEB_PORT="${WEB_PORT}" \
-  LENS_API_URL="http://${HOST}:${PORT}" \
-  npm --prefix "${ROOT_DIR}/web" run dev &
-  VITE_PID=$!
-  wait "${VITE_PID}"
+  exit 1
 fi
+
+echo "[backread] Starting data server on http://${HOST}:${PORT}"
+python3 -m lens_data.server --reload --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
+BACKEND_PID=$!
+
+wait_for_backend_ready "${HOST}" "${PORT}" "${BACKEND_PID}"
+
+echo "[backread] Starting Vite dev server on http://127.0.0.1:${WEB_PORT} (proxying /api -> http://${HOST}:${PORT})"
+AGENT_LENS_HOST="${HOST}" \
+AGENT_LENS_PORT="${PORT}" \
+AGENT_LENS_WEB_PORT="${WEB_PORT}" \
+LENS_WEB_PORT="${WEB_PORT}" \
+LENS_API_URL="http://${HOST}:${PORT}" \
+npm --prefix "${ROOT_DIR}/web" run dev &
+VITE_PID=$!
+wait "${VITE_PID}"

@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 import zlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _LOG = logging.getLogger(__name__)
 
@@ -24,9 +24,10 @@ _CACHE_LOCK = threading.Lock()
 # Maps real_db_path -> (conn, st_dev, st_ino)
 _CONN_POOL: Dict[str, Tuple[sqlite3.Connection, int, int]] = {}
 _MAX_CONN_POOL = 16
-_MAX_ENTRIES = 3000
-_PRUNE_TARGET = 2700
+_MAX_ENTRIES = 8000
+_PRUNE_TARGET = 7200
 _COMPRESS_THRESHOLD_BYTES = 1024
+_GET_MANY_CHUNK_SIZE = 400
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS parse_cache (
@@ -268,3 +269,193 @@ def cache_put(
         except (sqlite3.Error, OSError) as exc:
             _LOG.debug("parse_cache put error (%s/%s): %s", namespace, cache_key, exc)
             _drop_conn_locked(pool_key)
+
+
+def _prune_if_needed_locked(conn: sqlite3.Connection) -> None:
+    cnt_row = conn.execute("SELECT COUNT(*) FROM parse_cache").fetchone()
+    total = int(cnt_row[0]) if cnt_row else 0
+    if total > _MAX_ENTRIES:
+        excess = total - _PRUNE_TARGET
+        conn.execute(
+            """
+            DELETE FROM parse_cache
+            WHERE rowid IN (
+                SELECT rowid FROM parse_cache
+                ORDER BY updated_at ASC, rowid ASC
+                LIMIT ?
+            )
+            """,
+            (excess,),
+        )
+
+
+def cache_get_many(
+    namespace: str,
+    items: Sequence[Tuple[Any, ...]],
+    *,
+    home: Optional[pathlib.Path] = None,
+    version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch a batch of stat-validated cached payloads in a single read lock.
+
+    Each item in `items` may be either:
+    - `(cache_key, stat_sig)` (uses `version` kwarg, defaulting to `"v1"`), or
+    - `(item_version, cache_key, stat_sig)`.
+
+    Returns a dict mapping `cache_key -> decoded_value` for validated hits only.
+    Never creates `<home>/.agent-lens` or the SQLite file.
+    """
+    if not namespace or not items:
+        return {}
+    home_dir = pathlib.Path(home) if home is not None else pathlib.Path.home()
+    db_path = _resolve_db_path(home_dir)
+    if db_path is None:
+        return {}
+
+    default_ver = version if version else "v1"
+    # Group requested keys by version: ver -> {cache_key: sig_str}
+    by_ver: Dict[str, Dict[str, str]] = {}
+    for item in items:
+        if not isinstance(item, (tuple, list)):
+            continue
+        if len(item) == 2:
+            item_ver = default_ver
+            ck_raw, stat_sig = item
+        elif len(item) == 3:
+            item_ver = str(item[0] or "")
+            ck_raw, stat_sig = item[1], item[2]
+        else:
+            continue
+        ck = str(ck_raw or "")
+        if not item_ver or not ck:
+            continue
+        sig_str = _serialize_stat_sig(stat_sig)
+        if sig_str is None:
+            continue
+        by_ver.setdefault(item_ver, {})[ck] = sig_str
+
+    if not by_ver:
+        return {}
+
+    matched_raw: List[Tuple[str, int, bytes]] = []
+    with _CACHE_LOCK:
+        opened = _get_conn_locked(db_path, create=False)
+        if opened is None:
+            return {}
+        pool_key, conn = opened
+        try:
+            for item_ver, expected_sigs in by_ver.items():
+                keys = list(expected_sigs.keys())
+                for off in range(0, len(keys), _GET_MANY_CHUNK_SIZE):
+                    chunk = keys[off : off + _GET_MANY_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT cache_key, stat_sig, compressed, payload
+                        FROM parse_cache
+                        WHERE namespace = ? AND version = ? AND cache_key IN ({placeholders})
+                        """,
+                        (namespace, item_ver, *chunk),
+                    ).fetchall()
+                    for ck_row, sig_row, comp_row, blob_row in rows:
+                        ck_s = str(ck_row)
+                        if str(sig_row) == expected_sigs.get(ck_s):
+                            matched_raw.append((ck_s, int(comp_row), bytes(blob_row)))
+        except sqlite3.Error as exc:
+            _LOG.debug("parse_cache get_many error (%s): %s", namespace, exc)
+            _drop_conn_locked(pool_key)
+            return {}
+
+    out: Dict[str, Any] = {}
+    for ck_s, comp_flag, blob in matched_raw:
+        try:
+            raw = zlib.decompress(blob) if comp_flag else blob
+            out[ck_s] = json.loads(raw.decode("utf-8"))
+        except (ValueError, TypeError, UnicodeDecodeError, zlib.error) as exc:
+            _LOG.debug("parse_cache get_many decode error (%s/%s): %s", namespace, ck_s, exc)
+            continue
+    return out
+
+
+def cache_put_many(
+    namespace: str,
+    entries: Sequence[Tuple[Any, ...]],
+    *,
+    home: Optional[pathlib.Path] = None,
+    version: Optional[str] = None,
+) -> int:
+    """Persist a batch of non-None payloads in a single SQLite transaction, pruning once.
+
+    Each entry in `entries` may be either:
+    - `(cache_key, stat_sig, value)` (uses `version` kwarg, defaulting to `"v1"`), or
+    - `(entry_version, cache_key, stat_sig, value)`.
+
+    Returns the number of entries written. Never writes `None` values, invalid JSON,
+    or entries with `stat_sig is None`, and never creates `<home>/.agent-lens`.
+    """
+    if not namespace or not entries:
+        return 0
+    home_dir = pathlib.Path(home) if home is not None else pathlib.Path.home()
+    db_path = _resolve_db_path(home_dir)
+    if db_path is None:
+        return 0
+
+    default_ver = version if version else "v1"
+    now_ns = time.time_ns()
+    prepared: List[Tuple[str, str, str, str, int, sqlite3.Binary, int]] = []
+    for entry in entries:
+        if not isinstance(entry, (tuple, list)):
+            continue
+        if len(entry) == 3:
+            entry_ver = default_ver
+            ck_raw, stat_sig, value = entry
+        elif len(entry) == 4:
+            entry_ver = str(entry[0] or "")
+            ck_raw, stat_sig, value = entry[1], entry[2], entry[3]
+        else:
+            continue
+        if value is None:
+            continue
+        ck = str(ck_raw or "")
+        if not entry_ver or not ck:
+            continue
+        sig_str = _serialize_stat_sig(stat_sig)
+        if sig_str is None:
+            continue
+        try:
+            raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if len(raw) >= _COMPRESS_THRESHOLD_BYTES:
+                payload = zlib.compress(raw, level=1)
+                compressed = 1
+            else:
+                payload = raw
+                compressed = 0
+        except (TypeError, ValueError, zlib.error) as exc:
+            _LOG.debug("parse_cache put_many encode skipped (%s/%s): %s", namespace, ck, exc)
+            continue
+        prepared.append((namespace, entry_ver, ck, sig_str, compressed, sqlite3.Binary(payload), now_ns))
+
+    if not prepared:
+        return 0
+
+    with _CACHE_LOCK:
+        opened = _get_conn_locked(db_path, create=True)
+        if opened is None:
+            return 0
+        pool_key, conn = opened
+        try:
+            with conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO parse_cache
+                        (namespace, version, cache_key, stat_sig, compressed, payload, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    prepared,
+                )
+                _prune_if_needed_locked(conn)
+            return len(prepared)
+        except (sqlite3.Error, OSError) as exc:
+            _LOG.debug("parse_cache put_many error (%s): %s", namespace, exc)
+            _drop_conn_locked(pool_key)
+            return 0
