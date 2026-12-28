@@ -34,19 +34,21 @@ def area(name: bytes) -> str:
     return "other"
 
 
-def scope() -> dict:
+def scope(changes: dict | None = None, *, cwd=None) -> dict:
     """Summarize a trusted worktree without exposing paths or writing the index."""
     try:
         run = subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
              "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames",
              "--ignore-submodules=dirty", "-z", "-uall", "--", ":/"],
-            capture_output=True, check=True, timeout=8,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+            capture_output=True, check=True, timeout=8, cwd=cwd,
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                 "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
         )
         root = subprocess.run(
             ["git", "--no-optional-locks", "rev-parse", "--show-toplevel"],
-            capture_output=True, check=True, timeout=4,
+            capture_output=True, check=True, timeout=4, cwd=cwd,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
         ).stdout.removesuffix(b"\n")
         paths = hashlib.sha256(root)
         state = hashlib.sha256(run.stdout)
@@ -58,18 +60,23 @@ def scope() -> dict:
                 continue
             if row.startswith(b"? "):
                 name = row[2:]
+                state_label = "untracked"
                 totals["untracked"] += 1
             elif row.startswith(b"1 "):
                 fields = row.split(b" ", 8)
                 xy, name = fields[1], fields[8]
                 totals["staged"] += xy[0:1] != b"."
                 totals["unstaged"] += xy[1:2] != b"."
+                state_label = "deleted" if b"D" in xy else "staged" if xy[1:2] == b"." else "modified"
             elif row.startswith(b"u "):
                 name = row.split(b" ", 10)[10]
                 totals["unresolved"] += 1
+                state_label = "conflict"
             else:
                 raise ValueError("Unsupported status record")
             areas.add(area(name))
+            if changes is not None:
+                changes[os.fsdecode(name)] = state_label
             count += 1
             paths.update(b"\0" + name)
             try:
@@ -79,6 +86,8 @@ def scope() -> dict:
                 state.update(b"missing")
         return dict(totals, files=count, areas=sorted(areas), stamp=paths.hexdigest()[:16] + "." + state.hexdigest()[:16])
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        if changes is not None:
+            changes.clear()
         return {"unavailable": True}
 
 
@@ -331,6 +340,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--host", choices=HOSTS, default="codex" if thread() else "local")
     parser.add_argument("--workers", type=int, choices=range(4), help="Lead-selected independent reader count")
     parser.add_argument("--scope", action="store_true", help="Inspect Git metadata in a trusted checkout")
+    parser.add_argument("--topic", action="append", default=[], help="Recall decisions using short, non-sensitive task keywords")
+    parser.add_argument("--path", action="append", default=[], help="Recall by an intended repository-relative file")
     parser.add_argument("--since", help="Compare a previous scope stamp (implies --scope)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -340,14 +351,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         parts = args.since.split(".")
         if len(parts) != 2 or any(len(s) != 16 or set(s) - set("0123456789abcdef") for s in parts):
             parser.error("expected a scope stamp")
-    snapshot = scope() if args.scope or args.since else None
+    topic = " ".join(t.strip() for t in args.topic)
+    if args.topic and (len(topic.strip()) < 2 or len(topic)>240 or not topic.isprintable()):
+        parser.error("Pass short task keywords, not a full prompt")
+    if len(args.path)>20 or any(not p.strip() or Path(p).is_absolute() or ".." in Path(p).parts for p in args.path):
+        parser.error("Use at most 20 repository-relative paths")
+    changed = {}
+    snapshot = scope(changed) if args.scope or args.since else None
     result = advise(args.kind, set(args.signals), snapshot, args.since, args.host, args.workers)
+    if topic or args.path or snapshot is not None:
+        from .decision_recall import explain, recall
+        result["recall"] = recall(os.getcwd(), topic, [str(Path(p)) for p in args.path], changed,
+                                  scope_failed=bool((snapshot or {}).get("unavailable")))
     if args.json:
         print(json.dumps(result))
     else:
         print(result["mode"], "/", result["kind"])
         if snapshot:
             print("Git:", " ".join(f"{k}={v}" for k, v in snapshot.items()))
+        if "recall" in result:
+            explain(result["recall"])
         for step in result["next"]:
             print("-", step)
         if "execution" in result:

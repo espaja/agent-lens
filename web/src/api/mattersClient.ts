@@ -1,4 +1,7 @@
 import type {
+  LearningSnapshot,
+  PracticeEntry,
+  PracticeInput,
   MatterDetailResponse,
   MatterDiscoverResponse,
   MatterFocusAction,
@@ -131,6 +134,7 @@ export const deleteMatterPlaybook = (slug: string, signal?: AbortSignal) =>
 export const seedMatter = (
   payload: {
     seedText: string;
+    learning?: boolean;
     isPinned?: boolean;
     statusGate?: Extract<MatterStatusGate, "active" | "proposed">;
     scopeHint?: string;
@@ -323,3 +327,14 @@ export const submitMatterNote = (
     payload,
     signal,
   );
+
+export const fetchLearning = (signal?: AbortSignal) =>
+  mattersHttp.get<LearningSnapshot>(appendMockStateParam(`${API_BASE}/learning`), signal, {cache: false});
+
+export const fetchPracticeHistory = (code: string, signal?: AbortSignal) =>
+  mattersHttp.get<{ history: PracticeEntry[] }>(
+    appendMockStateParam(`${API_BASE}/learning?code=${encodeURIComponent(code)}`), signal, {cache: false},
+  );
+
+export const recordPractice = (code: string, input: PracticeInput) =>
+  mattersHttp.post<MatterMutationResponse>(`${API_BASE}/${encodeURIComponent(code)}/practice`, input);

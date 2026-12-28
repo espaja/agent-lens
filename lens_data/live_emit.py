@@ -2015,7 +2015,8 @@ def _ensure_private_dir(path: pathlib.Path) -> bool:
 
 
 def _utc_iso(ts: Optional[float] = None) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if ts is None else ts))
+    millis = int((time.time() if ts is None else ts) * 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(millis // 1000)) + f".{millis % 1000:03d}Z"
 
 
 def _sanitize_single_line(text: str) -> str:
@@ -2084,6 +2085,7 @@ def build_event_from_hook_payload(
 
     eff_summary = summary or str(
         raw_input.get("summary")
+        or (tool_input.get("description") if event_type == "permission_request" else "")
         or raw_input.get("message")
         or raw_input.get("notification")
         or raw_input.get("reason")
@@ -2096,12 +2098,17 @@ def build_event_from_hook_payload(
         eff_summary = event_type
 
     eff_req = _bound_id(request_id or str(raw_input.get("request_id") or raw_input.get("requestId") or ""), "req-")
-    eff_call = _bound_id(tool_call_id or str(raw_input.get("tool_use_id") or raw_input.get("call_id") or ""), "call-")
+    eff_call = _bound_id(tool_call_id or str(raw_input.get("tool_use_id") or raw_input.get("call_id")
+                                             or raw_input.get("tool_call_id") or raw_input.get("toolCallId") or ""), "call-")
     eff_turn = _bound_id(turn_id or str(raw_input.get("turn_id") or raw_input.get("turnId") or ""), "turn-")
     raw_seq = raw_input.get("sourceSequence") if "sourceSequence" in raw_input else raw_input.get("source_sequence")
     eff_seq = raw_seq if (isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0) else None
 
     now_ts = time.time()
+    # Detached Pi emitters may finish in a different order than the UI callbacks.
+    prompt_ms = raw_input.get("promptTimeMs")
+    if source == "pi_extension" and isinstance(prompt_ms, int) and 10**12 <= prompt_ms <= now_ts * 1000:
+        now_ts = prompt_ms / 1000
     obs_id = f"obs_{int(now_ts * 1000):x}_{secrets.token_hex(4)}"
     ev_out: Dict[str, Any] = {
         "version": 1,

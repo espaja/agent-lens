@@ -2,16 +2,17 @@ import "../i18n/registerMatters";
 import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
 import { loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
 import { consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
+import { MatterLearning } from "./MatterLearning";
 import { MatterBrief, HistoryFilter } from "./MatterBrief";
 
 registerDictionary(
   "matters-cross-route",
   {
-    "intake.nav.openIntake": "Absorption review",
+    "intake.nav.openIntake": "Review practices",
     "sessions.archive.openSummary": "Open summary #{n}",
   },
   {
-    "intake.nav.openIntake": "吸收裁决",
+    "intake.nav.openIntake": "借鉴评估",
     "sessions.archive.openSummary": "查看第 {n} 条摘要",
   },
 );
@@ -29,6 +30,7 @@ import {
   type FormEvent,
 } from "react";
 import {
+  BookOpen,
   ArrowRight,
   ArrowUp,
   Check,
@@ -102,7 +104,7 @@ export interface MattersViewProps {
 }
 
 type MattersRailTab = "active" | "unassigned" | "resolved";
-type MattersWorkspaceMode = "briefing" | "map" | "matter";
+type MattersWorkspaceMode = "briefing" | "map" | "learning" | "matter";
 type InlineContextDrawer = "files" | "sessions" | "links" | "customize" | null;
 
 type ParsedReferenceAction =
@@ -353,8 +355,11 @@ export const MattersView = memo(function MattersView({
   const [notice, setNotice] = useState<{ isError?: boolean; text: string } | null>(null);
 
   const [activeTab, setActiveTab] = useState<MattersRailTab>("active");
+  const initialLearning = !initialCodeTrimmed && new URLSearchParams(window.location.search).get("view") === "learning";
+  const [practiceCode, setPracticeCode] = useState<string | null>(null);
+  const composerRef = useRef<HTMLInputElement>(null);
   const [viewMode, setViewMode] = useState<MattersWorkspaceMode>(
-    initialCodeTrimmed ? "matter" : "briefing",
+    initialCodeTrimmed ? "matter" : initialLearning ? "learning" : "briefing",
   );
   const {
     Component: LazyMatterRelationsMap,
@@ -369,7 +374,7 @@ export const MattersView = memo(function MattersView({
   const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORIES);
 
   const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(Boolean(initialCodeTrimmed));
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(Boolean(initialCodeTrimmed) || initialLearning);
   const [inlineDrawer, setInlineDrawer] = useState<InlineContextDrawer>(null);
 
   // Unified Search / Create capsule state
@@ -693,6 +698,7 @@ export const MattersView = memo(function MattersView({
         statusGate: createAsLearning ? createQueueMode : "active",
         isPinned: false,
         category: defaultCategory,
+        learning: createAsLearning,
         playbookId: createAsLearning && newPlaybookId ? newPlaybookId : undefined,
         links:
           createAsLearning && newSupportsCode
@@ -711,7 +717,12 @@ export const MattersView = memo(function MattersView({
         setNewStep("");
         setActiveTab("active");
         if (res.matter?.code) {
-          void openDetail(res.matter.code, { fromUserClick: true });
+          if (createAsLearning && viewMode === "learning") {
+            setPracticeCode(res.matter.code);
+            setMobileDetailOpen(true);
+          } else {
+            void openDetail(res.matter.code, { fromUserClick: true });
+          }
         }
       }
     } catch (err) {
@@ -1269,44 +1280,22 @@ export const MattersView = memo(function MattersView({
       };
     }, [filteredMatters, allMatters]);
 
-  // Briefing sections computed across all open matters (unfiltered by search unless searching)
+  // Assign each open matter one next action before limiting any list. A pinned
+  // item due for review should not also displace another item in the briefing.
+  const [briefingFilter, setBriefingFilter] = useState<"all" | "review" | "focus" | "decision" | "handoff">("all");
   const briefingGroups = useMemo(() => {
-    const reviewDueItems = allMatters.filter((m) => Boolean(m.isReviewDue));
-    const openMatters = allMatters.filter((m) => m.statusGate !== "resolved");
-    const focusItems = openMatters
-      .filter((m) => m.needsMeReason !== null || m.isPinned)
-      .slice(0, 4);
-    const focusCodes = new Set(focusItems.map((m) => m.code));
-    const decisionItems = openMatters
-      .filter(
-        (m) =>
-          !focusCodes.has(m.code) &&
-          (m.statusGate === "proposed" || m.adaptiveBlock?.kind === "decision"),
-      )
-      .slice(0, 4);
-    const decisionCodes = new Set(decisionItems.map((m) => m.code));
-    const handoffItems = openMatters
-      .filter(
-        (m) =>
-          !focusCodes.has(m.code) &&
-          !decisionCodes.has(m.code) &&
-          (!m.wakeCondition || m.isWakeDue),
-      )
-      .slice(0, 3);
-    const attentionCount = openMatters.filter((m) => m.needsMeReason !== null).length;
-    const pinnedCount = openMatters.filter((m) => m.isPinned).length;
-    const decisionsCount = openMatters.filter(
-      (m) => m.statusGate === "proposed" || m.adaptiveBlock?.kind === "decision",
-    ).length;
-    return {
-      reviewDueItems,
-      focusItems,
-      decisionItems,
-      handoffItems,
-      attentionCount,
-      pinnedCount,
-      decisionsCount,
-    };
+    const groups: Record<Exclude<typeof briefingFilter, "all">, MatterProfileItem[]> =
+      { review: [], focus: [], decision: [], handoff: [] };
+    for (const m of allMatters) {
+      if (m.isReviewDue) groups.review.push(m);
+      else if (m.statusGate === "resolved") continue;
+      else if (m.needsMeReason) groups.focus.push(m);
+      else if (m.statusGate === "proposed" || m.adaptiveBlock?.kind === "decision") groups.decision.push(m);
+      else if (m.isPinned) groups.focus.push(m);
+      else if (!m.wakeCondition || m.isWakeDue) groups.handoff.push(m);
+    }
+    groups.focus.sort((a,b) => Number(!!b.needsMeReason) - Number(!!a.needsMeReason));
+    return groups;
   }, [allMatters]);
 
   const firstInView =
@@ -1556,6 +1545,7 @@ export const MattersView = memo(function MattersView({
   const breadcrumbText = useMemo(() => {
     if (viewMode === "briefing") return t("matters.briefing.title", undefined, locale);
     if (viewMode === "map") return t("matters.map.title", undefined, locale);
+    if (viewMode === "learning") return locale === "zh-CN" ? "学习计划" : "Learning plan";
     if (!activeMatter) return "";
     return [activeMatter.category, activeMatter.projectGroup].filter(Boolean).join(" · ");
   }, [viewMode, activeMatter, locale]);
@@ -1877,104 +1867,41 @@ export const MattersView = memo(function MattersView({
   };
 
   const renderBriefingCanvas = () => {
-    const {
-      reviewDueItems,
-      focusItems,
-      decisionItems,
-      handoffItems,
-      attentionCount,
-      pinnedCount,
-      decisionsCount,
-    } = briefingGroups;
-    const baseLead =
-      attentionCount > 0
-        ? t(
-            "matters.briefing.leadAttention",
-            { attention: attentionCount, pinned: pinnedCount, decisions: decisionsCount },
-            locale,
-          )
-        : pinnedCount > 0 || decisionsCount > 0
-          ? t("matters.briefing.leadCalm", { pinned: pinnedCount, decisions: decisionsCount }, locale)
-          : reviewDueItems.length === 0
-            ? t("matters.briefing.leadMinimal", undefined, locale)
-            : "";
-    const leadSentence =
-      reviewDueItems.length > 0
-        ? [
-            t("matters.briefing.leadReview", { review: reviewDueItems.length }, locale),
-            baseLead,
-          ]
-            .filter(Boolean)
-            .join(" · ")
-        : baseLead;
+    const zh = locale === "zh-CN";
+    const categories = ["focus", "review", "decision", "handoff"] as const;
+    const labels = {
+      focus: zh ? "优先处理" : "Priorities", review: zh ? "复习" : "Review",
+      decision: zh ? "待确认" : "Decide", handoff: zh ? "可继续" : "Resume",
+    };
+    const current = briefingFilter !== "all" && briefingGroups[briefingFilter].length ? briefingFilter : "all";
+    const total = categories.reduce((sum, key) => sum + briefingGroups[key].length, 0);
+    const visible = (key: typeof categories[number], limit: number) => current === key
+      ? briefingGroups[key] : current === "all" ? briefingGroups[key].slice(0,limit) : [];
+    const reviewDueItems = visible("review", 4);
+    const focusItems = visible("focus", 4);
+    const decisionItems = visible("decision", 4);
+    const handoffItems = visible("handoff", 3);
+    const more = (key: typeof categories[number], count: number) => {
+      const remaining = briefingGroups[key].length - count;
+      return remaining > 0 && <button type="button" className="mt-step-jump mt-briefing-more"
+        onClick={() => setBriefingFilter(key)}>{zh ? "再看 "+remaining+" 件" : "Show "+remaining+" more"}</button>;
+    };
 
     return (
       <div className="mt-detail-canvas" data-slot="matters-briefing">
         <header className="mt-hero">
           <h1 className="mt-hero-title">{t("matters.briefing.title", undefined, locale)}</h1>
-          <p className="mt-lead-prose">{leadSentence}</p>
+          {total ? <div className="mt-briefing-filters" role="group" aria-label={zh ? "按下一步筛选" : "Filter by next step"}>
+            <button type="button" aria-pressed={current === "all"} onClick={() => setBriefingFilter("all")}>
+              {zh ? "全部" : "All"} <span>{total}</span>
+            </button>
+            {categories.map(key => briefingGroups[key].length > 0 && (
+              <button key={key} type="button" aria-pressed={current === key} onClick={() => setBriefingFilter(key)}>
+                {labels[key]} <span>{briefingGroups[key].length}</span>
+              </button>
+            ))}
+          </div> : <p className="mt-lead-prose">{t("matters.briefing.leadMinimal", undefined, locale)}</p>}
         </header>
-
-        {reviewDueItems.length > 0 && (
-          <section className="mt-briefing-section" data-slot="matters-briefing-review">
-            <h2 className="mt-section-heading">{t("matters.briefing.reviewHeading", undefined, locale)}</h2>
-            <div className="mt-briefing-stack">
-              {reviewDueItems.map((m) => (
-                <div key={m.id} className="mt-briefing-decision-row" data-briefing-review={m.code}>
-                  <div className="mt-briefing-decision-copy">
-                    <button
-                      type="button"
-                      className="mt-briefing-title-btn"
-                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
-                    >
-                      {m.displayTitle}
-                    </button>
-                    <p className="mt-ui-context">
-                      {[
-                        m.category,
-                        m.reviewIntervalDays
-                          ? t("matters.briefing.reviewInterval", { n: m.reviewIntervalDays }, locale)
-                          : null,
-                        m.reviewCount
-                          ? t("matters.briefing.reviewChecks", { n: m.reviewCount }, locale)
-                          : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  </div>
-                  <div className="mt-briefing-decision-actions">
-                    <button
-                      type="button"
-                      className="mt-btn mt-btn-primary"
-                      data-action="briefing-review-pass"
-                      disabled={busy}
-                      onClick={() => void handleReviewAction(m.code, "pass")}
-                    >
-                      {t("matters.review.pass", undefined, locale)}
-                    </button>
-                    <button
-                      type="button"
-                      className="mt-btn"
-                      data-action="briefing-review-miss"
-                      disabled={busy}
-                      onClick={() => void handleReviewAction(m.code, "miss")}
-                    >
-                      {t("matters.review.miss", undefined, locale)}
-                    </button>
-                    <button
-                      type="button"
-                      className="mt-btn mt-btn-quiet"
-                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
-                    >
-                      {t("matters.action.openMatter", undefined, locale)}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
 
         {focusItems.length > 0 && (
           <section className="mt-briefing-section">
@@ -2036,6 +1963,73 @@ export const MattersView = memo(function MattersView({
                 );
               })}
             </div>
+            {more("focus", focusItems.length)}
+          </section>
+        )}
+
+        {reviewDueItems.length > 0 && (
+          <section className="mt-briefing-section" data-slot="matters-briefing-review">
+            <h2 className="mt-section-heading">{t("matters.briefing.reviewHeading", undefined, locale)}</h2>
+            <div className="mt-briefing-stack">
+              {reviewDueItems.map((m) => (
+                <div key={m.id} className="mt-briefing-decision-row" data-briefing-review={m.code}>
+                  <div className="mt-briefing-decision-copy">
+                    <button
+                      type="button"
+                      className="mt-briefing-title-btn"
+                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
+                    >
+                      {m.displayTitle}
+                    </button>
+                    <p className="mt-ui-context">
+                      {[
+                        m.category,
+                        m.reviewIntervalDays
+                          ? t("matters.briefing.reviewInterval", { n: m.reviewIntervalDays }, locale)
+                          : null,
+                        m.reviewCount
+                          ? t("matters.briefing.reviewChecks", { n: m.reviewCount }, locale)
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  </div>
+                  <div className="mt-briefing-decision-actions">
+                    {!mockState && <button type="button" className="mt-btn mt-btn-primary" disabled={busy}
+                      onClick={() => { setPracticeCode(m.code); setViewMode("learning"); setMobileDetailOpen(true); }}>
+                      <BookOpen size={14} aria-hidden="true" />{zh ? "先练习" : "Practice first"}
+                    </button>}
+                    <button
+                      type="button"
+                      className="mt-btn"
+                      data-action="briefing-review-pass"
+                      disabled={busy}
+                      onClick={() => void handleReviewAction(m.code, "pass")}
+                    >
+                      {t("matters.review.pass", undefined, locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mt-btn"
+                      data-action="briefing-review-miss"
+                      disabled={busy}
+                      onClick={() => void handleReviewAction(m.code, "miss")}
+                    >
+                      {t("matters.review.miss", undefined, locale)}
+                    </button>
+                    <button
+                      type="button"
+                      className="mt-btn mt-btn-quiet"
+                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
+                    >
+                      {t("matters.action.openMatter", undefined, locale)}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            {more("review", reviewDueItems.length)}
           </section>
         )}
 
@@ -2090,6 +2084,7 @@ export const MattersView = memo(function MattersView({
                 </div>
               ))}
             </div>
+            {more("decision", decisionItems.length)}
           </section>
         )}
 
@@ -2125,6 +2120,7 @@ export const MattersView = memo(function MattersView({
                 </div>
               ))}
             </div>
+            {more("handoff", handoffItems.length)}
           </section>
         )}
       </div>
@@ -2172,6 +2168,7 @@ export const MattersView = memo(function MattersView({
             <input
               type="text"
               className="mt-composer-input"
+              ref={composerRef}
               data-slot="matters-composer-input"
               value={composerText}
               onChange={(e) => {
@@ -2182,7 +2179,7 @@ export const MattersView = memo(function MattersView({
                 }
               }}
               onPaste={handleComposerPaste}
-              placeholder={t("matters.composer.placeholder", undefined, locale)}
+              placeholder={createAsLearning ? locale === "zh-CN" ? "想独立弄懂什么问题？" : "What do you want to understand?" : t("matters.composer.placeholder", undefined, locale)}
               aria-label={t("matters.composer.placeholder", undefined, locale)}
             />
             {composerText && !isTabularComposer && (
@@ -2230,6 +2227,15 @@ export const MattersView = memo(function MattersView({
           )}
 
           <div className="mt-rail-sublinks">
+            <button type="button" className="replay-link" data-action="open-learning"
+              aria-pressed={viewMode==="learning"} onClick={()=>{
+                setPracticeCode(null);
+                setViewMode("learning");
+                setMobileDetailOpen(true);
+              }}>
+              <BookOpen size={15} aria-hidden="true"/>
+              {locale === "zh-CN" ? "学习计划" : "Learning plan"}
+            </button>
             <a
               className="replay-link"
               data-action="open-intake"
@@ -2700,7 +2706,13 @@ export const MattersView = memo(function MattersView({
           </div>
 
           <div className="mt-topbar-right">
-            {viewMode === "matter" && (
+            {viewMode === "matter" && activeMatter && (
+              <button type="button" className="mt-btn mt-btn-quiet" data-action="practice-this"
+                onClick={()=>{setPracticeCode(activeMatter.code);setViewMode("learning");setMobileDetailOpen(true);}}>
+                <BookOpen size={14}/>{locale === "zh-CN" ? "练习" : "Practice"}
+              </button>
+            )}
+            {(viewMode === "matter" || viewMode === "learning") && (
               <button
                 type="button"
                 className="mt-btn mt-btn-quiet"
@@ -2802,8 +2814,30 @@ export const MattersView = memo(function MattersView({
           </div>
         )}
 
-        <div className="mt-detail-scroll" key={viewMode === "briefing" ? "briefing" : viewMode === "map" ? "map" : selectedCode || "none"}>
-          {viewMode === "briefing" ? (
+        <div className="mt-detail-scroll" key={viewMode === "matter" ? selectedCode || "none" : viewMode}>
+          {viewMode === "learning" ? (
+            <MatterLearning key={practiceCode ?? "list"} initialCode={practiceCode} matters={allMatters}
+              playbooks={playbooks} readOnly={Boolean(mockState)} onUpdate={applyMutationResult}
+              onMap={()=>{
+                setViewMode("map");
+                setMobileDetailOpen(true);
+                if (initialMatterCode) onClearInitialMatter?.();
+              }}
+              onOpen={code=>{
+                setSelectedCategory(ALL_CATEGORIES);
+                if (!creatingNew) setComposerText("");
+                setActiveTab(allMatters.find(m=>m.code===code)?.statusGate==="resolved" ? "resolved" : "active");
+                void openDetail(code,{fromUserClick:true});
+              }}
+              onNew={()=>{
+                setRailCollapsed(false);
+                setMobileDetailOpen(false);
+                setCreateAsLearning(true);
+                setCreateQueueMode("proposed");
+                setCreatingNew(true);
+                window.requestAnimationFrame(()=>composerRef.current?.focus());
+              }} />
+          ) : viewMode === "briefing" ? (
             loading && !snapshot ? (
               <div className="mt-calm-empty">
                 <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>

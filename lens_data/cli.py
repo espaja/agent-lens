@@ -49,6 +49,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     for opt in ("--host", "--static-dir", "--home", "--code-root", "--agents-dir", "--store-dir", "--backup-root"):
         ps.add_argument(opt, default=None)
     ps.add_argument("--port", type=int, default=None)
+    ps.add_argument("--no-menubar", action="store_true", help="Skip the macOS menu bar for this launch")
     ps.add_argument("--mock-only", action="store_true", default=False)
     ps.add_argument("--gemini-dir", "--antigravity-dir", dest="gemini_dir", default=None)
 
@@ -106,6 +107,8 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
         ):
             if (val := getattr(args, attr, None)) is not None:
                 srv_argv.extend([flg, str(val)])
+        if args.no_menubar:
+            srv_argv.append("--no-menubar")
         if args.mock_only:
             srv_argv.append("--mock-only")
         return server_main(srv_argv)

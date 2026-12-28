@@ -16,6 +16,7 @@ function localizeKind(raw: string, isZh: boolean): string {
   const up = raw.toUpperCase();
   if (up === "RULE") return "规则";
   if (up === "SKILL") return "技能";
+  if (up === "PLUGIN") return "插件";
   if (up === "HOOK") return "钩子";
   return raw;
 }
@@ -40,6 +41,7 @@ function localizeScope(raw: string, isZh: boolean): string {
 function localizeBadge(raw: string, isZh: boolean): string {
   if (!isZh || !raw) return raw;
   const map: Record<string, string> = {
+    RECORDED: "有记录",
     ALWAYS: "常驻",
     CALLED: "已调用",
     ACTIVE: "生效",

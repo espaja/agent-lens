@@ -37,6 +37,7 @@ while [[ $# -gt 0 ]]; do
       echo "  default    : Starts local API (lens_data.server) + Vite HMR dev server"
       echo "  --prod     : Serves built web/dist directly from lens_data.server on one port"
       echo "  --repo     : Bind target Git repository path (default: caller cwd)"
+      echo "  --no-menubar: Skip the native macOS menu bar for this launch"
       echo "  env vars   : AGENT_LENS_HOST, AGENT_LENS_PORT, AGENT_LENS_WEB_PORT (or LENS_WEB_PORT), AGENT_LENS_HOME"
       echo "  pass-thru  : Extra args (e.g. --mock-only, --home, --code-root) are forwarded to lens_data.server"
       exit 0
@@ -342,7 +343,7 @@ else
 fi
 
 echo "[backread] Starting data server on http://${HOST}:${PORT}"
-python3 -m lens_data.server --reload --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
+BACKREAD_DEV_WEB_PORT="${WEB_PORT}" python3 -m lens_data.server --reload --host "${HOST}" --port "${PORT}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
 BACKEND_PID=$!
 
 wait_for_backend_ready "${HOST}" "${PORT}" "${BACKEND_PID}"

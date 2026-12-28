@@ -16,6 +16,7 @@ from collections import Counter, deque
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .antigravity_status import group_status, recorded_status, report_rank, running_flag
 from .parse_cache import (
     cache_get as parse_cache_get,
     cache_put as parse_cache_put,
@@ -372,6 +373,10 @@ _LAST_GOOD_DB_ROWS_BY_PATH: Dict[str, List[Dict[str, Any]]] = {}
 _AUDIT_CACHE: Dict[Any, Tuple[Any, float, List[Dict[str, Any]]]] = {}
 _SNAPSHOT_CACHE: Dict[Any, Tuple[Any, float, List[str], Dict[str, Any]]] = {}
 _SESSION_DETAIL_CACHE: Dict[Any, Tuple[Any, float, List[str], Dict[str, Any]]] = {}
+# These projections depend on how conflicting client status reports are merged.
+_DB_ROWS_VERSION = "v3"
+_DETAIL_DISK_VERSION = "v5"
+_TELEMETRY_DISK_VERSION = "v2"
 _CONFIG_TELEMETRY_CACHE: Dict[Any, Tuple[Any, float, Dict[str, Any]]] = {}
 _MAX_TRANSCRIPT_CACHE, _MAX_BRAIN_CACHE, _MAX_RESP_CACHE = 1024, 2048, 64
 _AUDIT_TTL, _SNAP_TTL, _DETAIL_TTL, _TELEMETRY_TTL = 3.0, 1.5, 2.0, 60.0
@@ -2127,7 +2132,7 @@ def _build_cardiogram(parsed: Mapping[str, Any], distilled: Mapping[str, Any], f
         h = f"@{str(ch.get('agent_name') or cid[:8])}"
         if h not in used_h:
             used_h.add(h)
-            tracks.append((h, _lane_role_en(rbc[cid]["role"]) if cid in rbc else "Worker", list((child_parsed_map.get(cid) or {}).get("stepSamples") or []), "RUNNING" in str(ch.get("status") or "").upper()))
+            tracks.append((h, _lane_role_en(rbc[cid]["role"]) if cid in rbc else "Worker", list((child_parsed_map.get(cid) or {}).get("stepSamples") or []), recorded_status(ch) == "running"))
     for rm in roster[1:]:
         if len(tracks) >= 4:
             break
@@ -2192,7 +2197,7 @@ def _build_oscilloscope(
             continue
         used_h.add(h)
         ch_samples = list((child_parsed_map.get(cid) or {}).get("stepSamples") or [])
-        ch_run = "RUNNING" in str(ch.get("status") or "").upper()
+        ch_run = recorded_status(ch) == "running"
         rm_ref = rbc.get(cid)
         raw_tracks.append((
             h,
@@ -4408,6 +4413,8 @@ def parse_transcript_file(
 def _build_human_outcome(status: str, anomaly_severity: str, *, last_turn_has_error: bool = False, issue_category: Optional[str] = None) -> Dict[str, Any]:
     if status == "running":
         return {"kind": "running", "label": "Running"}
+    if status == "unknown":
+        return {"kind": "unknown", "label": "Unverified"}
     if issue_category is not None:
         return {"error": {"kind": "error", "label": "Ended with error"}, "timeout": {"kind": "timed_out", "label": "Timed out"}, "permission": {"kind": "blocked", "label": "Blocked by rule"}}.get(issue_category.strip().lower(), {"kind": "idle", "label": "Completed"})
     return {"kind": "error", "label": "Ended with error"} if (anomaly_severity == "danger" or last_turn_has_error) else {"kind": "idle", "label": "Completed"}
@@ -4551,7 +4558,7 @@ class SessionStore:
             else (pathlib.Path.home() if is_path_under_home(self.gemini_dir) else None)
         )
         if eff_cache_home is not None and not has_stat_err:
-            disk_hit = parse_cache_get(eff_cache_home, "db_rows_v1", "v2", gkey, csigs)
+            disk_hit = parse_cache_get(eff_cache_home, "db_rows_v1", _DB_ROWS_VERSION, gkey, csigs)
             if isinstance(disk_hit, dict) and isinstance(disk_hit.get("rows"), dict) and isinstance(disk_hit.get("dbConnected"), bool):
                 db_c_h = bool(disk_hit["dbConnected"])
                 rows_h = {str(cid): dict(r) for cid, r in disk_hit["rows"].items() if isinstance(r, dict)}
@@ -4564,7 +4571,9 @@ class SessionStore:
         def _merge(ex: Optional[Dict[str, Any]], inc: Dict[str, Any]) -> Dict[str, Any]:
             if ex is None:
                 return dict(inc)
-            p, s = (dict(inc), ex) if inc["mtime"] >= ex["mtime"] else (dict(ex), inc)
+            incoming = report_rank(inc["mtime"], inc["killed"], running_flag(inc["status"]))
+            previous = report_rank(ex["mtime"], ex["killed"], running_flag(ex["status"]))
+            p, s = (dict(inc), ex) if incoming >= previous else (dict(ex), inc)
             p["workspace_uris"] = list(dict.fromkeys([*(p.get("workspace_uris") or ()), *(s.get("workspace_uris") or ())]))
             p["tags"] = list(dict.fromkeys([*(p.get("tags") or ()), *(s.get("tags") or ())]))
             for k in ("title", "preview", "parent_conversation_id", "project_id", "agent_name"):
@@ -4655,7 +4664,7 @@ class SessionStore:
                     _DB_ROWS_CACHE.clear()
                 _DB_ROWS_CACHE[gkey] = (csigs, db_conn, {cid: dict(r) for cid, r in rows_by_id.items()})
             if eff_cache_home is not None:
-                parse_cache_put(eff_cache_home, "db_rows_v1", "v2", gkey, csigs, {"dbConnected": db_conn, "rows": rows_by_id})
+                parse_cache_put(eff_cache_home, "db_rows_v1", _DB_ROWS_VERSION, gkey, csigs, {"dbConnected": db_conn, "rows": rows_by_id})
         return db_conn, rows_by_id
 
     def _scan_fs_brain_rows(self, existing_ids: Set[str], brain_roots: Sequence[Tuple[str, pathlib.Path]], *, _had_err_out: Optional[List[bool]] = None) -> Dict[str, Dict[str, Any]]:
@@ -4752,7 +4761,6 @@ class SessionStore:
             row = rows_by_id[rid]
             children = sorted(children_by_root.get(rid, []), key=lambda c: (c["mtime"], c["agent_name"]))
             eff_m = max([row["mtime"], *(c["mtime"] for c in children)])
-            is_run = "RUNNING" in row["status"].upper() or any("RUNNING" in c["status"].upper() for c in children)
             skind, lcid = classify_session_row(row)
             uk = tuple(row["workspace_uris"])
             if (wm := ws_match_memo.get(uk)) is None:
@@ -4774,7 +4782,8 @@ class SessionStore:
             else:
                 mode, mlbl = "single", "Single"
             standing = mode == "swarm" and bool(children) and any(not c.get("killed") for c in children) and eff_m > 0 and 0.0 <= (now_ts - eff_m) < 1800.0
-            is_run = is_run or standing
+            state = group_status(row, children, standing)
+            is_run = state == "running"
             if ws_obj is not None and ws_id in ws_by_id and skind == "human":
                 ws_by_id[ws_id]["sessionCount"] += 1
                 ws_by_id[ws_id]["runningSessionCount"] += 1 if is_run else 0
@@ -4784,7 +4793,7 @@ class SessionStore:
                 "workspaceLabels": [w["label"] for w in m_all] if m_all else ([ws_lbl] if ws_id != "unassigned" else []),
                 "projectName": pname, "mountedFolders": mfolders, "swarmStandingBy": standing,
                 "title": (rtitle or f"Session {rid[:8]}")[:72], "mode": mode, "modeLabel": mlbl,
-                "status": "running" if is_run else "idle", "statusLabel": "Running" if is_run else "Idle",
+                "status": state, "statusLabel": state.capitalize(),
                 "timeAgo": fmt_time_ago(eff_m), "lastModifiedIso": ts_to_iso(eff_m),
                 "stepCount": row["step_count"], "childCount": len(children), "sourceApp": row["source_app"],
                 "sessionKind": skind, "linkedCardId": lcid, "durationSec": 0.0, "modifiedFileCount": 0, "anomalyCount": 0, "anomalySeverity": "none",
@@ -5396,7 +5405,7 @@ class SessionStore:
         base_det_sig = self._snapshot_cache_sig(repo_path)
         det_disk_key = "|".join(dkey)
         if eff_det_cache_home is not None and not str(session_id or "").strip().lower().startswith(("codex:", "claude:", "pi:")):
-            disk_det = parse_cache_get(eff_det_cache_home, "session_detail_v1", "v3", det_disk_key, base_det_sig)
+            disk_det = parse_cache_get(eff_det_cache_home, "session_detail_v1", _DETAIL_DISK_VERSION, det_disk_key, base_det_sig)
             if isinstance(disk_det, dict):
                 try:
                     dw_entries = tuple((str(e[0]), int(e[1]), int(e[2]), int(e[3]), int(e[4])) for e in (disk_det.get("dwSigs") or ()))
@@ -5433,9 +5442,21 @@ class SessionStore:
         user_ws = scan_workspaces(self.home_dir, self.code_root, self.gemini_dir, settings=cfg, extra_paths=[pathlib.Path(repo_path).expanduser()] if repo_path else None)
         workspaces = list(user_ws)
         if str(session_id or "").strip().lower().startswith(("codex:", "claude:", "pi:")):
-            ext_det = get_external_session_detail(self.home_dir, workspaces, global_items, session_id)
+            # A running agent can append events without touching its index or
+            # project directory. Capture the exact file before the parser reads it.
+            sources: List[Tuple[str, int, int, int, int]] = []
+
+            def watch_source(path: pathlib.Path) -> None:
+                sources.append((str(path), *_fast_stat_sig(path)))
+
+            ext_det = get_external_session_detail(
+                self.home_dir, workspaces, global_items, session_id, watch=watch_source,
+            )
             if ext_det is not None:
-                watched_ext_sigs = _fast_paths_sig(self._ws_watch_paths(user_ws))
+                if (ext_det.get("evidencePartial") or not sources or not all(item[-1] for item in sources)
+                        or not _fast_paths_sig_matches(sources)):
+                    return ext_det
+                watched_ext_sigs = tuple(sources) + _fast_paths_sig(self._ws_watch_paths(user_ws))
                 with _STORE_CACHE_LOCK:
                     if len(_SESSION_DETAIL_CACHE) >= _MAX_RESP_CACHE:
                         _SESSION_DETAIL_CACHE.clear()
@@ -5592,6 +5613,9 @@ class SessionStore:
             if disp_wake not in w_lst:
                 w_lst.append(disp_wake)
 
+        from .run_timing import native_window
+        from .run_usage import RunUsage
+        run_usage = RunUsage(global_items)
         eff_all_sk = [sr for sr in all_sk if not _is_excluded_sr(sr)]
         trig_by_key, trig_names = {}, set()
         skill_display_map: Dict[str, str] = {}
@@ -5599,6 +5623,7 @@ class SessionStore:
             info = _classify_skill_path(sr["path"], sk_lookup, matched_ws, self.gemini_dir, official_plugins_index=off_idx, skill_slug_lookup=sk_by_slug, prefix=str(sr.get("prefix") or ""))
             step_lbl = f"Step {sr['step']}: " if sr.get("step") is not None else ""
             via_tool = str(sr.get("tool") or "read_file")
+            run_usage.add("skill", info["name"], "context" if via_tool in ("prompt_mention", "preactivated") else "read", path=info["path"])
             reason_lbl = f"{step_lbl}invoked via @mention" if via_tool == "prompt_mention" else (f"{step_lbl}pre-activated in session" if via_tool == "preactivated" else f"{step_lbl}loaded via {via_tool}")
             trig_by_key.setdefault(info["id"], {**info, "reason": reason_lbl})
             trig_names.add(info["name"])
@@ -5857,13 +5882,13 @@ class SessionStore:
         eff_mode = "swarm" if (parsed["hasSwarmTool"] or sw_meta) else ("subagent" if ((children or parsed["subagents"]) and summary["mode"] == "single") else summary["mode"])
         coord_h = "@coordinator" if (eff_mode == "swarm" or has_multi) else "@agent-main"
         trig_str = ", ".join(a["name"] for a in awakened if a["triggerKind"] == "invoked") or "Auto-injected rules only"
-        roster: List[RosterMember] = [{"id": f"roster-{tid[:12]}-root", "handle": coord_h, "role": "Coordinator" if eff_mode == "swarm" else ("Lead" if has_multi else "Main"), "model": primary_model, "status": "Running" if summary["status"] == "running" else "Idle", "stepCount": summary["stepCount"] or parsed["stepCount"], "sleeping": False, "isVerifier": False, "conversationId": tid, "brief": parsed["swarmTitle"] or summary["title"], "detail": f"Session ID: {tid}\nWorkspace: {summary['workspaceLabel']}\nArtifacts: {len(artifacts)} · Awakened skills: {trig_str}"}]
+        roster: List[RosterMember] = [{"id": f"roster-{tid[:12]}-root", "handle": coord_h, "role": "Coordinator" if eff_mode == "swarm" else ("Lead" if has_multi else "Main"), "model": primary_model, "status": summary["status"].capitalize(), "stepCount": summary["stepCount"] or parsed["stepCount"], "sleeping": False, "isVerifier": False, "conversationId": tid, "brief": parsed["swarmTitle"] or summary["title"], "detail": f"Session ID: {tid}\nWorkspace: {summary['workspaceLabel']}\nArtifacts: {len(artifacts)} · Awakened skills: {trig_str}"}]
         seen_h = {coord_h}
         for ch in children:
             cid, an = ch["conversation_id"], ch["agent_name"] or ch["conversation_id"][:8]
             h, meta, cp = f"@{an}", sw_meta.get(an) or {}, child_parsed.get(cid)
             seen_h.add(h)
-            ch_run = "RUNNING" in ch["status"].upper()
+            ch_run = recorded_status(ch) == "running"
             is_v = any(w in an.lower() for w in ("verif", "audit", "review"))
             roster.append({"id": f"roster-{cid[:12]}", "handle": h, "role": "Verifier" if is_v else ("Monitor" if "monitor" in an.lower() else ("Swarm Worker" if ch.get("is_swarm_worker") or eff_mode == "swarm" else "Subagent")), "model": ((cp["modelCounts"].most_common(1)[0][0] if cp and cp["modelCounts"] else "") or meta.get("model") or primary_model), "status": "Running" if ch_run else ("Recycled" if ch.get("killed") or meta.get("status") in ("Recycled", "已回收") else "Idle / Done"), "stepCount": ch["step_count"], "sleeping": not ch_run, "isVerifier": is_v, "conversationId": cid, "brief": (meta.get("brief") or f"Sub-session {an} ({ch['step_count']} steps)")[:140], "detail": meta.get("brief") or f"Sub-session ID: {cid}\nTotal steps: {ch['step_count']}"})
         for wn, meta in sw_meta.items():
@@ -5977,9 +6002,22 @@ class SessionStore:
         cm = int(g_b.get("mcpTokens") or 0)
         ct = cr + cs + cm
         vp = [*([f"{ic['error']} unresolved error(s)"] if ic["error"] else []), *([f"{ic['timeout']} slow/timeout spike(s)"] if ic["timeout"] else []), *([f"{ic['permission']} rule/permission block(s)"] if ic["permission"] else [])]
-        verdict = " · ".join(vp) if vp else (f"Live run active ({len(roster)} member(s))" if final_s.get("status") == "running" else f"Clean run · {len(dist['filesModified'])} file(s) changed")
+        if vp:
+            verdict = " · ".join(vp)
+        elif final_s.get("status") == "unknown":
+            verdict = "Activity unverified"
+        elif final_s.get("status") == "running":
+            verdict = f"Live run active ({len(roster)} member(s))"
+        else:
+            verdict = f"Clean run · {len(dist['filesModified'])} file(s) changed"
 
         model_usage = [{"model": m, "steps": int(cnt)} for m, cnt in model_counts.most_common()] or [{"model": primary_model, "steps": max(1, int(final_s.get("stepCount") or 1))}]
+        for item in awakened:
+            if item.get("triggerKind") == "auto_injected":
+                run_usage.add("rule", item["name"], "linked")
+        for source in [parsed, *child_parsed.values()]:
+            for server, count in (source.get("mcpCallCounts") or {}).items():
+                run_usage.add("mcp", server, "call", count)
         tool_usage = [{"name": tn, "count": int(cnt)} for tn, cnt in tool_counts.most_common()]
         files_read = _aggregate_files_read(all_fr, matched_ws, self.home_dir, self.gemini_dir, invoked_sk_paths, extra_workspaces=extra_ws_nodes)
         if not skill_sequence:
@@ -5992,6 +6030,8 @@ class SessionStore:
                     })
         payload = {
             **final_s, "schemaVersion": SCHEMA_VERSION, "primaryModel": primary_model, "modelsUsed": models_used or [primary_model],
+            "runUsage": run_usage.items(),
+            "runWindow": native_window([parsed, *child_parsed.values()]),
             "modelUsage": model_usage, "toolUsage": tool_usage, "filesRead": files_read,
             "tokenStats": token_stats, "tokenBudget": {"rulesTokens": cr, "skillsTokens": cs, "mcpTokens": cm, "totalTokens": ct, "totalBudget": 40000, "totalPct": round((ct / 40000.0) * 100.0, 1)},
             "diagnosticVerdict": verdict, "awakened": awakened, "skillSequence": skill_sequence,
@@ -6066,7 +6106,7 @@ class SessionStore:
                 parse_cache_put(
                     eff_det_cache_home,
                     "session_detail_v1",
-                    "v3",
+                    _DETAIL_DISK_VERSION,
                     det_disk_key,
                     cur_base_sig,
                     {
@@ -6131,7 +6171,7 @@ class SessionStore:
         import hashlib
         cfg_disk_key = hashlib.sha256(json.dumps(ckey, ensure_ascii=False).encode("utf-8")).hexdigest()
         if eff_cfg_home is not None:
-            disk_tel = parse_cache_get(eff_cfg_home, "cfg_telemetry_v1", "v1", cfg_disk_key, csig)
+            disk_tel = parse_cache_get(eff_cfg_home, "cfg_telemetry_v1", _TELEMETRY_DISK_VERSION, cfg_disk_key, csig)
             if isinstance(disk_tel, dict) and isinstance(disk_tel.get("watched"), list) and isinstance(disk_tel.get("payload"), dict):
                 try:
                     w_paths_d = [str(e[0]) for e in disk_tel["watched"]]
@@ -6423,7 +6463,7 @@ class SessionStore:
                 or len(cnames - {"browser", "subagent", "explore", "research"}) >= 2
             )
             standing = is_swarm and bool(children) and any(not c.get("killed") for c in children) and eff_m > 0 and 0.0 <= (now_ts - eff_m) < 1800.0
-            is_run = "RUNNING" in str(row.get("status") or "").upper() or any("RUNNING" in str(c.get("status") or "").upper() for c in children) or standing
+            is_run = group_status(row, children, standing) == "running"
 
             parsed = tel_by_target.get((valid_real_tp, False)) if valid_real_tp is not None else None
 
@@ -6629,7 +6669,7 @@ class SessionStore:
                 parse_cache_put(
                     eff_cfg_home,
                     "cfg_telemetry_v1",
-                    "v1",
+                    _TELEMETRY_DISK_VERSION,
                     cfg_disk_key,
                     csig,
                     {

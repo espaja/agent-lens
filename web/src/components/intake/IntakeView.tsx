@@ -1,4 +1,7 @@
 import "../../i18n/registerIntake";
+import { fetchBoundHistory, fetchCheckupHistory } from "../../api/checkupClient";
+import type { RegressionRepo } from "../../types/checkup";
+import { regressionProposal, regressionPrompt } from "../../utils/regressionReview";
 import {
   useCallback,
   useEffect,
@@ -126,6 +129,14 @@ function shortSourceHost(url: string): string {
 
 export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
   const locale = useLocale();
+  const zh = locale === "zh-CN";
+  const [reviewParams] = useState(() => new URLSearchParams(window.location.search));
+  const reviewKey = reviewParams.get("ciReview");
+  const boundReview = reviewParams.get("ciScope") === "bound";
+  const seconds = reviewKey && reviewParams.get("budget") === "60" ? 60 : 15;
+  const [reviewRepos, setReviewRepos] = useState<RegressionRepo[]>([]);
+  const [attachTo, setAttachTo] = useState("");
+  const sourceRepo = reviewRepos.find(r => r.key === reviewKey);
   const [projects, setProjects] = useState<IntakeProjectItem[]>([]);
   const [discovered, setDiscovered] = useState<IntakeDiscoveredWorkspace[]>([]);
   const [capabilities, setCapabilities] = useState<IntakeInferenceCapabilities | null>(null);
@@ -144,8 +155,8 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
   // Submission composer state (preserved across EN <-> zh-CN locale changes)
   const [urlInput, setUrlInput] = useState<string>("");
   const [focusInput, setFocusInput] = useState<string>("");
-  const [rawTextInput, setRawTextInput] = useState<string>("");
-  const [showRawText, setShowRawText] = useState<boolean>(false);
+  const [rawTextInput, setRawTextInput] = useState(() => reviewKey ? regressionProposal(zh, seconds) : "");
+  const [showRawText, setShowRawText] = useState(Boolean(reviewKey));
   const [clipBanner, setClipBanner] = useState<boolean>(false);
 
   // Detail pane state (paste drafts scoped per evaluation ID)
@@ -203,6 +214,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
 
   // Decode Bookmarklet clip once on mount
   useEffect(() => {
+    if (reviewKey) return;
     const clip = decodeBookmarkletClip();
     if (!clip) return;
     if (clip.url) setUrlInput(clip.url);
@@ -225,14 +237,24 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
     async (signal?: AbortSignal) => {
       setLoadingProjects(true);
       try {
-        const res = await fetchIntakeProjects({ mockState, signal });
+        const [res, view] = await Promise.all([
+          fetchIntakeProjects({ mockState, signal }),
+          reviewKey ? (boundReview ? fetchBoundHistory : fetchCheckupHistory)(mockState, signal).catch(() => null) : null,
+        ]);
         if (signal?.aborted) return;
+        const repos = view?.regressionReview?.repos ?? [];
+        const target = repos.find(r => r.key === reviewKey);
+        if (reviewKey) {
+          setReviewRepos(repos);
+          if (target) setRepoPathInput(target.root);
+        }
         setProjects(res.projects);
         setDiscovered(res.discovered);
         setCapabilities(res.capabilities);
         setBookmarkletHref(res.bookmarkletHref);
         setSelectedProjectId((prev) => {
           if (prev && res.projects.some((p) => p.project_id === prev)) return prev;
+          if (reviewKey) return res.projects.find(p => p.repo_root_path === target?.root)?.project_id ?? "";
           return res.projects[0]?.project_id || "";
         });
       } catch (err) {
@@ -243,7 +265,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
         if (!signal?.aborted) setLoadingProjects(false);
       }
     },
-    [mockState],
+    [mockState, reviewKey, boundReview],
   );
 
   const loadEvaluations = useCallback(
@@ -286,6 +308,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
 
   useEffect(() => {
     const controller = new AbortController();
+    if (reviewKey && !selectedProjectId) return;
     const timer = window.setTimeout(() => {
       void loadEvaluations(selectedProjectId, activeTab, searchQuery, controller.signal);
     }, searchQuery.trim() ? 180 : 0);
@@ -293,7 +316,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [selectedProjectId, activeTab, searchQuery, loadEvaluations]);
+  }, [selectedProjectId, activeTab, searchQuery, loadEvaluations, reviewKey]);
 
   const activeProject = useMemo(
     () => projects.find((p) => p.project_id === selectedProjectId) ?? null,
@@ -309,6 +332,35 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
     [evaluations, pinnedEvaluation, selectedEvalId],
   );
 
+  const ruleReview = selectedEvaluation?.absorption_level === "L1_RULE_OR_GATE" &&
+    selectedEvaluation.status === "PENDING_HANDOFF" && selectedEvaluation.project_id === selectedProjectId &&
+    selectedEvaluation.profile_hash === activeProject?.profile?.profile_hash;
+  useEffect(() => {
+    if (!ruleReview || reviewKey) return;
+    const controller = new AbortController();
+    fetchCheckupHistory(mockState, controller.signal).then(view => {
+      if (!controller.signal.aborted) setReviewRepos(view.regressionReview?.repos ?? []);
+    }).catch(() => setReviewRepos([]));
+    return () => controller.abort();
+  }, [ruleReview, reviewKey, mockState, selectedProjectId]);
+  const replayRepo = ruleReview && reviewRepos.find(r => r.root === activeProject?.repo_root_path &&
+    (!reviewKey || r.key === reviewKey) && r.pairs.length);
+  const includeReplay = replayRepo && attachTo === selectedEvaluation?.evaluation_id;
+  const contract = selectedEvaluation?.handoff_contract;
+  const instructions = contract ? [
+    t("intake.detail.absorbedScope", undefined, locale), contract.absorbed_scope, "",
+    t("intake.detail.excludedScope", undefined, locale), contract.excluded_scope, "",
+    t("intake.detail.invariants", undefined, locale), ...contract.acceptance_invariants.map(item => "- "+item),
+    "", contract.agent_prompt,
+  ].join("\n") : "";
+  const pasteField = useRef<HTMLTextAreaElement>(null);
+  const handoffField = useRef<HTMLTextAreaElement>(null);
+  const pasteLength = Array.from((pasteDraftsById[selectedEvalId] || "").trim()).length;
+  const agentPrompt = instructions +
+    (includeReplay && replayRepo ? "\n\n" + (zh ? "仅限上述裁决允许的范围。 " : "Stay within the approved scope above. ") +
+      regressionPrompt(replayRepo, zh, seconds) : "");
+
+  useEffect(() => { setCopiedKey(""); }, [agentPrompt, dryRunResult, selectedEvalId]);
   const copyText = useCallback(async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -361,6 +413,8 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
         if (res.dryRun) {
           if (res.qualityGateTriggered || !res.prompt) {
             setErrorMsg(res.message || t("intake.detail.pasteBody", undefined, locale));
+            setShowRawText(true);
+            window.requestAnimationFrame(() => document.getElementById("intake-raw-textarea")?.focus());
             return;
           }
           setDryRunResult(res);
@@ -563,6 +617,9 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 }}
                 disabled={loadingProjects || projects.length === 0 || submitting || mutatingStatus}
               >
+                {reviewKey && !selectedProjectId && projects.length > 0 && (
+                  <option value="" disabled>{zh ? "请选择项目" : "Choose a project"}</option>
+                )}
                 {projects.length === 0 ? (
                   <option value="">{t("intake.project.none", undefined, locale)}</option>
                 ) : (
@@ -587,6 +644,21 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
             </div>
           </div>
 
+          {!activeProject && !loadingProjects && !mockState && <button type="button"
+            className="intake-btn is-primary intake-register" onClick={() => {
+              setRegisterError("");
+              setRegisterOpen(true);
+            }}>
+            <FolderPlus size={14} aria-hidden="true"/>
+            {zh ? "先登记要评估的项目" : "Register a target project"}
+          </button>}
+          {reviewKey && !loadingProjects && (
+            <div className="intake-banner is-info" role="status">
+              <span>{sourceRepo?.label} · {sourceRepo && activeProject?.repo_root_path === sourceRepo.root
+                ? zh ? "已预填静态检查方案。裁决输入不含本地提交记录。" : "Static checks proposal filled in. Local commits stay out of the review input."
+                : zh ? "未匹配体检仓库。请核对项目或注册含 .backread.yaml 的仓库。" : "No matching Checkup target. Verify the project or register a repo with .backread.yaml."}</span>
+            </div>
+          )}
           {clipBanner && (
             <div className="intake-banner is-info" role="status">
               <span>{t("intake.form.clipLoaded", undefined, locale)}</span>
@@ -873,9 +945,18 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
           </article>
         ) : !selectedEvaluation ? (
           <div className="intake-empty-stage">
-            <Scale size={28} aria-hidden="true" className="intake-empty-icon" />
             <h2 className="intake-detail-title">{t("intake.detail.emptyTitle", undefined, locale)}</h2>
             <p className="intake-prose">{t("intake.detail.emptyBody", undefined, locale)}</p>
+            {activeProject?.profile ? <div className="intake-action-row">
+              <button className="intake-btn" type="button" onClick={() => {
+                setMobileDetailOpen(false);
+                setShowRawText(true);
+                window.requestAnimationFrame(() => document.getElementById("intake-raw-textarea")?.focus());
+              }}>{zh ? "粘贴要借鉴的内容" : "Paste a practice to review"}</button>
+            </div> : !loadingProjects && <p className="intake-prose">
+              {zh ? "登记时读取仓库里的 .backread.yaml 或 AGENTS.md 项目画像。目标仓库保持只读。"
+                : "Registration reads the profile from .backread.yaml or AGENTS.md and leaves the target repo unchanged."}
+            </p>}
             {activeProject?.profile && (
               <details className="intake-profile-details" open>
                 <summary>
@@ -948,28 +1029,13 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
               </div>
 
               <div className="intake-action-row">
-                {selectedEvaluation.handoff_contract && (
-                  <button
-                    type="button"
-                    className="intake-btn is-primary"
-                    onClick={() =>
-                      void copyText("prompt", selectedEvaluation.handoff_contract?.agent_prompt || "")
-                    }
-                  >
-                    {copiedKey === "prompt" ? (
-                      <Check size={14} aria-hidden="true" />
-                    ) : (
-                      <ClipboardCopy size={14} aria-hidden="true" />
-                    )}
-                    <span>
-                      {t(
-                        copiedKey === "prompt" ? "intake.detail.copied" : "intake.detail.copyPrompt",
-                        undefined,
-                        locale,
-                      )}
-                    </span>
-                  </button>
-                )}
+                {selectedEvaluation.handoff_contract && <button type="button" className="intake-btn is-primary"
+                  onClick={() => {
+                    handoffField.current?.focus({preventScroll:true});
+                    handoffField.current?.closest("section")?.scrollIntoView({block:"start"});
+                  }}>{zh ? "核对交接内容" : "Review handoff"}</button>}
+                {selectedEvaluation.status === "NEEDS_PASTE" && <button type="button" className="intake-btn is-primary"
+                  onClick={() => pasteField.current?.focus()}>{zh ? "补充原文" : "Add source text"}</button>}
                 {selectedEvaluation.status === "PENDING_HANDOFF" && (
                   <>
                     <button
@@ -1064,6 +1130,8 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 <p className="intake-prose">{t("intake.detail.pasteBody", undefined, locale)}</p>
                 <textarea
                   className="intake-textarea"
+                  ref={pasteField}
+                  aria-label={t("intake.detail.pasteHeading", undefined, locale)}
                   rows={7}
                   value={pasteDraftsById[selectedEvaluation.evaluation_id] ?? ""}
                   onChange={(e) => {
@@ -1079,7 +1147,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                     className="intake-btn is-primary"
                     disabled={
                       submitting ||
-                      (pasteDraftsById[selectedEvaluation.evaluation_id] ?? "").trim().length < 300
+                      pasteLength < 300
                     }
                     onClick={() =>
                       void runAdjudication({
@@ -1097,6 +1165,9 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                       ? t("intake.form.submitting", undefined, locale)
                       : t("intake.detail.pasteSubmit", undefined, locale)}
                   </button>
+                  <span className="intake-detail-sub" role="status">{pasteLength < 300
+                    ? zh ? "还需 "+(300-pasteLength)+" 个字符" : (300-pasteLength)+" more characters needed"
+                    : zh ? "已填 "+pasteLength+" 个字符" : pasteLength+" characters"}</span>
                 </div>
               </section>
             )}
@@ -1141,13 +1212,50 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 </div>
                 <div className="intake-card-block">
                   <h4>{t("intake.detail.agentPrompt", undefined, locale)}</h4>
+                  {replayRepo && (
+                    <label className="intake-field-label">
+                      <input type="checkbox" checked={Boolean(includeReplay)}
+                        onChange={e => { setCopiedKey(""); setAttachTo(e.target.checked ? selectedEvaluation.evaluation_id : ""); }} />
+                      {zh ? `交接时附上体检回测任务（${replayRepo.pairs.length} 组候选）` : `Attach Checkup replay to handoff (${replayRepo.pairs.length} pairs)`}
+                    </label>
+                  )}
                   <textarea
                     readOnly
                     className="intake-prompt-area"
-                    rows={6}
-                    value={selectedEvaluation.handoff_contract.agent_prompt}
+                    ref={handoffField}
+                    rows={8}
+                    value={agentPrompt}
                     aria-label={t("intake.detail.agentPrompt", undefined, locale)}
                   />
+                  {selectedEvaluation.profile_hash !== activeProject?.profile?.profile_hash &&
+                    <p className="intake-prose" role="status">{zh ? "当前画像已变化或无法读取，复制前请重新核对。"
+                      : "Project profile changed or unavailable. Recheck the scope before copying."}</p>}
+                  <div className="intake-action-row">
+                {selectedEvaluation.handoff_contract && (
+                  <button
+                    type="button"
+                    className="intake-btn is-primary"
+                    onClick={() =>
+                      void copyText("prompt:"+selectedEvaluation.evaluation_id, agentPrompt)
+                    }
+                  >
+                    {copiedKey === "prompt:"+selectedEvaluation.evaluation_id ? (
+                      <Check size={14} aria-hidden="true" />
+                    ) : (
+                      <ClipboardCopy size={14} aria-hidden="true" />
+                    )}
+                    <span>
+                      {t(
+                        copiedKey === "prompt:"+selectedEvaluation.evaluation_id ? "intake.detail.copied" : "intake.detail.copyPrompt",
+                        undefined,
+                        locale,
+                      )}
+                    </span>
+                  </button>
+                )}
+                    <span className="intake-detail-sub">{zh ? "只复制到剪贴板，项目和状态保持不变。"
+                      : "Only copies text. Project files and status stay unchanged."}</span>
+                  </div>
                 </div>
               </section>
             )}

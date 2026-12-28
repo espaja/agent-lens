@@ -293,3 +293,28 @@ export interface MatterMutationResponse {
   detail?: MatterDetailResponse;
   snapshot: MattersListResponse;
 }
+
+export type PracticeResult = "independent" | "hint" | "solution" | "stuck";
+export interface PracticeInput {
+  question: string;
+  answer: string;
+  reflection: string;
+  result: PracticeResult;
+  playbookId: string;
+  scheduleReview: boolean;
+  attemptId: string;
+}
+export interface PracticeEntry extends Omit<PracticeInput, "scheduleReview" | "attemptId"> {
+  id: string;
+  createdAt: number;
+}
+export interface LearningSnapshot {
+  items: Record<string, {
+    count: number;
+    question?: string;
+    lastAt?: number;
+    result?: PracticeResult;
+    playbookId?: string;
+  }>;
+  methods: { playbookId: string; retests: number; independent: number }[];
+}

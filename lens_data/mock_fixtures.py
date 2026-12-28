@@ -2485,6 +2485,12 @@ def get_mock_checkup_payload(mock_state: Optional[str] = None) -> Dict[str, Any]
         "ok": True,
         "schemaVersion": 1,
         "hasSnapshot": True,
+        "regressionReview": {
+            "limit": 200, "unavailable": [],
+            "repos": [{"root": "/mock/backread-demo", "label": "/mock/backread-demo", "key": "demo",
+                       "examined": 16, "missingParent": 0, "head": "c" * 40,
+                       "pairs": [{"before": "a" * 40, "after": "b" * 40}]}],
+        },
         "scannedAt": "2026-12-16T08:00:00Z",
         "scannedAtTs": 1797408000.0,
         "ageDays": 9.5,

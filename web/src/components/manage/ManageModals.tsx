@@ -133,10 +133,7 @@ export function ManageModalContent({
               {...healthTabs.getTabProps("checkup")}
               onClick={() => onSelectHealthTab("checkup")}
             >
-              <span>{locale === "zh-CN" ? "每周体检决策" : "Weekly Checkup"}</span>
-              {(checkup?.summary?.totalActiveCount ?? 0) > 0 && (
-                <span className="chk-tab-count">{checkup?.summary?.totalActiveCount}</span>
-              )}
+              <span>{locale === "zh-CN" ? "体检结果" : "Weekly Checkup"}</span>
             </button>
             <button
               type="button"
@@ -145,7 +142,7 @@ export function ManageModalContent({
               {...healthTabs.getTabProps("fixes")}
               onClick={() => onSelectHealthTab("fixes")}
             >
-              <span>{locale === "zh-CN" ? "配置白名单微修" : "Config Fixes"}</span>
+              <span>{locale === "zh-CN" ? "可用修复" : "Config Fixes"}</span>
               {findings.length > 0 && <span className="chk-tab-count">{findings.length}</span>}
             </button>
           </div>

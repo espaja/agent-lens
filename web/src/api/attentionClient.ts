@@ -2,6 +2,9 @@ import type {
   AttentionProjectionResponse,
   BridgeCapabilitiesResponse,
   BridgeSnapshotResponse,
+  ClearedRequest,
+  Intervention,
+  ObserverHealthResponse,
   ObserverInstallResponse,
   ObserverStatusResponse,
   ObserverUninstallResponse,
@@ -62,6 +65,79 @@ async function fetchUncachedJson<T>(url: string, signal?: AbortSignal): Promise<
   return parsed as T;
 }
 
+export function fetchInterventionTurn<T>(params: URLSearchParams, signal: AbortSignal) {
+  return fetchUncachedJson<T>("/api/attention?view=turn&" + params, signal);
+}
+
+export function fetchMenuAttention(signal: AbortSignal) {
+  return fetchUncachedJson<{ ok: boolean; requests: Intervention[] }>("/api/attention?view=menu", signal);
+}
+
+export function fetchIgnoredRequests(signal: AbortSignal) {
+  return fetchUncachedJson<{ ok: boolean; requests: Intervention[] }>("/api/attention?view=ignored", signal);
+}
+
+export async function fetchClearedRequests(signal: AbortSignal, target?: ClearedRequest) {
+  const params = new URLSearchParams({ view: "cleared" });
+  if (target) {
+    params.set("id", target.sessionId);
+    params.set("attention", target.id);
+    params.set("turn", String(target.turn));
+    params.set("clearing", target.clearing.id);
+  }
+  const data = await fetchUncachedJson<{ ok: boolean; requests: ClearedRequest[] }>(
+    "/api/attention?" + params, signal,
+  );
+  if (!data?.ok || !Array.isArray(data.requests) ||
+      data.requests.some((r) => !r?.id || !r.sessionId || !Number.isInteger(r.turn) || r.turn < 1 ||
+        (r.turnUnavailable !== undefined && typeof r.turnUnavailable !== "boolean") ||
+        !r.clearing?.id || !Number.isFinite(r.clearing.at) || !Number.isFinite(r.clearing.expiresAt))) {
+    throw new AttentionApiError("Recent clearances unavailable", 502);
+  }
+  return data.requests;
+}
+
+export type RequestTarget = Pick<Intervention, "id" | "sessionId" | "turn">;
+export type RequestAction = "ignore" | "restore" | "remove" | "recover";
+
+export function requestTarget({ id, sessionId, turn }: RequestTarget): RequestTarget {
+  return { id, sessionId, turn };
+}
+
+export async function changeSelectedVisibility(selected: RequestTarget[], ignored: boolean, signal: AbortSignal) {
+  const targets = selected.map(requestTarget);
+  const result = await http.post<{ ok: boolean; ids: string[]; ignored: boolean; skipped: number }>(
+    "/api/attention/ignore", { targets, ignored }, signal,
+  );
+  if (result?.ok !== true || result.ignored !== ignored || !Array.isArray(result.ids) || !result.ids.length) {
+    throw new AttentionApiError("Invalid response", 502);
+  }
+  // A concurrent close or a change in another window can shrink the undo list.
+  // Only accept a receipt for a unique subset of the submitted occurrences.
+  const ids = new Set(result.ids);
+  const changed = targets.filter((target) => ids.has(target.id));
+  if (ids.size !== result.ids.length || changed.length !== ids.size || result.skipped !== targets.length - ids.size) {
+    throw new AttentionApiError("Invalid response", 502);
+  }
+  return changed;
+}
+
+export async function changeRequestVisibility(
+  target: RequestTarget, action: RequestAction, signal: AbortSignal, clearing?: string,
+) {
+  const { id, sessionId, turn } = target;
+  const change = action === "recover" ? { action, clearing } :
+    action === "remove" ? { action } : { ignored: action === "ignore" };
+  const result = await http.post<{ ok: boolean; id: string; ignored?: boolean; removed?: boolean; recovered?: boolean }>(
+    "/api/attention/ignore", { id, sessionId, turn, ...change }, signal,
+  );
+  if (!result?.ok || result.id !== id ||
+      (action === "recover" ? result.recovered !== true :
+        action === "remove" ? result.removed !== true : result.ignored !== change.ignored)) {
+    throw new AttentionApiError("Invalid response", 502);
+  }
+}
+
 export const fetchAttention = (mockState?: string | null, signal?: AbortSignal) =>
   fetchUncachedJson<AttentionProjectionResponse>(withMock("/api/attention", mockState), signal);
 
@@ -80,6 +156,18 @@ export const fetchPostmortemDraft = (
 
 export const fetchObserverStatus = (mockState?: string | null, signal?: AbortSignal) =>
   fetchUncachedJson<ObserverStatusResponse>(withMock("/api/observer/status", mockState), signal);
+
+export async function fetchObserverHealth(signal: AbortSignal) {
+  const report = await fetchUncachedJson<ObserverHealthResponse>("/api/observer/status?view=health", signal);
+  // Older hosts ignore the view parameter and return installation settings.
+  // Those contain no delivery evidence and must not render as an empty scan.
+  if (typeof report?.ok !== "boolean" || !Array.isArray(report.agents) ||
+      (report.ok && (!report.agents.length || !Number.isFinite(report.checkedAt))) ||
+      report.agents.some((row) => !row?.configuration?.state || (report.ok && !Array.isArray(row.records)))) {
+    throw new AttentionApiError("Observer diagnostics unavailable", 502);
+  }
+  return report;
+}
 
 export const installObserver = (
   payload: { agent: "pi" | "claude" | "codex"; dryRun: boolean; confirmed?: boolean; revision?: string },

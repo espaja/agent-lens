@@ -1,5 +1,6 @@
 import { HookEditor } from "./HookEditor";
 import { ObserverSettings, type ObserverInitialData } from "./ObserverSettings";
+import { ObserverHealth } from "../ObserverHealth";
 import { formatGroupedInt } from "../../utils/timeLabels";
 import {
   useCallback,
@@ -38,6 +39,7 @@ import {
 import {
   ApiError,
   checkSkillUpdates,
+  readUrlMockState,
   saveRuleFile,
   syncManagedCopies,
   uninstallSkill,
@@ -100,6 +102,7 @@ export interface ManagePatchbayProps {
   onOpenHealth: () => void;
   checkupActiveCount?: number;
   checkupOverdue?: boolean;
+  checkupUnavailable?: boolean;
   observerData?: ObserverInitialData;
 }
 
@@ -389,6 +392,39 @@ function InlineRuleEditor({
   );
 }
 
+function WorkspaceRecords({ usage, workspaces, skill, onScope }: {
+  usage?: EntityUsageStats;
+  workspaces: WorkspaceRef[];
+  skill?: boolean;
+  onScope: (id:string) => void;
+}) {
+  const zh = useLocale() === "zh-CN";
+  const [all, setAll] = useState(false);
+  const lookup = new Map(workspaces.map(ws => [ws.id,ws]));
+  const rows = Object.entries(usage?.byWorkspace ?? {})
+    .filter(([,r]) => r.sessions > 0 || r.calls > 0)
+    .sort((a,b) => b[1].sessions - a[1].sessions || b[1].calls - a[1].calls);
+  if (!rows.length) return null;
+  const action = skill ? zh ? "条关联" : "matches" : zh ? "次调用" : "calls";
+  return <section className="wb-records">
+    <h4>{zh ? "哪些项目有使用记录？" : "Where was this used?"}</h4>
+    {(all ? rows : rows.slice(0,3)).map(([id,stat]) => {
+      const ws = lookup.get(id);
+      return <button key={id} type="button" disabled={!ws} title={ws?.fullPath} onClick={() => onScope(id)}>
+        <span>{ws?.label || id}</span>
+        <span>{fmtInt(stat.sessions)} {zh ? "个会话" : "sessions"}</span>
+        <span>{fmtInt(stat.calls)} {action}</span>
+        <ChevronRight size={13} aria-hidden="true"/>
+      </button>;
+    })}
+    {rows.length > 3 && <button type="button" aria-expanded={all} onClick={() => setAll(!all)}>
+      {all ? zh ? "收起" : "Show less" : zh ? "查看全部 "+rows.length+" 个项目" : "Show all "+rows.length+" projects"}
+    </button>}
+    <small>{skill && (zh ? "关联记录包含技能文件读取或提及。" : "Matches include skill file reads or mentions. ")}
+      {zh ? "同一会话可能涉及多个项目。" : "A session can span multiple projects."}</small>
+  </section>;
+}
+
 interface InlineSkillDetailProps {
   skill: ManagedSkill;
   workspaces: WorkspaceRef[];
@@ -606,6 +642,7 @@ function InlineSkillDetail({
 
   return (
     <div className="wb-expand-panel" data-slot="inline-skill-detail">
+      <WorkspaceRecords usage={skill.usage} workspaces={workspaces} skill onScope={onScopeJump}/>
       <div className="wb-expand-toolbar">
         <div className="wb-expand-meta">
           <span className="wb-skill-desc">{skill.description}</span>
@@ -1053,6 +1090,7 @@ export function ManagePatchbay({
   onOpenHealth,
   checkupActiveCount = 0,
   checkupOverdue = false,
+  checkupUnavailable = false,
   observerData,
 }: ManagePatchbayProps) {
   const locale = useLocale();
@@ -1189,7 +1227,9 @@ export function ManagePatchbay({
 
   const q = search.trim().toLowerCase();
   const zh = locale === "zh-CN";
-  const [section, setSection] = useState<"all" | "rules" | "skills" | "hooks" | "plugins">("all");
+  const [section, setSection] = useState<"all" | "rules" | "skills" | "hooks" | "plugins">(
+    () => new URLSearchParams(window.location.search).get("section") === "hooks" ? "hooks" : "all",
+  );
   const [everyProject, setEveryProject] = useState(false);
   const crossProject = everyProject && (section === "rules" || section === "hooks");
   const showRules = section === "all" || section === "rules";
@@ -1655,7 +1695,7 @@ export function ManagePatchbay({
       return (
         <span className="wb-usage-meter" title={title}>
           <span className="wb-freq-track" aria-hidden="true">
-            <span className="wb-freq-fill" style={{ width: `${Math.max(8, pct)}%` }} />
+            <span className="wb-freq-fill" style={{ width: `${pct}%` }} />
           </span>
           <span className="wb-usage-text">
             {tx("manage.wb.hitRate", { hits, total: scopeSessions, pct })}
@@ -1680,44 +1720,15 @@ export function ManagePatchbay({
     return <span className="wb-usage-muted">{tx("manage.wb.tagStoreOnly")}</span>;
   };
 
-  const renderGlobalLibraryUsage = (usage: EntityUsageStats | undefined) => {
-    const calls = usage?.globalCalls || 0;
-    const sessions = usage?.globalSessions || 0;
-    if (calls > 0 || sessions > 0) {
-      return (
-        <span className="wb-usage-text">
-          {tx("manage.wb.globalUsageActive", {
-            calls: fmtInt(Math.max(calls, sessions)),
-            sessions: fmtInt(sessions),
-          })}
-        </span>
-      );
-    }
-    return <span className="wb-usage-muted">{tx("manage.wb.globalUsageZero")}</span>;
-  };
-
-  const renderQuietCallUsage = (usage: EntityUsageStats | undefined) => {
-    if (isGlobalMode) {
-      const calls = usage?.globalCalls || 0;
-      return calls > 0 ? (
-        <span className="wb-usage-text">
-          {tx("manage.wb.mcpGlobalCalls", { calls: fmtInt(calls) })}
-        </span>
-      ) : (
-        <span className="wb-usage-muted">{tx("manage.wb.mcpGlobalReady")}</span>
-      );
-    }
+  const renderRecords = (usage: EntityUsageStats | undefined, skill: boolean) => {
+    if (!inventory.usageTelemetry || !usage) return <span className="wb-usage-muted">—</span>;
     const { calls, sessions } = resolveUsageForScope(usage, effectiveScopeId);
-    const effCalls = Math.max(calls, sessions);
-    return effCalls > 0 ? (
-      <span className="wb-usage-text">
-        {tx("manage.wb.mcpProjectCalls", { calls: fmtInt(effCalls) })}
-      </span>
-    ) : (
-      <span className="wb-usage-muted">{tx("manage.wb.mcpProjectZero")}</span>
-    );
+    if (!calls && !sessions) return <span className="wb-usage-muted">—</span>;
+    const action = skill ? zh ? "条关联" : "matches" : zh ? "次调用" : "calls";
+    return <span className="wb-usage-text">
+      {fmtInt(calls)} {action} · {fmtInt(sessions)} {zh ? "会话" : "sessions"}
+    </span>;
   };
-
 
   const globalRulesCount = (inventory.rules || []).filter((r) => r.scope === "global").length;
   const globalHooksCount = (inventory.hooks || []).filter((h) => h.scope === "global").length;
@@ -1921,8 +1932,9 @@ export function ManagePatchbay({
             >
               <AlertTriangle size={13} aria-hidden="true" />
               <span>
-                {findings.length > 0 || checkupActiveCount > 0
-                  ? tx("manage.patchbay.cleanupBtn", { count: Math.max(findings.length, checkupActiveCount) })
+                {checkupUnavailable ? (locale === "zh-CN" ? "体检摘要不可用" : "Checkup unavailable")
+                  : checkupActiveCount > 0
+                  ? tx("manage.patchbay.cleanupBtn", { count: checkupActiveCount })
                   : locale === "zh-CN"
                     ? checkupOverdue ? "周检待运行" : "健康体检"
                     : checkupOverdue ? "Checkup due" : "Checkup"}
@@ -1965,6 +1977,9 @@ export function ManagePatchbay({
         </label>}
         <details className="br-usage">
           <summary>{zh ? "上下文估算与使用记录" : "Context estimates and usage"}</summary>
+          {inventory.usageTelemetry && <p>{zh
+            ? "展开 Skill 或 MCP 可按项目查看使用记录。Skill 关联包含读取或提及。没有记录时，无法据此判断是否使用过。"
+            : "Open a skill or MCP server to see workspace records. Skill matches include reads or mentions. Missing records leave usage unknown."}</p>}
         {!inventory.usageTelemetry ? <p>{zh ? "暂无使用统计" : "No usage data yet"}</p> : isGlobalMode ? (
           <div className="wb-telemetry-strip" data-slot="scope-telemetry-strip">
             <div className="wb-telemetry-metrics is-global-grid">
@@ -2151,6 +2166,13 @@ export function ManagePatchbay({
               <X size={12} aria-hidden="true" />
             </button>
           </div>
+        )}
+
+        {section === "hooks" && (
+          <>
+            {!readUrlMockState() && <ObserverHealth />}
+            <ObserverSettings onMutated={onMutated} externalData={observerData} />
+          </>
         )}
 
         {q && filteredTotal === 0 ? (
@@ -2502,7 +2524,7 @@ export function ManagePatchbay({
                                   })}
                                 </span>
                                 <span className="wb-usage-col">
-                                  {renderGlobalLibraryUsage(sk.usage)}
+                                  {renderRecords(sk.usage, true)}
                                 </span>
                               </span>
                             </button>
@@ -2772,7 +2794,7 @@ export function ManagePatchbay({
                                     })}
                                   </span>
                                   <span className="wb-usage-col">
-                                    {renderQuietCallUsage(sk.usage)}
+                                    {renderRecords(sk.usage, true)}
                                   </span>
                                 </span>
                               </button>
@@ -2891,7 +2913,7 @@ export function ManagePatchbay({
                                   })}
                                 </span>
                                 <span className="wb-usage-col">
-                                  {renderQuietCallUsage(m.usage)}
+                                  {renderRecords(m.usage, false)}
                                 </span>
                               </span>
                             </button>
@@ -2918,6 +2940,7 @@ export function ManagePatchbay({
 
                           {isOpen && (
                             <div className="wb-expand-panel" data-slot="inline-mcp-detail">
+                              <WorkspaceRecords usage={m.usage} workspaces={workspaces} onScope={onScopeChange}/>
                               <div className="wb-expand-toolbar">
                                 <code className="wb-mono-path" title={m.fullPath}>
                                   {m.displayPath}
@@ -3161,7 +3184,7 @@ export function ManagePatchbay({
                     })}
                   </div>
                 )}
-                {showHooks && <ObserverSettings onMutated={onMutated} externalData={observerData} />}
+                {section === "all" && <ObserverSettings onMutated={onMutated} externalData={observerData} />}
               </section>
             )}
           </div>

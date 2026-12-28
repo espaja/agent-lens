@@ -400,8 +400,13 @@ def hydrate_linked_sessions(
     eff_home = pathlib.Path(os.path.expanduser(os.fspath(home_dir))) if home_dir else pathlib.Path.home()
     workspaces: Sequence[Any] = ()
 
-    from ..session_archive import lookup
+    from ..session_archive import lookup, verified_native_item
     archived = lookup(eff_home, [r[0] for r in local_refs])
+    for sid, turn, _, _ in local_refs:
+        if turn and int(archived.get(sid.lower(), {}).get("turns") or 0) < turn:
+            item = verified_native_item(eff_home, sid, turn)
+            if item:
+                archived[sid.lower()] = item
     if any(r[0].lower() not in archived for r in local_refs):
         from ..config_scanner import scan_workspaces
         from ..external_sessions import scan_external_session_summaries

@@ -1,8 +1,10 @@
-import { useMemo, useRef, useState } from "react";
+import { formatUtcMinute } from "../../utils/formatters";
+import { ScanGaps } from "./ScanGaps";
+import { RegressionCard } from "./RegressionCard";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  Clock3,
   Copy,
   EyeOff,
   Lock,
@@ -14,10 +16,12 @@ import {
 } from "lucide-react";
 import {
   buildCheckupHandoff,
+  fetchBoundHistory,
   runCheckupScan,
   suppressCheckupItem,
   unsuppressCheckupItem,
 } from "../../api/checkupClient";
+import type { RegressionReview } from "../../types/checkup";
 import { useLocale } from "../../i18n/locale";
 import type {
   CheckupFinding,
@@ -27,6 +31,26 @@ import type {
 import { normalizeManageError } from "../../utils/errorMessages";
 import type { CopyHandler } from "./types";
 
+const filters = ["all", "high", "new", "woken", "protected"] as const;
+type Filter = typeof filters[number];
+
+function matches(item: CheckupFinding, filter: Filter) {
+  if (filter === "all") return true;
+  if (filter === "high") return item.severity === "high";
+  if (filter === "protected") return !!item.provenance?.reverseLocked;
+  return item.deltaStatus === filter;
+}
+
+function totals(items: CheckupFinding[]) {
+  return {
+    items,
+    count: items.length,
+    highCount: items.filter(item => matches(item,"high")).length,
+    lockedCount: items.filter(item => matches(item,"protected")).length,
+    reclaimableBytes: items.reduce((n,item) => n+(item.sizeBytes || 0),0),
+  };
+}
+
 function formatBytes(bytes?: number): string {
   const n = Number(bytes || 0);
   if (!Number.isFinite(n) || n <= 0) return "";
@@ -34,12 +58,6 @@ function formatBytes(bytes?: number): string {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)}\u00A0MiB`;
   if (n >= 1024) return `${Math.round(n / 1024)}\u00A0KiB`;
   return `${n}\u00A0B`;
-}
-
-function formatIsoShort(iso?: string): string {
-  const s = (iso || "").trim();
-  if (!s) return "—";
-  return s.length >= 16 && s.includes("T") ? `${s.slice(0, 10)} ${s.slice(11, 16)} UTC` : s;
 }
 
 export interface CheckupDecisionPanelProps {
@@ -69,8 +87,31 @@ export function CheckupDecisionPanel({
   const zh = locale === "zh-CN";
 
   const [scanning, setScanning] = useState(false);
+  const [boundHistory, setBoundHistory] = useState<RegressionReview | null>(null);
+  const [checkingHistory, setCheckingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const historyRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => historyRequest.current?.abort(), []);
+  const checkHistory = async () => {
+    historyRequest.current?.abort();
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setCheckingHistory(true);
+    setHistoryError(false);
+    setBoundHistory(null);
+    try {
+      const res = await fetchBoundHistory(undefined, controller.signal);
+      if (!controller.signal.aborted) setBoundHistory(res.regressionReview);
+    } catch {
+      if (!controller.signal.aborted) setHistoryError(true);
+    } finally {
+      if (!controller.signal.aborted) setCheckingHistory(false);
+    }
+  };
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [choice, setFilter] = useState<Filter | null>(null);
+  const filter = choice ?? (checkup?.summary?.highSeverityCount ? "high" : "all");
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [handoffResult, setHandoffResult] = useState<CheckupHandoffResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -84,11 +125,8 @@ export function CheckupDecisionPanel({
 
   const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
 
-  const lowRiskHandoffKeys = useMemo(() => {
-    const items = checkup?.lowRiskBundle?.items ?? [];
-    return items.filter((it) => !it.fixable).map((it) => it.findingKey);
-  }, [checkup]);
-
+  const lowRiskItems = (checkup?.lowRiskBundle?.items ?? []).filter(item => matches(item,filter));
+  const lowRiskHandoffKeys = lowRiskItems.filter(item => !item.fixable).map(item => item.findingKey);
   const allLowRiskHandoffSelected =
     lowRiskHandoffKeys.length > 0 && lowRiskHandoffKeys.every((k) => selectedSet.has(k));
 
@@ -117,6 +155,7 @@ export function CheckupDecisionPanel({
       const next = await runCheckupScan();
       invalidateHandoff();
       onCheckupUpdated(next);
+      setFilter("all");
       setSelectedKeys([]);
     } catch (err: unknown) {
       setActionError(
@@ -224,9 +263,16 @@ export function CheckupDecisionPanel({
   const hasSnapshot = Boolean(checkup?.hasSnapshot);
   const summary = checkup?.summary;
   const delta = checkup?.weeklyDelta;
-  const lowRisk = checkup?.lowRiskBundle;
+  const lowRisk = {...totals(lowRiskItems), whitelistFixableCount:lowRiskItems.filter(it => it.fixable).length};
   const prof = checkup?.profilerSummary;
-  const groups = (checkup?.decisionGroups ?? []).filter((g) => g.count > 0);
+  const allGroups = checkup?.decisionGroups ?? [];
+  const allItems = [...(checkup?.lowRiskBundle?.items ?? []), ...allGroups.flatMap(g => g.items)];
+  const groups = allGroups.map(group => ({
+    ...group, ...totals(group.items.filter(item => matches(item,filter))),
+  })).filter(group => group.count > 0);
+  const hiddenSelection = allItems.filter(item => selectedSet.has(item.findingKey) && !matches(item,filter)).length;
+  const names = zh ? {all:"待处理", high:"高风险", new:"新增", woken:"再次出现", protected:"受保护"}
+    : {all:"Active", high:"High risk", new:"New", woken:"Reopened", protected:"Protected"};
   const suppressed = checkup?.suppressedFindings ?? [];
   const scanFailures = checkup?.scanFailures ?? [];
   const scanIncomplete = Boolean(summary?.scanIncomplete || delta?.scanIncomplete || scanFailures.length > 0);
@@ -239,50 +285,26 @@ export function CheckupDecisionPanel({
       <header className="chk-header">
         <div className="chk-header-copy">
           <div className="chk-title-row">
-            <h2 className="chk-title">{zh ? "每周环境与 AI 治理体检" : "Weekly Environment & AI Checkup"}</h2>
-            {checkup?.overdue ? (
-              <span className="chk-pill is-warn">
-                <Clock3 size={12} aria-hidden="true" />
-                <span>
-                  {!hasSnapshot
-                    ? zh ? "尚未运行" : "Never run"
-                    : zh
-                      ? `已过 ${Math.floor(checkup.ageDays ?? 0)}\u00A0天`
-                      : `${Math.floor(checkup.ageDays ?? 0)}d old`}
-                </span>
-              </span>
-            ) : scanIncomplete ? (
-              <span className="chk-pill is-warn">
-                <AlertTriangle size={12} aria-hidden="true" />
-                <span>{zh ? "扫描不完整" : "Incomplete scan"}</span>
-              </span>
-            ) : (
-              <span className="chk-pill is-ready">
-                <ShieldCheck size={12} aria-hidden="true" />
-                <span>{zh ? "快照有效" : "Fresh snapshot"}</span>
-              </span>
-            )}
+            <h2 className="chk-title">{!hasSnapshot ? (zh ? "还没有体检结果" : "No checkup yet") :
+              filter === "high" ? (zh ? "先核对高风险项" : "Review high-risk items first") :
+              filter === "protected" ? (zh ? "哪些内容需要保留？" : "What needs protection?") :
+              (zh ? "有哪些待处理项？" : "What needs attention?")}</h2>
           </div>
-          <p className="chk-subtitle">
-            {hasSnapshot
-              ? zh
-                ? `只读快照：${formatIsoShort(checkup?.scannedAt)} · 常规浏览不重扫，仅显式触发更新。`
-                : `Read-only snapshot from ${formatIsoShort(checkup?.scannedAt)}. Browsing reads disk state without rescanning.`
-              : zh
-                ? "本地纯确定性扫描（零模型、零外网），覆盖多端配置、规则瘦身、活跃仓与本工具存储。"
-                : "Deterministic local checkup (zero LLM, zero network) across multi-agent configs, rules, active repos, and Backread storage."}
-          </p>
+          {hasSnapshot && <p className="chk-subtitle">
+            {formatUtcMinute(checkup?.scannedAt)}
+            {checkup?.overdue && (zh ? " · 快照已过期" : " · Out of date")}
+          </p>}
         </div>
         <div className="chk-header-actions">
           <button
             type="button"
             data-action="run-checkup"
-            className="wb-btn-primary"
+            className={hasSnapshot && !checkup?.overdue ? "wb-btn-ghost" : "wb-btn-primary"}
             disabled={scanning}
             onClick={() => void handleRunScan()}
           >
             <RefreshCw size={13} className={scanning ? "is-spinning" : ""} aria-hidden="true" />
-            <span>{scanning ? (zh ? "正在体检..." : "Scanning...") : zh ? "立即运行体检" : "Run Checkup"}</span>
+            <span>{scanning ? (zh ? "正在体检..." : "Scanning...") : zh ? (hasSnapshot ? "重新体检" : "立即运行体检") : "Run Checkup"}</span>
           </button>
         </div>
       </header>
@@ -294,61 +316,55 @@ export function CheckupDecisionPanel({
         </div>
       )}
 
-      {hasSnapshot && scanIncomplete && (
-        <div className="inline-banner is-warn" role="alert" data-slot="checkup-scan-incomplete-banner">
-          <AlertTriangle size={14} aria-hidden="true" />
-          <span>
-            {zh
-              ? `本次体检扫描不完整：${scanFailureCount}\u00A0项探测失败${unverifiedCount > 0 ? `，另有 ${unverifiedCount}\u00A0项历史发现未复核（未计为已解决）` : ""}。请排查失败项后重新运行体检。`
-              : `Checkup scan incomplete: ${scanFailureCount} probe failure(s)${unverifiedCount > 0 ? `, ${unverifiedCount} prior finding(s) unverified (not counted as resolved)` : ""}. Resolve unreadable configs or failed probes and re-run.`}
-          </span>
-        </div>
-      )}
+      {checkup && hasSnapshot && scanIncomplete && <ScanGaps data={checkup} />}
 
+      {!hasSnapshot && !checkup?.regressionReview && <>
+        <div className="chk-card">
+          <strong>{zh ? "当前项目的历史修复" : "Fix history for this project"}</strong>
+          <p className="chk-card-desc">{zh ? "只读启动本地服务时绑定的 Git 仓库，不保存周检快照。" :
+            "Read the Git checkout bound to this server without saving a weekly snapshot."}</p>
+          <button type="button" className="wb-btn-ghost" disabled={checkingHistory || scanning} onClick={checkHistory}>
+            {checkingHistory ? (zh ? "读取中…" : "Reading…") : (zh ? "只看当前仓库" : "Check this repo only")}
+          </button>
+          {historyError && <p role="alert">{zh ? "无法读取服务绑定的 Git 仓库。" : "Cannot read the bound Git repository."}</p>}
+        </div>
+        {boundHistory && <RegressionCard bound review={boundHistory} copiedKey={copiedKey} onCopy={onCopy}/>}
+      </>}
       {!hasSnapshot ? (
         <div className="chk-empty-card">
           <ShieldCheck size={20} aria-hidden="true" />
           <div className="chk-empty-copy">
-            <strong>{zh ? "还没有已落盘的周检快照" : "No persisted weekly checkup snapshot yet"}</strong>
+            <strong>{zh ? "还没有全机体检记录" : "No weekly checkup yet"}</strong>
             <p className="text-muted">
               {zh
-                ? "点击上方「立即运行体检」或在终端执行 `backread checkup`，即可生成压缩决策视图与 TOCTOU 防护 Handoff。"
+                ? "点「立即运行体检」可检查其他仓库、配置和本机运行记录。"
                 : "Click Run Checkup above or run `backread checkup` in a terminal to build a compressed decision snapshot."}
             </p>
           </div>
         </div>
       ) : (
         <>
-          {/* Weekly Delta + Session Evidence Strip */}
-          <div className="chk-metrics-bar">
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "待决策" : "Active"}</span>
-              <strong className="chk-metric-val">{summary?.totalActiveCount ?? 0}</strong>
-            </div>
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "本周新增" : "New"}</span>
-              <strong className="chk-metric-val">{delta?.newCount ?? 0}</strong>
-            </div>
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "状态唤醒" : "Woken"}</span>
-              <strong className="chk-metric-val">{delta?.wokenCount ?? 0}</strong>
-            </div>
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "已解决" : "Resolved"}</span>
-              <strong className="chk-metric-val">{delta?.resolvedCount ?? 0}</strong>
-            </div>
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "血缘保护锁" : "Protected"}</span>
-              <strong className="chk-metric-val">{summary?.reverseLockedCount ?? 0}</strong>
-            </div>
-            <div className="chk-metric">
-              <span className="chk-metric-label">{zh ? "常驻规则税" : "Rule tax"}</span>
-              <strong className="chk-metric-val">
-                ~{prof?.rulesPreloadTokensPerTurn ?? 0}{zh ? "\u00A0tok/轮" : "\u00A0tok/turn"}
-              </strong>
-            </div>
+          <div className="chk-metrics-bar" role="group" aria-label={zh ? "按发现筛选" : "Filter findings"}>
+            {filters.map(key => {
+              const count = allItems.filter(item => matches(item,key)).length;
+              if (key !== filter && key !== "all" && (!count || (key === "new" && !delta?.hasPrevious))) return null;
+              return <button key={key} type="button" className="chk-metric" data-filter={key}
+                disabled={!count && key !== "all" && key !== filter} aria-pressed={key === filter}
+                onClick={() => setFilter(key === filter ? "all" : key)}>
+                <span className="chk-metric-label">{names[key]}</span>
+                <strong className="chk-metric-val">{count}</strong>
+              </button>;
+            })}
           </div>
-
+          <div className="chk-scope-note">
+            {delta?.hasPrevious && <span>{zh ? "较上次已解决 " : "Resolved since last scan · "}{delta.resolvedCount}</span>}
+            {prof && filter === "all" && <span>{zh ? "每轮预载规则约 " : "Rules loaded per turn · ~"}{prof.rulesPreloadTokensPerTurn} tokens</span>}
+            {summary && summary.totalActiveCount !== allItems.length &&
+              <span role="status">{zh ? "快照总数和可查看的明细数量不一致。" : "Snapshot totals differ from the available details."}</span>}
+            {hiddenSelection > 0 && <button type="button" onClick={() => setFilter("all")}>
+              {zh ? "另有 "+hiddenSelection+" 项已选，查看全部" : "Show "+hiddenSelection+" selected outside this filter"}
+            </button>}
+          </div>
           {/* Low-Risk Bundle Card */}
           {lowRisk && lowRisk.count > 0 && (
             <section className="chk-card chk-low-risk" data-slot="checkup-low-risk-bundle">
@@ -398,7 +414,7 @@ export function CheckupDecisionPanel({
                   )}
                 </div>
               </div>
-              <details className="chk-fold">
+              <details className="chk-fold" open={filter !== "all" || undefined}>
                 <summary>
                   {zh
                     ? `展开低风险包明细（${lowRisk.count}\u00A0项）`
@@ -438,7 +454,11 @@ export function CheckupDecisionPanel({
           )}
 
           {/* Compressed Manual Decision Cards */}
-          {groups.length === 0 && (lowRisk?.count ?? 0) === 0 ? (
+          {groups.length === 0 && !lowRisk.count && (filter !== "all" || !!summary?.totalActiveCount) ? (
+            <div className="chk-scope-note" role="status">{zh ? "当前没有匹配的明细。" : "No matching details."}
+              <button type="button" onClick={() => setFilter("all")}>{zh ? "查看全部" : "Show all"}</button>
+            </div>
+          ) : groups.length === 0 && !lowRisk.count ? (
             <div className="chk-empty-card">
               {scanIncomplete ? <AlertTriangle size={20} aria-hidden="true" /> : <ShieldCheck size={20} aria-hidden="true" />}
               <div className="chk-empty-copy">
@@ -488,23 +508,23 @@ export function CheckupDecisionPanel({
                     <div className="chk-card-head-main">
                       <div className="chk-title-row">
                         <h3 className="chk-card-title">{zh ? grp.titleZh : grp.titleEn}</h3>
-                        <span className="chk-pill is-muted">{grp.count}</span>
-                        {grp.highCount > 0 && (
+                        {groups.length > 1 && <span className="chk-pill is-muted">{grp.count}</span>}
+                        {filter !== "high" && grp.highCount > 0 && (
                           <span className="chk-pill is-danger">
                             {zh ? `${grp.highCount}\u00A0高风险` : `${grp.highCount} high`}
                           </span>
                         )}
-                        {grp.lockedCount > 0 && (
+                        {filter !== "protected" && grp.lockedCount > 0 && (
                           <span className="chk-pill is-warn">
                             <Lock size={11} aria-hidden="true" />
-                            <span>{zh ? `${grp.lockedCount}\u00A0受血缘保护` : `${grp.lockedCount} protected`}</span>
+                            <span>{zh ? `${grp.lockedCount}\u00A0受保护` : `${grp.lockedCount} protected`}</span>
                           </span>
                         )}
                         {grp.reclaimableBytes > 0 && (
                           <span className="chk-size-tag">{formatBytes(grp.reclaimableBytes)}</span>
                         )}
                       </div>
-                      <p className="chk-card-desc">{zh ? grp.descZh : grp.descEn}</p>
+                      {filter === "all" && <p className="chk-card-desc">{zh ? grp.descZh : grp.descEn}</p>}
                     </div>
                   </div>
 
@@ -512,7 +532,7 @@ export function CheckupDecisionPanel({
                     {grp.items.map((item) => {
                       const prov = item.provenance;
                       const suffixes = Object.entries(prov?.suffixDistribution ?? {});
-                      const nonCacheSet = new Set(prov?.nonCacheSuffixes ?? []);
+                      const nonCacheSet = new Set(prov?.visibleNonCacheSuffixes ?? prov?.nonCacheSuffixes ?? []);
                       const isLocked = Boolean(prov?.reverseLocked);
                       const isBusy = busyKey === item.findingKey;
                       const copyKey = `chk-path-${item.findingKey}`;
@@ -531,14 +551,14 @@ export function CheckupDecisionPanel({
                               {item.severity === "high" && (
                                 <span className="chk-pill is-danger">{zh ? "高风险" : "High"}</span>
                               )}
-                              {item.deltaStatus === "new" && (
+                              {delta?.hasPrevious && item.deltaStatus === "new" && (
                                 <span className="chk-pill is-info">{zh ? "新增" : "New"}</span>
                               )}
                               {item.deltaStatus === "woken" && (
                                 <span className="chk-pill is-warn">
                                   {item.wakeupReason === "expired"
                                     ? zh ? "到期唤醒" : "Expired wakeup"
-                                    : zh ? "状态跨桶唤醒" : "State changed"}
+                                    : zh ? "状态已变化" : "State changed"}
                                 </span>
                               )}
                               {item.sizeBytes ? <span className="chk-size-tag">{formatBytes(item.sizeBytes)}</span> : null}
@@ -553,7 +573,7 @@ export function CheckupDecisionPanel({
                                   <div className="chk-lock-callout" data-slot="provenance-lock-badge">
                                     <Lock size={12} aria-hidden="true" />
                                     <span>
-                                      {zh ? "血缘反向保护锁（强制人工决策）：" : "Provenance lock (manual decision): "}
+                                      {zh ? "需要手动确认 · " : "Manual review · "}
                                       {(prov?.lockReasons ?? []).join(" · ")}
                                     </span>
                                   </div>
@@ -574,8 +594,8 @@ export function CheckupDecisionPanel({
                                     {prov?.latestFileMtimeIso && (
                                       <span className="chk-suffix-meta">
                                         {zh
-                                          ? `· 最新修改 ${formatIsoShort(prov.latestFileMtimeIso)}`
-                                          : `· Latest mtime ${formatIsoShort(prov.latestFileMtimeIso)}`}
+                                          ? `· 最新修改 ${formatUtcMinute(prov.latestFileMtimeIso)}`
+                                          : `· Latest mtime ${formatUtcMinute(prov.latestFileMtimeIso)}`}
                                       </span>
                                     )}
                                   </div>
@@ -619,7 +639,7 @@ export function CheckupDecisionPanel({
                                 type="button"
                                 className="wb-btn-ghost"
                                 disabled={isBusy}
-                                title={zh ? "14 天内若状态指纹未跨桶则不再提醒" : "Suppress for 14d; auto-wakes if state bucket changes"}
+                                title={zh ? "暂缓 14 天，状态变化时重新提醒" : "Pause for 14 days or until the state changes"}
                                 onClick={() => void handleSuppress(item, 14)}
                               >
                                 <EyeOff size={12} aria-hidden="true" />
@@ -637,11 +657,24 @@ export function CheckupDecisionPanel({
           )}
 
           {/* Suppressed Items Section */}
+          <details className="chk-fold chk-history">
+            <summary>{zh ? "历史故障与 CI 防护" : "Historical fixes and CI checks"}</summary>
+            {checkup?.regressionReview ? (
+              <RegressionCard review={checkup.regressionReview} copiedKey={copiedKey} onCopy={onCopy} />
+            ) : <>
+              <button type="button" className="wb-btn-ghost" disabled={checkingHistory || scanning} onClick={checkHistory}>
+                {checkingHistory ? (zh ? "读取中…" : "Reading…") : (zh ? "只看当前仓库" : "Check this repo only")}
+              </button>
+              {historyError && <p role="alert">{zh ? "无法读取当前仓库。" : "Could not read the current checkout."}</p>}
+              {boundHistory && <RegressionCard bound review={boundHistory} copiedKey={copiedKey} onCopy={onCopy} />}
+            </>}
+          </details>
+
           {suppressed.length > 0 && (
             <details className="chk-card chk-fold" data-slot="checkup-suppressed-list">
               <summary>
                 {zh
-                  ? `已按分桶指纹暂缓（${suppressed.length}\u00A0项，状态跨桶或到期将自动唤醒）`
+                  ? `已暂缓（${suppressed.length}\u00A0项，状态变化或到期后重新提醒）`
                   : `Suppressed by state fingerprint (${suppressed.length} · auto-wakes on expiry or bucket change)`}
               </summary>
               <div className="chk-item-list">
@@ -652,8 +685,8 @@ export function CheckupDecisionPanel({
                         <strong>{item.title}</strong>
                         <span className="chk-pill is-muted">
                           {zh
-                            ? `到期 ${formatIsoShort(item.suppression?.expiresAt)}`
-                            : `Expires ${formatIsoShort(item.suppression?.expiresAt)}`}
+                            ? `到期 ${formatUtcMinute(item.suppression?.expiresAt)}`
+                            : `Expires ${formatUtcMinute(item.suppression?.expiresAt)}`}
                         </span>
                       </div>
                       <p className="chk-item-summary">{item.suppression?.reason || item.summary}</p>
@@ -674,23 +707,22 @@ export function CheckupDecisionPanel({
           )}
 
           {/* Decision Handoff Action Bar & TOCTOU Output */}
-          <section className="chk-handoff-bar" data-slot="checkup-handoff-panel">
+          {selectedKeys.length > 0 && <section className="chk-handoff-bar" data-slot="checkup-handoff-panel">
             <div className="chk-handoff-head">
               <div>
                 <strong>
                   {zh
-                    ? `已选 ${selectedKeys.length}\u00A0项准备导出 Decision Handoff`
-                    : `${selectedKeys.length} item(s) selected for Decision Handoff`}
+                    ? `已选 ${selectedKeys.length}\u00A0项，准备交接`
+                    : `${selectedKeys.length} selected for handoff`}
                 </strong>
                 <p className="chk-card-desc">
                   {zh
-                    ? "导出前将实时复核进程指纹与目录修改时间；任何漂移或 PID 复用项都会标红阻断并拒绝生成破坏性命令。"
-                    : "Live TOCTOU check runs before export; drifted directories or reused PIDs are blocked with zero destructive commands."}
+                    ? "导出前会重新核对目录和进程。目录已变动或进程编号被复用时，将阻止相关操作。"
+                    : "Directories and processes are verified before export. Changes or reused process IDs block the affected actions."}
                 </p>
               </div>
               <div className="chk-card-actions">
-                {selectedKeys.length > 0 && (
-                  <button
+                <button
                     type="button"
                     className="wb-btn-ghost"
                     onClick={() => {
@@ -699,8 +731,7 @@ export function CheckupDecisionPanel({
                     }}
                   >
                     <span>{zh ? "清空选择" : "Clear"}</span>
-                  </button>
-                )}
+                </button>
                 <button
                   type="button"
                   data-action="export-checkup-handoff"
@@ -711,8 +742,8 @@ export function CheckupDecisionPanel({
                   <Copy size={13} aria-hidden="true" />
                   <span>
                     {handoffLoading
-                      ? zh ? "正在实时复核..." : "Verifying TOCTOU..."
-                      : zh ? `复核并生成 Handoff (${selectedKeys.length})` : `Verify & Build Handoff (${selectedKeys.length})`}
+                      ? zh ? "正在实时复核..." : "Verifying…"
+                      : zh ? `复核并生成交接内容 (${selectedKeys.length})` : `Verify & Build Handoff (${selectedKeys.length})`}
                   </span>
                 </button>
               </div>
@@ -726,8 +757,8 @@ export function CheckupDecisionPanel({
                       <AlertTriangle size={14} aria-hidden="true" />
                       <strong>
                         {zh
-                          ? `TOCTOU 实时复核阻断 ${handoffResult.blockedCount}\u00A0项（已拒绝生成破坏性命令）`
-                          : `TOCTOU check blocked ${handoffResult.blockedCount} item(s) — destructive commands refused`}
+                          ? `重新核对时拦下 ${handoffResult.blockedCount}\u00A0项（已拒绝生成破坏性命令）`
+                          : `Recheck blocked ${handoffResult.blockedCount} item(s) — destructive commands refused`}
                       </strong>
                     </div>
                     <ul className="chk-blocked-list">
@@ -766,7 +797,7 @@ export function CheckupDecisionPanel({
                 </details>
               </div>
             )}
-          </section>
+          </section>}
         </>
       )}
     </div>

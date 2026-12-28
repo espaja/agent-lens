@@ -848,3 +848,13 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.intake-register { justify-content: center; }
+.intake-section .intake-card-block { border: 0; background: transparent; padding: var(--space-2) 0; }
+.intake-section { scroll-margin-top: var(--space-4); }
+.intake-section .intake-two-col { gap: var(--space-5); }
+.intake-section .intake-two-col > div { border-top: 1px solid var(--border-hairline); border-radius: 0; }
+.intake-section .intake-card-block h4 { font-size: var(--text-body); color: var(--text-primary); }
+.intake-section .intake-action-row { justify-content: flex-start; }
+.intake-detail-sub { overflow-wrap: anywhere; }
+.intake-empty-stage > .intake-action-row { justify-content: flex-start; }

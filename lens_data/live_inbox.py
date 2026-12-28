@@ -17,9 +17,11 @@ import re
 import secrets
 import sqlite3
 import stat
+import threading
 import time
+from collections import OrderedDict
 from contextlib import closing
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 _T = TypeVar("_T")
 
@@ -33,6 +35,15 @@ MAX_QUARANTINE_FILES = 50
 MAX_RETAINED_EVENTS = 2000
 STALE_LIVE_TTL_SEC = 180.0
 RECENT_LIVE_TTL_SEC = 1800.0
+_EVENT_ORDER = (
+    "COALESCE(occurred_ts, received_ts) DESC, COALESCE(source_sequence, -1) DESC, "
+    "received_ts DESC, observation_id DESC"
+)
+_PROMPT_STARTS = frozenset(("permission_request", "permission_notification", "ui_prompt_start"))
+_PROMPT_EVENTS = _PROMPT_STARTS | {
+    "ui_prompt_end", "permission_denied", "human_intervention", "turn_stop",
+    "session_start", "session_end", "tool_end", "tool_failure",
+}
 _LOG = logging.getLogger(__name__)
 _QUARANTINE_DIAG_RE = re.compile(r"^diag_\d+_[0-9a-f]{10}\.json$")
 
@@ -313,7 +324,9 @@ def with_readonly_sqlite_snapshot(
     return False, None
 
 
-def _read_regular_file_bounded(name: str, *, dir_fd: int, max_bytes: int) -> Tuple[Optional[bytes], int, str]:
+def _read_regular_file_bounded(
+    name: str, *, dir_fd: int, max_bytes: int, expected: Optional[os.stat_result] = None,
+) -> Tuple[Optional[bytes], int, str]:
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -327,6 +340,8 @@ def _read_regular_file_bounded(name: str, *, dir_fd: int, max_bytes: int) -> Tup
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, 0, "not_regular_file"
+        if expected is not None and st != expected:
+            return None, 0, "changed_file"
         size = int(st.st_size)
         if size > max_bytes:
             return None, size, "oversized_payload"
@@ -340,6 +355,8 @@ def _read_regular_file_bounded(name: str, *, dir_fd: int, max_bytes: int) -> Tup
             total += len(buf)
         if total > max_bytes:
             return None, total, "oversized_payload"
+        if expected is not None and (total != size or os.fstat(fd).st_ctime_ns != st.st_ctime_ns):
+            return None, total, "changed_file"
         data = b"".join(chunks)
         return data, len(data), ""
     finally:
@@ -683,14 +700,7 @@ def consume_live_inbox(
                         )
                         quarantined += 1
 
-                    # Bounded retention pruning
-                    conn.execute(
-                        """DELETE FROM live_observations WHERE observation_id NOT IN (
-                            SELECT observation_id FROM live_observations
-                            ORDER BY COALESCE(occurred_ts, received_ts) DESC, received_ts DESC LIMIT ?
-                        )""",
-                        (MAX_RETAINED_EVENTS,),
-                    )
+                    _prune_observations(conn)
                     conn.execute(
                         """DELETE FROM inbox_diagnostics WHERE diag_id NOT IN (
                             SELECT diag_id FROM inbox_diagnostics ORDER BY diag_id DESC LIMIT 100
@@ -791,14 +801,8 @@ def _parse_ascii_positive_int(raw: Any) -> Optional[int]:
         return None
 
 
-def _event_freshness(ev: Dict[str, Any], *, now_ts: float) -> Tuple[str, float, float, float]:
-    recv_ts = float(ev.get("receivedTs") or 0.0)
-    occ_ts = ev.get("occurredTs")
-    has_occ_ts = isinstance(occ_ts, (int, float)) and float(occ_ts) > 0.0
-    event_ts = float(occ_ts) if has_occ_ts else recv_ts
-    event_age_sec = max(0.0, now_ts - event_ts)
-    transport_delay_sec = max(0.0, recv_ts - event_ts)
-
+def prompt_process_status(ev: Dict[str, Any]) -> str:
+    """Check a supplied process identity independently of the event age."""
     pid = ev.get("pid")
     boot_id = str(ev.get("bootId") or "")
     pid_start_int = _parse_ascii_positive_int(ev.get("pidStart"))
@@ -821,107 +825,279 @@ def _event_freshness(ev: Dict[str, Any], *, now_ts: float) -> Tuple[str, float, 
         else:
             pid_dead = True
 
-    if pid_dead:
+    return "dead" if pid_dead else "verified" if pid_verified else "unknown"
+
+
+def _event_freshness(ev: Dict[str, Any], *, now_ts: float) -> Tuple[str, float, float, float]:
+    recv_ts = float(ev.get("receivedTs") or 0.0)
+    occ_ts = ev.get("occurredTs")
+    has_occ_ts = isinstance(occ_ts, (int, float)) and float(occ_ts) > 0.0
+    event_ts = float(occ_ts) if has_occ_ts else recv_ts
+    event_age_sec = max(0.0, now_ts - event_ts)
+    transport_delay_sec = max(0.0, recv_ts - event_ts)
+
+    process_status = prompt_process_status(ev)
+    pid_verified = process_status == "verified"
+    if process_status == "dead":
         freshness = "stale"
     elif not has_occ_ts:
         freshness = "verified" if pid_verified else "stale"
-    elif event_age_sec <= STALE_LIVE_TTL_SEC:
+    elif event_age_sec < STALE_LIVE_TTL_SEC:
         freshness = "verified" if pid_verified else "recent"
     else:
         freshness = "stale"
     return freshness, event_age_sec, transport_delay_sec, event_ts
 
 
-def _collect_open_prompts(prompt_source: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, ...], Dict[str, Any]]:
+def _row_to_ev(r: Dict[str, Any]) -> Tuple[Tuple[str, str, str], Dict[str, Any]]:
+    src = str(r["source"])
+    src_inst = str(r["source_instance"] or "").strip() or src
+    raw_sk = str(r["session_key"])
+    canon_sk = canonical_session_key(src, raw_sk, source_instance=src_inst)
+    occ_ts = r.get("occurred_ts")
+    if occ_ts is None and r.get("occurred_at"):
+        from .schema import parse_iso_timestamp
+        occ_ts = parse_iso_timestamp(r.get("occurred_at"))
+    return (src, src_inst, canon_sk), {
+        "observationId": str(r["observation_id"]),
+        "source": src,
+        "sourceInstance": str(r["source_instance"] or ""),
+        "sessionKey": canon_sk,
+        "rawSessionKey": raw_sk,
+        "eventType": str(r["event_type"]),
+        "occurredAt": str(r["occurred_at"] or ""),
+        "occurredTs": float(occ_ts) if isinstance(occ_ts, (int, float)) else None,
+        "receivedAt": str(r["received_at"]),
+        "receivedTs": float(r["received_ts"] or 0.0),
+        "sourceSequence": r.get("source_sequence"),
+        "requestId": str(r["request_id"] or ""),
+        "toolCallId": str(r["tool_call_id"] or ""),
+        "turnId": str(r.get("turn_id") or ""),
+        "pid": r.get("pid"),
+        "pidStart": str(r.get("pid_start") or ""),
+        "bootId": str(r.get("boot_id") or ""),
+        "cwd": str(r["cwd"] or ""),
+        "workspaceId": str(r["workspace_id"] or ""),
+        "tool": str(r["tool"] or ""),
+        "summary": str(r["summary"] or ""),
+        "command": str(r["command"] or ""),
+        "commandTruncated": bool(r.get("command_truncated")),
+    }
+
+
+def _ev_sort_key(e: Dict[str, Any]) -> Tuple[float, int, float, str]:
+    return (
+        float(e["occurredTs"]) if isinstance(e.get("occurredTs"), (int, float)) else float(e["receivedTs"] or 0.0),
+        int(e["sourceSequence"]) if isinstance(e.get("sourceSequence"), int) else -1,
+        float(e["receivedTs"] or 0.0),
+        str(e["observationId"]),
+    )
+
+
+def _collect_open_prompts(
+    prompt_source: Sequence[Dict[str, Any]], *, closed: Optional[List[Dict[str, Any]]] = None,
+    on_end: Optional[Callable[[Optional[dict], dict], None]] = None,
+    new_invocation: Optional[Callable[[dict, dict], bool]] = None,
+) -> Dict[Tuple[str, ...], Dict[str, Any]]:
     """Chronologically correlate open prompts using explicit turnId when present, with chronological fallback."""
     open_prompts: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+    earlier_calls: list[dict] = []
     seen_opened_in_turn: set[Tuple[str, str]] = set()
-    early_closures_in_turn: set[Tuple[str, str]] = set()
+    early_closures_in_turn: Dict[Tuple[str, str, str], Optional[float]] = {}
 
-    def _close_request(rid: str, tid: str) -> None:
-        if tid:
-            # Explicit turnId: close matching (tid, rid) or unturned ("", rid); NEVER close a different explicit turn!
-            if ("req", tid, rid) in open_prompts:
-                open_prompts.pop(("req", tid, rid), None)
+    def open_once(key: Tuple[str, ...]) -> None:
+        previous = open_prompts.get(key)
+        if previous is not None:
+            # Never reset the age of a duplicate. An exact result followed by
+            # a separate invocation can prove the provider reused all its IDs.
+            if not call or not new_invocation or not new_invocation(previous, ev):
                 return
-            if ("req", "", rid) in open_prompts:
-                open_prompts.pop(("req", "", rid), None)
-                return
-            if (tid, rid) not in seen_opened_in_turn and ("", rid) not in seen_opened_in_turn:
-                early_closures_in_turn.add((tid, rid))
+            # The replacement has its own occurrence. Keep its predecessor
+            # separate from tool callbacks addressed to the reused IDs.
+            earlier_calls.append({**previous, "nativeUntil": ev["occurredTs"]})
+            del open_prompts[key]
+        open_prompts[key] = ev
+
+    def finish(key: Tuple[str, ...]) -> None:
+        # Only a positively correlated end can retire an ignore. Missing
+        # openers, duplicate deliveries and session restarts are not ends.
+        opener = open_prompts.pop(key)
+        if closed is not None:
+            closed.append(opener)
+        if on_end is not None:
+            on_end(opener, ev)
+
+    def _close_request(rid: str, tid: str, call: str) -> None:
+        # Prefer the exact turn and call. Never guess between parallel calls.
+        exact = ("req", tid, rid, call)
+        if tid and call and exact in open_prompts:
+            finish(exact)
             return
-        # Unturned closure (provider omits turnId): close matching unturned first, else newest matching rid
-        if ("req", "", rid) in open_prompts:
-            open_prompts.pop(("req", "", rid), None)
-            return
-        matching = [k for k in open_prompts if k[0] == "req" and k[2] == rid]
+        matching = [k for k in reversed(open_prompts)
+                    if k[0] == "req" and k[2] == rid and (not tid or k[1] in ("", tid))
+                    and (not call or k[3] in ("", call))]
         if matching:
-            open_prompts.pop(matching[-1], None)
-            return
-        if not any(r == rid for _, r in seen_opened_in_turn):
-            early_closures_in_turn.add(("", rid))
+            # A missing turn on both events is not a stronger match than
+            # another candidate with an explicit turn.
+            compatible = [k for k in matching if tid and k[1] == tid] or matching
+            if len(compatible) == 1:
+                finish(compatible[0])
+        elif tid:
+            if (tid, rid) not in seen_opened_in_turn and ("", rid) not in seen_opened_in_turn:
+                early_closures_in_turn[tid, rid, call] = ev.get("occurredTs")
+        elif not any(r == rid for _, r in seen_opened_in_turn):
+            early_closures_in_turn["", rid, call] = ev.get("occurredTs")
 
     for ev in reversed(prompt_source):
         et = str(ev["eventType"])
         rid = str(ev.get("requestId") or "").strip()
         tid = str(ev.get("turnId") or "").strip()
-        if et in ("permission_request", "permission_notification", "ui_prompt_start"):
+        call = str(ev.get("toolCallId") or "")
+        if et in _PROMPT_STARTS:
+            # Claude can repeat the same request as a delayed anonymous notification.
+            if et == "permission_notification" and not rid and not call:
+                key = next((k for k in reversed(open_prompts)
+                            if open_prompts[k]["eventType"] == "permission_request"
+                            and (not tid or k[1] in ("", tid))), None)
+                if key:
+                    open_prompts[key] = {**open_prompts[key], "notified": True, "notifiedBy": ev["observationId"]}
+                    continue
             if rid:
+                seen_before = (tid, rid) in seen_opened_in_turn
                 seen_opened_in_turn.add((tid, rid))
-                if (tid, rid) in early_closures_in_turn:
-                    early_closures_in_turn.discard((tid, rid))
-                elif ("", rid) in early_closures_in_turn:
-                    early_closures_in_turn.discard(("", rid))
-                elif not tid and any(r == rid for _, r in early_closures_in_turn):
-                    for ek in [k for k in early_closures_in_turn if k[1] == rid]:
-                        early_closures_in_turn.discard(ek)
+                # Pi assigns a unique ID per dialog. Its detached close can
+                # arrive first. Only a later, named tool call can be a retry.
+                retry_at = ev.get("occurredTs") if call and et == "permission_request" else None
+                early = [k for k, ended_at in early_closures_in_turn.items() if k[1] == rid
+                         and not (ended_at and retry_at and ended_at < retry_at)
+                         and (not tid or k[0] in ("", tid)) and (not call or k[2] in ("", call))]
+                if early:
+                    del early_closures_in_turn[max(early, key=lambda k: (k[0] == tid, k[2] == call, k))]
                 else:
-                    open_prompts[("req", tid, rid)] = ev
+                    # Retries can reuse a request ID. Keep distinct known calls
+                    # separate, but never reset the age of a duplicate delivery.
+                    key = ("req", tid, rid, call)
+                    if ("req", tid, rid, "") in open_prompts:
+                        continue
+                    if not call and seen_before and any(k[:3] == key[:3] for k in open_prompts):
+                        continue
+                    open_once(key)
+            elif call:
+                open_once(("call", tid, call))
             else:
                 open_prompts[("anon", tid, str(ev.get("observationId") or ""))] = ev
-        elif et in ("ui_prompt_end", "permission_denied", "human_intervention"):
+        elif et in ("ui_prompt_end", "permission_denied", "human_intervention", "tool_end", "tool_failure"):
+            before = len(open_prompts)
             if rid:
-                _close_request(rid, tid)
-            else:
+                _close_request(rid, tid, call)
+            if call and len(open_prompts) == before:
+                matched = [k for k, p in open_prompts.items()
+                           if p.get("toolCallId") == call and (not tid or k[1] in ("", tid))
+                           and (not rid or p.get("requestId") in (None, "", rid))]
+                if len(matched) == 1:
+                    finish(matched[0])
+                elif matched:
+                    if on_end is not None:
+                        on_end(None, ev)
+                    continue
+            if et in ("tool_end", "tool_failure"):
+                # A named result must never also dismiss a parallel anonymous request.
+                if (not rid and len(open_prompts) == before and ev.get("tool")
+                        and (tid or ev.get("source") == "claude_hook")):
+                    candidates = [k for k, p in open_prompts.items()
+                                  if k[:2] == ("anon", tid) and p.get("tool") == ev["tool"]
+                                  and p["eventType"] == "permission_request"]
+                    if len(candidates) == 1:
+                        finish(candidates[0])
+            elif not rid and not call:
                 anon_keys = [
                     k for k in open_prompts
                     if k[0] == "anon" and (not tid or k[1] in ("", tid))
                 ]
-                if anon_keys:
-                    open_prompts.pop(anon_keys[-1], None)
-        elif et == "tool_end":
-            if rid:
-                _close_request(rid, tid)
+                if len(anon_keys) == 1:
+                    finish(anon_keys[0])
+            if on_end is not None and len(open_prompts) == before:
+                on_end(None, ev)
         elif et == "turn_stop":
             if tid:
                 for k in [k for k in open_prompts if k[1] in ("", tid)]:
-                    open_prompts.pop(k, None)
+                    finish(k)
                 seen_opened_in_turn = {pair for pair in seen_opened_in_turn if pair[0] not in ("", tid)}
-                early_closures_in_turn = {pair for pair in early_closures_in_turn if pair[0] not in ("", tid)}
+                early_closures_in_turn = {k: t for k, t in early_closures_in_turn.items() if k[0] not in ("", tid)}
             else:
-                open_prompts.clear()
+                for key in list(open_prompts):
+                    finish(key)
                 seen_opened_in_turn.clear()
                 early_closures_in_turn.clear()
-        elif et == "session_end":
-            open_prompts.clear()
+        elif et == "session_start":
+            # Reopening the same conversation does not confirm a decision.
+            for key, prompt in open_prompts.items():
+                open_prompts[key] = {**prompt, "restartedBy": ev["observationId"]}
             seen_opened_in_turn.clear()
             early_closures_in_turn.clear()
+        elif et == "session_end":
+            for key in list(open_prompts):
+                finish(key)
+            seen_opened_in_turn.clear()
+            early_closures_in_turn.clear()
+        if earlier_calls and et in ("turn_stop", "session_end"):
+            for old in earlier_calls[:]:
+                if et == "turn_stop" and tid and old.get("turnId") not in ("", tid):
+                    continue
+                earlier_calls.remove(old)
+                if closed is not None:
+                    closed.append(old)
+    # Native-only closures must remain addressable for review and recovery.
+    # Append after folding so they can never swallow a new request's end.
+    for old in earlier_calls:
+        open_prompts[("prior", old["observationId"])] = old
     return open_prompts
+
+
+def _prune_observations(conn: sqlite3.Connection) -> None:
+    """Keep the recent history plus the unmatched prompts needed to replay it.
+
+    Fold only the prefix about to be pruned. A matching end can still be in
+    the retained suffix, followed by a legitimate reuse of the same ID.
+    """
+    overflow = conn.execute(
+        f"SELECT * FROM live_observations ORDER BY {_EVENT_ORDER} LIMIT -1 OFFSET ?",
+        (MAX_RETAINED_EVENTS,),
+    )
+    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    obsolete = set()
+    for row in overflow:
+        obsolete.add(row["observation_id"])
+        if row["event_type"] in _PROMPT_EVENTS:
+            group, event = _row_to_ev(dict(row))
+            groups.setdefault(group, []).append(event)
+    # Import has no access to conversation sources. Keep possible retries of
+    # still-open calls so a read can later distinguish them from duplicates.
+    repeats: dict[str, list[str]] = {}
+
+    def remember_repeat(previous: dict, current: dict) -> bool:
+        repeats.setdefault(previous["observationId"], []).append(current["observationId"])
+        return False
+
+    for events in groups.values():
+        for prompt in _collect_open_prompts(events, new_invocation=remember_repeat).values():
+            obsolete.discard(prompt["observationId"])
+            obsolete.discard(prompt.get("notifiedBy"))
+            obsolete.discard(prompt.get("restartedBy"))
+            obsolete.difference_update(repeats.get(prompt["observationId"], ()))
+    conn.executemany("DELETE FROM live_observations WHERE observation_id = ?", ((k,) for k in obsolete))
 
 
 def _project_live_session_state(
     events: List[Dict[str, Any]],
     *,
     now_ts: float,
-    lifecycle_events: Optional[List[Dict[str, Any]]] = None,
+    open_prompts: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Derive 3 independent dimensions (attention, execution, freshness) from contiguous recent events + full prompt-lifecycle events."""
     latest = events[0]
     ev_type = str(latest["eventType"])
     freshness, event_age_sec, transport_delay_sec, event_ts = _event_freshness(latest, now_ts=now_ts)
-
-    prompt_source = lifecycle_events if lifecycle_events is not None else events
-    open_prompts = _collect_open_prompts(prompt_source)
 
     # Count consecutive tool_failure/permission_denied events ONLY over the gap-free contiguous recent tail
     fail_streak = 0
@@ -932,10 +1108,11 @@ def _project_live_session_state(
             break
 
     if open_prompts:
-        newest_prompt = list(open_prompts.values())[-1]
+        newest_prompt = open_prompts[0]
         p_fresh, p_age, p_delay, p_ts = _event_freshness(newest_prompt, now_ts=now_ts)
-        attention = "needs_input" if p_fresh != "stale" else "review_required"
-        execution = "paused" if p_fresh != "stale" else "unknown"
+        waiting = p_fresh != "stale" and not newest_prompt.get("restartedBy")
+        attention = "needs_input" if waiting else "review_required"
+        execution = "paused" if waiting else "unknown"
         freshness = p_fresh
         event_age_sec = p_age
         transport_delay_sec = p_delay
@@ -958,6 +1135,8 @@ def _project_live_session_state(
         execution = "unknown"
 
     return {
+        "openPrompt": newest_prompt if open_prompts else None,
+        "openPrompts": open_prompts,
         "attention": attention,
         "execution": execution,
         "freshness": freshness,
@@ -968,11 +1147,92 @@ def _project_live_session_state(
     }
 
 
+def without_prompts(
+    session: Dict[str, Any], excluded: set[str], now_ts: float,
+) -> Optional[Dict[str, Any]]:
+    """Hide ignored or natively closed prompts only after correlating observer events."""
+    remaining = [p for p in session["openPrompts"] if p["observationId"] not in excluded]
+    visible = {p["observationId"] for p in remaining}
+    events = [ev for ev in session["recentEvents"]
+              if ev["eventType"] not in _PROMPT_STARTS or ev["observationId"] in visible]
+    if not events and not remaining:
+        return None
+    if not events:
+        # Internal correlation metadata belongs to the projection only.
+        events = [{k: v for k, v in remaining[0].items() if k not in ("callPeers", "uncertainEnd", "nativeUntil")}]
+    return {
+        **session, "latestEvent": events[0], "recentEvents": events,
+        **_project_live_session_state(events, now_ts=now_ts, open_prompts=remaining),
+    }
+
+
+# Reuse only the normalized contents of an unchanged, revalidated local file.
+# Always reconstruct the open set from the current directories and database.
+_PENDING_FILES: OrderedDict = OrderedDict()
+_PENDING_LOCK = threading.Lock()
+
+
+def _pending_file(directory: pathlib.Path, fd: int, name: str) -> Dict[str, Any]:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or info.st_mode & 0o022 or info.st_size > MAX_OBSERVATION_BYTES):
+        raise ValueError("incomplete inbox")
+    sig = (directory, name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    with _PENDING_LOCK:
+        hit = _PENDING_FILES.get(sig)
+        if hit is not None:
+            _PENDING_FILES.move_to_end(sig)
+            return hit.copy()
+    raw, _, error = _read_regular_file_bounded(name, dir_fd=fd, max_bytes=MAX_OBSERVATION_BYTES, expected=info)
+    if error or not raw:
+        raise ValueError("invalid event")
+    obs, reason = normalize_observation(json.loads(raw), received_ts=info.st_mtime)
+    if reason or not obs:
+        raise ValueError("invalid event")
+    proc = obs.pop("process", None) or {}
+    obs.update(rawSessionKey=obs["sessionKey"], sessionKey=obs.pop("canonicalSessionKey"),
+               receivedTs=info.st_mtime, pid=proc.get("pid"), pidStart=proc.get("startIdentity", ""),
+               bootId=proc.get("bootIdentity", ""))
+    with _PENDING_LOCK:
+        _PENDING_FILES[sig] = obs.copy()
+        if len(_PENDING_FILES) > 4096:
+            _PENDING_FILES.popitem(last=False)
+    return obs
+
+
+def _pending_observations(root: pathlib.Path, now: float) -> List[Dict[str, Any]]:
+    """Read all lifecycle records, even when a close falls outside the recent activity window."""
+    events: List[Dict[str, Any]] = []
+    for sub in ("pending", "processing"):
+        directory = root / sub
+        if not _is_safe_existing_or_absent_dir(directory):
+            raise ValueError("unsafe inbox")
+        if not directory.exists():
+            continue
+        fd = _open_safe_dir_fd(directory)
+        if fd is None:
+            raise ValueError("unreadable inbox")
+        try:
+            for name in os.listdir(fd):
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                obs = _pending_file(directory, fd, name)
+                if obs["eventType"] in _PROMPT_EVENTS or obs["receivedTs"] > now - STALE_LIVE_TTL_SEC:
+                    events.append(obs)
+        finally:
+            os.close(fd)
+    return events
+
+
 def read_live_observations(
     *,
     agent_lens_home: Optional[pathlib.Path] = None,
     limit_sessions: int = 40,
+    include_pending: bool = False,
     now_ts: Optional[float] = None,
+    closed_prompts: Optional[List[Dict[str, Any]]] = None,
+    on_end: Optional[Callable[[Optional[dict], dict], None]] = None,
+    new_invocation: Optional[Callable[[dict, dict], bool]] = None,
 ) -> Dict[str, Any]:
     """Strictly read-only query of live_inbox/events.db grouped by canonical (source, session_key)."""
     root = inbox_root(agent_lens_home)
@@ -984,11 +1244,16 @@ def read_live_observations(
         return {"ok": False, "available": False, "status": status, "sessions": [], "error": "unsafe_inbox_dir"}
 
     eff_now = float(now_ts) if now_ts is not None else time.time()
+    try:
+        pending = _pending_observations(root, eff_now) if include_pending else []
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+        # A skipped event might be the very one that closed a prompt.
+        return {"ok": False, "available": False, "status": status, "sessions": [], "error": "incomplete_inbox"}
 
     def _read_rows(conn: sqlite3.Connection) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(live_observations)").fetchall()}
         order_sql = (
-            "COALESCE(occurred_ts, received_ts) DESC, COALESCE(source_sequence, -1) DESC, received_ts DESC, observation_id DESC"
+            _EVENT_ORDER
             if "occurred_ts" in cols
             else "received_ts DESC, COALESCE(source_sequence, -1) DESC, observation_id DESC"
         )
@@ -996,18 +1261,13 @@ def read_live_observations(
             dict(r)
             for r in conn.execute(f"SELECT * FROM live_observations ORDER BY {order_sql} LIMIT 400").fetchall()
         ]
+        placeholders = ",".join("?" for _ in _PROMPT_EVENTS)
         lifecycle_rows = [
             dict(r)
             for r in conn.execute(
-                f"""SELECT * FROM live_observations
-                    WHERE event_type IN (
-                        'permission_request', 'permission_notification',
-                        'ui_prompt_start', 'ui_prompt_end',
-                        'permission_denied', 'human_intervention',
-                        'turn_stop', 'session_end'
-                    ) OR (event_type = 'tool_end' AND COALESCE(request_id, '') != '')
-                    ORDER BY {order_sql}"""
-            ).fetchall()
+                f"SELECT * FROM live_observations WHERE event_type IN ({placeholders}) ORDER BY {order_sql}",
+                tuple(_PROMPT_EVENTS),
+            )
         ]
         return recent_rows, lifecycle_rows
 
@@ -1017,51 +1277,11 @@ def read_live_observations(
         return {"ok": False, "available": False, "status": status, "sessions": [], "error": f"live_inbox_query_error: {exc}"}
 
     if not exists_db or maybe_pair is None:
-        return {"ok": True, "available": False, "status": status, "sessions": [], "error": ""}
-    recent_rows, lifecycle_rows = maybe_pair
-
-    def _row_to_ev(r: Dict[str, Any]) -> Tuple[Tuple[str, str, str], Dict[str, Any]]:
-        src = str(r["source"])
-        src_inst = str(r["source_instance"] or "").strip() or src
-        raw_sk = str(r["session_key"])
-        canon_sk = canonical_session_key(src, raw_sk, source_instance=src_inst)
-        occ_ts = r.get("occurred_ts")
-        if occ_ts is None and r.get("occurred_at"):
-            from .schema import parse_iso_timestamp
-            occ_ts = parse_iso_timestamp(r.get("occurred_at"))
-        return (src, src_inst, canon_sk), {
-            "observationId": str(r["observation_id"]),
-            "source": src,
-            "sourceInstance": str(r["source_instance"] or ""),
-            "sessionKey": canon_sk,
-            "rawSessionKey": raw_sk,
-            "eventType": str(r["event_type"]),
-            "occurredAt": str(r["occurred_at"] or ""),
-            "occurredTs": float(occ_ts) if isinstance(occ_ts, (int, float)) else None,
-            "receivedAt": str(r["received_at"]),
-            "receivedTs": float(r["received_ts"] or 0.0),
-            "sourceSequence": r.get("source_sequence"),
-            "requestId": str(r["request_id"] or ""),
-            "toolCallId": str(r["tool_call_id"] or ""),
-            "turnId": str(r.get("turn_id") or ""),
-            "pid": r.get("pid"),
-            "pidStart": str(r.get("pid_start") or ""),
-            "bootId": str(r.get("boot_id") or ""),
-            "cwd": str(r["cwd"] or ""),
-            "workspaceId": str(r["workspace_id"] or ""),
-            "tool": str(r["tool"] or ""),
-            "summary": str(r["summary"] or ""),
-            "command": str(r["command"] or ""),
-            "commandTruncated": bool(r.get("command_truncated")),
-        }
-
-    def _ev_sort_key(e: Dict[str, Any]) -> Tuple[float, int, float, str]:
-        return (
-            float(e["occurredTs"]) if isinstance(e.get("occurredTs"), (int, float)) else float(e["receivedTs"] or 0.0),
-            int(e["sourceSequence"]) if isinstance(e.get("sourceSequence"), int) else -1,
-            float(e["receivedTs"] or 0.0),
-            str(e["observationId"]),
-        )
+        if include_pending and (db_path.exists() or db_path.is_symlink()):
+            return {"ok": False, "available": False, "status": status, "sessions": [], "error": "unavailable_inbox_db"}
+        if not pending:
+            return {"ok": True, "available": False, "status": status, "sessions": [], "error": ""}
+    recent_rows, lifecycle_rows = maybe_pair or ([], [])
 
     recent_by_session: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     for r in recent_rows:
@@ -1073,6 +1293,18 @@ def read_live_observations(
         gkey, ev = _row_to_ev(r)
         lifecycle_by_session.setdefault(gkey, []).append(ev)
 
+    if pending:
+        seen = {r["observation_id"] for r in recent_rows + lifecycle_rows}
+        for ev in pending:
+            if ev["observationId"] in seen:
+                continue
+            seen.add(ev["observationId"])
+            gkey = (ev["source"], ev["sourceInstance"], ev["sessionKey"])
+            if ev["receivedTs"] > eff_now - STALE_LIVE_TTL_SEC:
+                recent_by_session.setdefault(gkey, []).append(ev)
+            if ev["eventType"] in _PROMPT_EVENTS:
+                lifecycle_by_session.setdefault(gkey, []).append(ev)
+
     all_group_keys: List[Tuple[str, str, str]] = list(recent_by_session.keys())
     for gkey in lifecycle_by_session:
         if gkey not in recent_by_session:
@@ -1080,32 +1312,18 @@ def read_live_observations(
 
     projected: List[Dict[str, Any]] = []
     for gkey in all_group_keys:
-        if len(projected) >= max(1, int(limit_sessions)):
-            break
         _src, _src_inst, canon_sk = gkey
         rec_evs = sorted(recent_by_session.get(gkey) or [], key=_ev_sort_key, reverse=True)
         lc_evs = sorted(lifecycle_by_session.get(gkey) or [], key=_ev_sort_key, reverse=True)
+        active = _collect_open_prompts(lc_evs, closed=closed_prompts, on_end=on_end, new_invocation=new_invocation)
+        prompts = sorted(active.values(), key=_ev_sort_key, reverse=True)
         if not rec_evs:
-            # Displaced lifecycle-only sessions ONLY surface when they still have an open prompt;
-            # never resurrect a closed/older permission_denied without its subsequent tool_end!
-            open_lc = _collect_open_prompts(lc_evs)
-            if not open_lc:
+            # Only outstanding prompts survive displacement from the recent feed.
+            if not prompts:
                 continue
-            newest_open = list(open_lc.values())[-1]
-            dims = _project_live_session_state([newest_open], now_ts=eff_now, lifecycle_events=lc_evs)
-            projected.append(
-                {
-                    "sessionKey": canon_sk,
-                    "rawSessionKey": newest_open["rawSessionKey"],
-                    "source": newest_open["source"],
-                    "latestEvent": newest_open,
-                    "recentEvents": [newest_open],
-                    **dims,
-                }
-            )
-            continue
+            rec_evs = prompts[:1]
         latest = rec_evs[0]
-        dims = _project_live_session_state(rec_evs, now_ts=eff_now, lifecycle_events=lc_evs)
+        dims = _project_live_session_state(rec_evs, now_ts=eff_now, open_prompts=prompts)
         projected.append(
             {
                 "sessionKey": canon_sk,
@@ -1117,10 +1335,13 @@ def read_live_observations(
             }
         )
 
-    projected.sort(key=lambda s: float(s.get("effectiveTs") or 0.0), reverse=True)
+    projected.sort(key=lambda s: (s["attention"] == "needs_input", float(s.get("effectiveTs") or 0.0)), reverse=True)
+    # The activity limit must not evict an outstanding request from Attention.
+    limit = max(1, int(limit_sessions))
+    projected = [s for i, s in enumerate(projected) if i < limit or (include_pending and s["openPrompt"])]
     return {
         "ok": True,
-        "available": True,
+        "available": bool(projected or exists_db),
         "status": status,
         "sessions": projected,
         "error": "",

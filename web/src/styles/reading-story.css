@@ -527,3 +527,35 @@
     border-top: 1px solid var(--border-subtle);
   }
 }
+
+.story-review { padding-block: var(--space-2); }
+.story :is(.story-review,.story-later) > summary { font-size: var(--text-body); font-weight: 500; }
+.story-review summary span { color: var(--text-muted); margin-inline-start: var(--space-1); }
+.story-review [role=group], .story-search, .story-later section header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-block: var(--space-2);
+}
+.story-review [role=group] button { padding: var(--space-1) var(--space-3); border-radius: var(--radius-pill); color: var(--text-secondary); }
+.story-review [role=group] button[aria-pressed=true] { background: var(--surface-active); color: var(--text-primary); }
+.story .story-check {
+  display: grid; width: 100%; text-align: left;
+  grid-template-columns: 1fr auto; gap: var(--space-1) var(--space-2);
+  font-size: var(--text-body); padding-block: var(--space-3); border-top: 1px solid var(--border-hairline);
+}
+.story-check svg { grid-area: 1/2/3; align-self: center; }
+.story-check span:first-child { font-weight: 500; }
+.story-check span + span { color: var(--text-secondary); max-width: var(--measure-prose); }
+.story-check:hover span:first-child { text-decoration: underline; text-underline-offset: 3px; }
+.story-work { scroll-margin-block-start: var(--space-4); }
+.story :is(.story-check,.story-later) small, .story-search span { color: var(--text-muted); font-size: var(--text-caption); font-weight: 400; }
+.story-check small { margin-inline-end: var(--space-1); }
+.story-search { margin-block: var(--space-4); }
+.story-search input {
+  background: var(--surface-card); border: 1px solid var(--border-subtle); border-radius: var(--radius-pill);
+  padding: var(--space-2) var(--space-3); font: inherit; color: inherit; width: min(320px,80%);
+}
+.story .story-later section { padding-block: var(--space-2); border-top: 1px solid var(--border-hairline); }
+.story-later section header { justify-content: space-between; margin: 0; }
+.story-later section strong { flex: 1 1 50%; }
+.story-later section button { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 32px; color: var(--text-secondary); }
+.story-later section button:hover { text-decoration: underline; }
+.story-later section p { max-width: var(--measure-prose); margin-block: var(--space-1); }

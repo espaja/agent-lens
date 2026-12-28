@@ -85,6 +85,8 @@ Matters and conversations:
   write-card [--dry-run]                      Read a bilingual matter update from stdin
   init                                        Zero-config SQLite WAL initialization
   brief [--cwd PATH] [--json]                 Emit <300-token startup brief
+  brief --topic TEXT [--json]                 Find local decisions, commits and user turns
+  brief --changes [--json]                    Show review notes for changed paths only
   seed "<text>" [--pin] [--next-action "..."] Create matter anchor & bind session
   focus <code> [--pin|--no-pin|--unpin]       Focus/promote matter in current session
   unfocus                                     Clear current session sticky binding
@@ -443,6 +445,7 @@ def _run_hook_agent_stop(
 
 
 _VALUE_OPTS = {
+    "--topic": "topic",
     "--config": "config",
     "--db": "db",
     "--cwd": "cwd",
@@ -476,6 +479,7 @@ _LIST_VALUE_OPTS = {
 }
 
 _BOOL_OPTS = {
+    "--changes": "changes",
     "--json": "as_json",
     "--no-session": "no_session",
     "--force-interactive": "force_interactive",
@@ -500,6 +504,8 @@ class _CliUsageError(Exception):
 
 def _parse_fast_argv(tokens: Sequence[str]) -> Tuple[Optional[str], List[str], Dict[str, Any]]:
     opts: Dict[str, Any] = {
+        "topic": None,
+        "changes": False,
         "config": None,
         "db": None,
         "cwd": None,
@@ -618,6 +624,24 @@ def cli_main(argv: Optional[Sequence[str]] = None, *, environ: Optional[Mapping[
     try:
         cfg_ov = opts["config"]
         policy = load_policy_overlay(cfg_ov, environ=env)
+        if opts["topic"] is not None or opts["changes"]:
+            if cmd != "brief" or pos or (opts["changes"] and opts["topic"] is not None):
+                sys.stderr.write("Use brief with either --topic TEXT or --changes.\n")
+                return 2
+            from lens_data.matter_ledger.context_brief import build_context
+            try:
+                context = build_context(eff_cwd, opts["topic"], env, policy)
+            except (OSError, ValueError) as exc:
+                if as_json:
+                    _emit_json({"ok": False, "error": "context_unavailable", "message": str(exc)})
+                else:
+                    print(f"Cannot check local context: {exc}", file=sys.stderr)
+                return 1
+            if as_json:
+                _emit_json(context)
+            else:
+                print(context["brief_text"])
+            return 0
         db_ov = opts["db"] if opts["db"] else policy.custom_db_path
         xdg = resolve_xdg_paths(env, config_path_override=cfg_ov, db_path_override=db_ov)
         store = SqliteLedgerStore(xdg.db_path, keep_open=True)

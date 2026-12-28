@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RotateCcw, Save, Search } from "lucide-react";
 import { saveUsagePricing } from "../../api/usageClient";
 import { t, type Locale } from "../../i18n/locale";
@@ -53,6 +53,7 @@ const LOG_COLUMNS: readonly ColumnAccessor<UsageLogItem, LogSortKey>[] = [
 
 export interface UsageTablesProps {
   activeTab: UsageDetailTab;
+  inspectSequence?: number;
   onChangeTab: (tab: UsageDetailTab) => void;
   byModel: UsageModelRow[];
   byAgent: UsageAgentRow[];
@@ -95,6 +96,7 @@ const EMPTY_LOGS: readonly UsageLogItem[] = [];
 
 export const UsageTables = memo(function UsageTables({
   activeTab,
+  inspectSequence,
   onChangeTab,
   byModel,
   byAgent,
@@ -138,6 +140,16 @@ export const UsageTables = memo(function UsageTables({
       r.agentLabel.toLowerCase().includes(q) ||
       r.workspaceLabel.toLowerCase().includes(q),
   });
+
+  const lastInspection = useRef(0);
+  const panel = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!inspectSequence || inspectSequence === lastInspection.current || activeTab !== "logs") return;
+    lastInspection.current = inspectSequence;
+    logTable.setSearchQuery("");
+    panel.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll:true });
+    panel.current?.scrollIntoView({ block: "start" });
+  }, [inspectSequence, activeTab, logTable.setSearchQuery]);
 
   const [cols, setCols] = useState({
     workspace: true,
@@ -268,7 +280,7 @@ export const UsageTables = memo(function UsageTables({
   const toIdx = Math.min(logs.total, logs.offset + logs.items.length);
 
   return (
-    <section className="usg-panel" data-slot="usage-detail-tabs">
+    <section ref={panel} className="usg-panel" data-slot="usage-detail-tabs">
       <div className="usg-tabs-bar">
         <div className="usg-tablist" role="tablist" aria-label={t("usage.tabs.aria", undefined, locale)}>
           {DETAIL_TABS.map((tab) => {

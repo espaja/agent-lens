@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import zlib
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import LensApiError
 
@@ -118,9 +118,9 @@ def urlparse(url: str) -> Any:
     return _up(url)
 
 
-def parse_qs(qs: str) -> Dict[str, List[str]]:
+def parse_qs(qs: str, *, keep_blank_values: bool = False) -> Dict[str, List[str]]:
     from urllib.parse import parse_qs as _pqs
-    return _pqs(qs)
+    return _pqs(qs, keep_blank_values=keep_blank_values)
 
 
 def unquote(text: str) -> str:
@@ -351,7 +351,11 @@ def preview_file(
 
 
 _STRICT_OPTION2_EXACT_PATHS = frozenset({
+    "/api/architecture",
+    "/api/answers/session",
+    "/api/matters/learning",
     "/api/attention",
+    "/api/attention/ignore",
     "/api/postmortem/draft",
     "/api/observer/status",
     "/api/observer/install",
@@ -1118,6 +1122,8 @@ def dispatch_request(
     mock_only: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
     client_address: str = "127.0.0.1", local_token: str = "",
     expected_local_token: str = "", sec_fetch_site: str = "",
+    on_new_clearance: Optional[Callable[[], None]] = None,
+    runtime_snapshot: Optional[Callable[[], dict]] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Pure in-process HTTP router used by LensRequestHandler and hermetic tests."""
     if not _is_loopback_peer(client_address):
@@ -1151,6 +1157,9 @@ def dispatch_request(
                 else "strict_local_origin_required"
             )
             return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": err_code})
+
+    if path in ("/api/observer/status", "/api/architecture", "/api/matters/learning") and verb != "GET":
+        return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
 
     if verb == "POST":
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
@@ -1215,6 +1224,10 @@ def dispatch_request(
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."})
             return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."}, origin=origin)
+        if path == "/api/attention/ignore":
+            from .attention import change_request_visibility
+            status, result = change_request_visibility(store, payload, agent_lens_home=agent_lens_home)
+            return _json_response_no_cors(status, result)
         if path == "/api/conversations/sync":
             from .session_archive import sync_archive
             return _json_response(HTTPStatus.OK, sync_archive(store.home_dir), origin=origin)
@@ -1224,6 +1237,8 @@ def dispatch_request(
             return _json_response_no_cors(HTTPStatus.OK, {"ok": True, **updated})
         if path in ("/api/observer/install", "/api/observer/uninstall", "/api/observer/consume"):
             if path == "/api/observer/consume":
+                # Reconcile before an explicit import can prune the matching pair.
+                _retire_closed_ignores(store.home_dir, agent_lens_home)
                 from .live_inbox import consume_live_inbox
                 res_consume = consume_live_inbox(agent_lens_home=agent_lens_home)
                 return _json_response_no_cors(HTTPStatus.OK if res_consume.get("ok") else HTTPStatus.CONFLICT, res_consume)
@@ -1426,6 +1441,17 @@ def dispatch_request(
             return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."})
         return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."}, origin=origin)
 
+    if path == "/api/architecture":
+        if _q1(query, "view") == "project" and not mock_only:
+            from .project_inspection import project_view
+            return _json_response_no_cors(HTTPStatus.OK, project_view(
+                repo_path, _q1(query, "lang") == "zh-CN", _q1(query, "q").strip(),
+                secret_path=_is_secret_path, impact=_q1(query, "impact") == "1",
+            ))
+        if mock_only or runtime_snapshot is None:
+            return _json_response_no_cors(HTTPStatus.OK, {"available": False, "mockOnly": mock_only})
+        return _json_response_no_cors(HTTPStatus.OK, runtime_snapshot())
+
     if path == "/api/health":
         return _json_response(HTTPStatus.OK, {"ok": True, "status": "ok", "mockOnly": True} if mock_only else store.get_health(), origin=origin)
 
@@ -1500,9 +1526,10 @@ def dispatch_request(
             )
             return _json_response(HTTPStatus.OK, result, origin=origin)
         from .session_archive import browse
+        turn = _q1(query, "turn")
         result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
                         system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
-                        sid=_q1(query, "id"), turn=_int_or(_q1(query, "turn"), 1) or 1)
+                        sid=_q1(query, "id"), turn=None if turn == "latest" else (_int_or(turn, 1) or 1))
         return _json_response(HTTPStatus.OK, result, origin=origin)
 
     if path == "/api/intake" or path.startswith("/api/intake/"):
@@ -1534,6 +1561,17 @@ def dispatch_request(
                     return _api_error_response(exc, origin=origin)
             from .matter_ledger.http_api import list_matters_api_payload
             return _json_response(HTTPStatus.OK, list_matters_api_payload(home_dir=store.home_dir, include_resolved=inc_resolved), origin=origin)
+        if path == "/api/matters/learning":
+            code = _q1(query, "code").strip()
+            if mock_only:
+                return _json_response_no_cors(HTTPStatus.OK, {"ok": True, "items": {}, "methods": [], "history": []})
+            from .matter_ledger.http_api import _open_store_and_policy
+            from .matter_ledger.learning import learning_snapshot
+            try:
+                _, _, path_db = _open_store_and_policy(store.home_dir)
+                return _json_response_no_cors(HTTPStatus.OK, learning_snapshot(path_db, code))
+            except _get_sqlite_error():
+                return _json_response_no_cors(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "learning_read_failed"})
         if path == "/api/matters/playbooks":
             if mock_only:
                 from .matter_ledger.playbooks import BUILTIN_PLAYBOOKS
@@ -1616,6 +1654,16 @@ def dispatch_request(
         from .matter_ledger.http_api import get_matter_detail_api_payload
         st_d, body_d = get_matter_detail_api_payload(code_seg, home_dir=store.home_dir)
         return _json_response(st_d, body_d, origin=origin)
+
+    if path == "/api/answers/session":
+        from .session_answers import session_projection
+        ids = parse_qs(urlparse(raw_path).query, keep_blank_values=True).get("id", [])
+        if len(ids) != 1 or not is_valid_session_id(ids[0]):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"})
+        detail = session_projection(store, ids[0], repo_path, agent_lens_home, (req_mock_state or "") if mock_only else None)
+        if detail is None:
+            return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
+        return _json_response_no_cors(HTTPStatus.OK, detail)
 
     if path == "/api/activity/preview" and not mock_only:
         from .activity import recent_exchange
@@ -1702,24 +1750,85 @@ def dispatch_request(
         )
 
     if path == "/api/checkup":
+        if _q1(query, "view") == "bound-history":
+            # Only the checkout that started this listener. Never accept a path from the client.
+            if mock_only or req_mock_state or repo_path is None or not (repo_path / ".git").exists():
+                return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "no_bound_git_repo"})
+            from .checkup.regressions import scan_regressions
+            review = scan_regressions(store.home_dir, [{"fullPath": str(repo_path)}])
+            return _json_response_no_cors(HTTPStatus.OK, {"ok": True, "regressionReview": review})
         if mock_only:
             from .mock_fixtures import get_mock_checkup_payload
-            return _json_response_no_cors(HTTPStatus.OK, get_mock_checkup_payload(req_mock_state or None))
-        from .checkup.engine import load_checkup_view
-        return _json_response_no_cors(HTTPStatus.OK, load_checkup_view(agent_lens_home=agent_lens_home))
+            checkup = get_mock_checkup_payload(req_mock_state or None)
+        else:
+            from .checkup.engine import load_checkup_view
+            checkup = load_checkup_view(agent_lens_home=agent_lens_home)
+        from .checkup.projections import checkup_response
+        checkup = checkup_response(checkup, _q1(query, "view"), None if mock_only else store.home_dir)
+        return _json_response_no_cors(HTTPStatus.OK, checkup)
 
+    if path == "/api/attention/ignore":
+        return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
     if path == "/api/attention":
+        view = _q1(query, "view")
+        if view in ("turn", "cleared"):
+            # parse_qs ordinarily drops blank values. An incomplete history
+            # link must not silently become a normal request for this turn.
+            query = parse_qs(urlparse(raw_path).query, keep_blank_values=True)
+            if any(len(values) != 1 for key, values in query.items()
+                   if key in ("view", "attention", "id", "turn", "clearing")):
+                empty = {"ok": True, "requests": []} if view == "cleared" else {"ready": True, "item": None}
+                return _json_response_no_cors(HTTPStatus.OK, empty)
+        if view == "cleared" or (view == "turn" and "clearing" in query):
+            if mock_only:
+                empty = {"ok": True, "requests": []} if view == "cleared" else {"ready": True, "item": None}
+                return _json_response_no_cors(HTTPStatus.OK, empty)
+            from .attention import recent_clearances_projection
+            sid, key = _q1(query, "id"), _q1(query, "attention")
+            turn = _int_or(_q1(query, "turn"), 0) or 0
+            targeted = view == "turn" or any(k in query for k in ("attention", "id", "turn", "clearing"))
+            recent = recent_clearances_projection(
+                store, agent_lens_home=agent_lens_home,
+                target=(key, sid, turn, _q1(query, "clearing")) if targeted else None,
+                on_new_clearance=on_new_clearance,
+            )
+            if view == "cleared":
+                return _json_response_no_cors(HTTPStatus.OK, recent)
+            from .intervention import intervention_thread
+            return _json_response_no_cors(
+                HTTPStatus.OK, intervention_thread(store.home_dir, recent, sid, turn, key),
+            )
+        if view == "ignored" and not mock_only:
+            from .attention import ignored_requests_projection
+            return _json_response_no_cors(
+                HTTPStatus.OK, ignored_requests_projection(
+                    store, agent_lens_home=agent_lens_home, on_new_clearance=on_new_clearance,
+                ),
+            )
         if mock_only:
             from .mock_fixtures import get_mock_attention_payload
             try:
-                return _json_response_no_cors(HTTPStatus.OK, get_mock_attention_payload(req_mock_state or "ready_race"))
+                projection = get_mock_attention_payload(req_mock_state or "ready_race")
             except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
-        from .attention import build_attention_projection
-        return _json_response_no_cors(
-            HTTPStatus.OK,
-            build_attention_projection(store, agent_lens_home=agent_lens_home),
-        )
+        else:
+            from .attention import build_attention_projection
+            projection = build_attention_projection(
+                store, agent_lens_home=agent_lens_home, on_new_clearance=on_new_clearance,
+            )
+        if view == "ignored":
+            return _json_response_no_cors(HTTPStatus.OK, {"ok": True, "requests": []})
+        if view in ("menu", "turn"):
+            from .intervention import intervention_thread, menu_projection
+            projection = menu_projection(projection, for_thread=view == "turn", include_risk=view == "menu")
+            if view == "turn":
+                sid, key = _q1(query, "id"), _q1(query, "attention")
+                turn = _int_or(_q1(query, "turn"), 0) or 0
+                if mock_only:
+                    projection = {"ready": True, "item": None}
+                else:
+                    projection = intervention_thread(store.home_dir, projection, sid, turn, key)
+        return _json_response_no_cors(HTTPStatus.OK, projection)
 
     if path == "/api/postmortem/draft":
         kind = _q1(query, "kind", "session").strip().lower()
@@ -1743,6 +1852,13 @@ def dispatch_request(
         return _json_response_no_cors(HTTPStatus.OK, build_session_postmortem_draft(detail))
 
     if path == "/api/observer/status":
+        if _q1(query, "view") == "health":
+            if mock_only:
+                return _json_response_no_cors(HTTPStatus.OK, {"ok": False, "error": "mock_only", "agents": []})
+            from .observer_health import observer_health
+            return _json_response_no_cors(
+                HTTPStatus.OK, observer_health(store.home_dir, agent_lens_home=agent_lens_home),
+            )
         if mock_only:
             from .mock_fixtures import get_mock_observer_status_payload
             return _json_response_no_cors(HTTPStatus.OK, get_mock_observer_status_payload())
@@ -2014,6 +2130,14 @@ class _HTTPHeaders:
         return isinstance(key, str) and key.lower() in self._map
 
 
+def _retire_closed_ignores(home: pathlib.Path, agent_lens_home: Optional[pathlib.Path]) -> None:
+    try:
+        from .attention_ignores import retire_closed_ignores
+        retire_closed_ignores(home, agent_lens_home)
+    except Exception as exc:
+        _get_logger().debug("Request maintenance deferred: %s", type(exc).__name__)
+
+
 class LensHTTPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -2029,20 +2153,72 @@ class LensHTTPServer(socketserver.ThreadingTCPServer):
         self.repo_path, self.mock_only, self.agent_lens_home = repo_path, mock_only, agent_lens_home
         self.local_client_token = os.environ.get("BACKREAD_LOCAL_TOKEN", "").strip() or os.urandom(24).hex()
         self._init_lock = threading.Lock()
+        from .runtime_map import RuntimeMap
+        self._runtime_map = RuntimeMap()
+        self._maintenance_worker: Optional[threading.Thread] = None
         self._activity_lock = threading.Lock()
         self._had_real_api_request = False
         self._active_api_requests = 0
+        self.on_new_clearance: Optional[Callable[[], None]] = None
         super().__init__(server_address, LensRequestHandler)
         self.server_name = str(self.server_address[0])
         self.server_port = int(self.server_address[1])
 
-    def _begin_api_request(self) -> None:
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if self.mock_only:
+            return super().serve_forever(poll_interval)
+
+        # The service owns the journal, independently of the menu or any
+        # browser tab. A new result can wake it early. The reader never
+        # submits input to persist: the worker verifies the sources itself.
+        wake, stop = threading.Event(), threading.Event()
+        lock = threading.Lock()
+        next_scan = threading.Event()
+
+        def request_scan() -> None:
+            with lock:
+                completed = next_scan
+                wake.set()
+            completed.wait(5.0)
+
+        def maintain() -> None:
+            from .clearance_history import maintenance_delay
+            nonlocal next_scan
+            while not stop.is_set():
+                with lock:
+                    completed, next_scan = next_scan, threading.Event()
+                    wake.clear()
+                _retire_closed_ignores(self.store.home_dir, self.agent_lens_home)
+                completed.set()
+                wake.wait(maintenance_delay(self.agent_lens_home))
+
+        worker = threading.Thread(target=maintain, name="backread-request-maintenance", daemon=True)
+        self.on_new_clearance = request_scan
+        self._maintenance_worker = worker
+        worker.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self.on_new_clearance = None
+            stop.set()
+            wake.set()
+            next_scan.set()
+            worker.join(timeout=2)
+
+    def _runtime_snapshot(self) -> dict:
+        with self._activity_lock:
+            worker = self._maintenance_worker
+            return self._runtime_map.snapshot(self.server_port, worker.is_alive() if worker else None)
+
+    def _begin_api_request(self, path: str):
         with self._activity_lock:
             self._had_real_api_request = True
             self._active_api_requests += 1
+            return self._runtime_map.begin(path)
 
-    def _end_api_request(self) -> None:
+    def _end_api_request(self, ticket, status: int) -> None:
         with self._activity_lock:
+            self._runtime_map.end(ticket, status)
             if self._active_api_requests > 0:
                 self._active_api_requests -= 1
 
@@ -2332,9 +2508,9 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                 self._send_raw_response(status, headers, resp_body, send_body=send_body and method != "HEAD")
                 return
 
-            is_tracked_api = req_path.startswith("/api/") and req_path != "/api/health"
-            if is_tracked_api:
-                self.server._begin_api_request()
+            tracked = method != "OPTIONS" and req_path.startswith("/api/") and req_path not in ("/api/health", "/api/architecture")
+            ticket = self.server._begin_api_request(req_path) if tracked else None
+            status = HTTPStatus.INTERNAL_SERVER_ERROR
             try:
                 eff_sm = self.server.get_skill_manager() if _needs_skill_manager(req_path) else self.server.skill_manager
                 dispatch_method = "GET" if method == "HEAD" else method
@@ -2347,10 +2523,12 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                     local_token=self.headers.get("X-Backread-Local-Token") or "",
                     expected_local_token=getattr(self.server, "local_client_token", ""),
                     sec_fetch_site=self.headers.get("Sec-Fetch-Site") or "",
+                    on_new_clearance=self.server.on_new_clearance,
+                    runtime_snapshot=self.server._runtime_snapshot,
                 )
             finally:
-                if is_tracked_api:
-                    self.server._end_api_request()
+                if ticket is not None:
+                    self.server._end_api_request(ticket, status)
             out_headers = dict(headers)
             if req_path.startswith("/api/"):
                 ctype = out_headers.get("Content-Type", "").lower()
@@ -2542,6 +2720,7 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         "mock_only": False,
         "reload": False,
         "open_chrome": False,
+        "no_menubar": False,
         "agent_lens_home": None,
         "static_dir": str(DEFAULT_STATIC_DIR),
         "home": None,
@@ -2570,6 +2749,7 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         "--mock-only": "mock_only",
         "--reload": "reload",
         "--open-chrome": "open_chrome",
+        "--no-menubar": "no_menubar",
     }
     use_argparse = False
     i = 0
@@ -2625,6 +2805,7 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
     ap.add_argument("--repo", default=None)
     ap.add_argument("--mock-only", action="store_true", default=False)
     ap.add_argument("--reload", action="store_true", default=False)
+    ap.add_argument("--no-menubar", action="store_true", help="Skip the macOS menu bar for this launch")
     ap.add_argument("--open-chrome", action="store_true", help="Open this server in Chrome on macOS")
     ap.add_argument("--agent-lens-home", default=None)
     ap.add_argument("--static-dir", default=str(DEFAULT_STATIC_DIR))
@@ -2635,6 +2816,38 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
     ap.add_argument("--agents-dir", default=None)
     ap.add_argument("--gemini-dir", "--antigravity-dir", dest="gemini_dir", default=None)
     return vars(ap.parse_args(raw_argv))
+
+
+def _start_menubar(args: Mapping[str, Any], host: str, port: int, home: pathlib.Path) -> None:
+    """Only a local interactive server owns a menu bar. Never block HTTP startup."""
+    if (sys.platform != "darwin" or host != "127.0.0.1" or args["mock_only"] or args["no_menubar"]
+            or os.environ.get("AGENT_LENS_NO_MENUBAR") == "1"
+            or any(os.environ.get(key) for key in ("CI", "SSH_CONNECTION", "AGENT_LENS_NONINTERACTIVE"))):
+        return
+    import pwd
+
+    try:
+        if home.resolve() != pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+            return
+    except (KeyError, OSError, RuntimeError):
+        return
+    launcher = pathlib.Path(__file__).resolve().parents[1] / "macos/menubar.py"
+    command = [sys.executable, "-B", str(launcher), "--host", host, "--port", str(port),
+               "--server-pid", str(os.getpid()), "--lang", "zh-CN" if args["open_chrome"] else "en"]
+    if args["open_chrome"]:
+        command.append("--open-chrome")
+    if args["reload"] and os.environ.get("BACKREAD_DEV_WEB_PORT"):
+        command.extend(["--web-port", os.environ["BACKREAD_DEV_WEB_PORT"]])
+
+    def launch() -> None:
+        import subprocess
+
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=150)
+        except (OSError, subprocess.SubprocessError):
+            print("[backread] Menu bar unavailable. The web app is still running.", file=sys.stderr, flush=True)
+
+    threading.Thread(target=launch, name="backread-menubar", daemon=True).start()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2785,6 +2998,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         threading.Thread(target=_startup_warmup, name="lens-startup-warmup", daemon=True).start()
 
+    _start_menubar(args, actual_host, actual_port, home_dir)
     if args["open_chrome"] and actual_host == "127.0.0.1" and sys.platform == "darwin":
         import subprocess
         url = f"http://127.0.0.1:{actual_port}/?lang=zh-CN"
@@ -2824,7 +3038,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shutdown_event.set()
         httpd.server_close()
     if reload_triggered[0] and argv is None:
-        os.execv(sys.executable, [sys.executable, "-m", "lens_data.server", *sys.argv[1:]])
+        # Keep both the process identity and the address used by the status item.
+        restart_args = sys.argv[1:]
+        if args["port"] == 0 or (args["auto_port"] and actual_port != args["port"]):
+            restart_args.extend(["--port", str(actual_port)])
+        if not args["no_menubar"]:
+            restart_args.append("--no-menubar")
+        os.execv(sys.executable, [sys.executable, "-m", "lens_data.server", *restart_args])
     return 0
 
 

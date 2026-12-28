@@ -2,6 +2,7 @@ import { useCallback, useEffect, useSyncExternalStore, type ComponentType } from
 import type { TopNavRoute } from "./components/BountyTopBar";
 
 export type RouteChunkKey =
+  | "ask"
   | "overview"
   | "overview-recent"
   | "overview-activity"
@@ -23,6 +24,7 @@ export type RouteChunkKey =
 type AnyComponent = ComponentType<any>;
 
 const LOADERS: Record<RouteChunkKey, () => Promise<AnyComponent>> = {
+  ask: () => import("./components/ask/AskWorkspace").then((m) => m.AskWorkspace),
   overview: () => import("./components/Overview").then((m) => m.Overview),
   "overview-recent": () => import("./components/LiveRecent").then((m) => m.LiveRecent),
   "overview-activity": () => import("./components/OverviewActivity").then((m) => m.OverviewActivity),
@@ -72,12 +74,19 @@ export function resolveRoute(pathname: string): TopNavRoute {
   return "overview";
 }
 
+export function isQuestionView(search: string): boolean {
+  const params = new URLSearchParams(search);
+  const view = params.get("view")?.trim().toLowerCase();
+  return view === "ask" || view === "run" || (!view && !params.has("mockState"));
+}
+
 export function resolveRouteChunkKeys(pathname: string, search: string): RouteChunkKey[] {
   const route = resolveRoute(pathname);
   const params = new URLSearchParams(search || "");
   const mockState = params.get("mockState")?.trim() || null;
 
   if (route === "overview") {
+    if (isQuestionView(search)) return ["ask"];
     const view = params.get("view")?.trim().toLowerCase();
     if (view === "usage") return ["overview", "overview-usage"];
     if (view === "activity" || mockState) return ["overview", "overview-activity"];

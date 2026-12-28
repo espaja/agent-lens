@@ -13,9 +13,12 @@ import subprocess
 import threading
 import time
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .activity import Trace, recent_trace, signals
+from .codex_run import CodexRun
+from .run_timing import MessageTiming
+from .run_usage import RunUsage
 from .parse_cache import cache_get, cache_put, file_stat_sig, is_path_under_home
 from .schema import (
     SCHEMA_VERSION,
@@ -35,6 +38,7 @@ from .schema import (
 )
 
 _LOG = logging.getLogger(__name__)
+_WatchSource = Callable[[pathlib.Path], None]
 _EXT_LOCK = threading.Lock()
 _CLAUDE_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]], bool]] = {}
 _PI_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Dict[str, Any]], bool]] = {}
@@ -48,6 +52,7 @@ _SKIP_USER_PREFIXES = (
     "<permissions",
     "<INSTRUCTIONS",
     "# AGENTS.md",
+    "<skill>",
     "<local-command",
     "<command-name>",
     "<system-reminder>",
@@ -1495,32 +1500,60 @@ def scan_external_session_summaries(
     return top
 
 
-def _read_jsonl_or_zst_lines(path_obj: pathlib.Path, max_bytes: int = 24 * 1024 * 1024) -> List[str]:
-    cand_plain = path_obj
-    cand_zst = pathlib.Path(str(path_obj) + ".zst") if not str(path_obj).endswith(".zst") else path_obj
-    try:
-        if cand_plain.is_file() and not str(cand_plain).endswith(".zst"):
-            with cand_plain.open("r", encoding="utf-8", errors="ignore") as fh:
-                return fh.read(max_bytes).splitlines()
-    except OSError as exc:
-        _LOG.debug("Plain jsonl read failed: %s", exc)
+class _RolloutLimit(Exception):
+    """The next record exceeds the diagnostic budget. Never parse a partial event."""
 
-    try:
-        if cand_zst.is_file():
-            zstd_bin = shutil.which("zstd") or ("/opt/homebrew/bin/zstd" if os.path.isfile("/opt/homebrew/bin/zstd") else "")
-            if zstd_bin:
-                proc = subprocess.run(
-                    [zstd_bin, "-dc", str(cand_zst)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.5,
-                    check=False,
-                )
-                if proc.stdout:
-                    return proc.stdout[:max_bytes].decode("utf-8", errors="ignore").splitlines()
-    except (OSError, subprocess.SubprocessError) as exc:
-        _LOG.debug("zstd rollout decompression skipped: %s", exc)
-    return []
+
+def _rollout_lines(path: pathlib.Path, root: pathlib.Path, max_bytes: int, *, watch: Optional[_WatchSource] = None):
+    """Stream native and compressed records under one decompressed byte budget."""
+    def bounded(stream):
+        remaining = max_bytes
+        while raw := stream.readline(remaining + 1):
+            remaining -= len(raw)
+            if remaining < 0:
+                raise _RolloutLimit
+            yield raw
+
+    if path.suffix != ".zst" and path.is_file():
+        if not _is_contained_path(path, root):
+            raise OSError("Invalid rollout path")
+        if watch:
+            watch(path)
+        with path.open("rb", buffering=1024 * 1024) as stream:
+            yield from bounded(stream)
+        return
+
+    source = path if path.suffix == ".zst" else pathlib.Path(str(path) + ".zst")
+    if not source.is_file() or not _is_contained_path(source, root):
+        raise OSError("Rollout unavailable")
+    if watch:
+        watch(source)
+        if source != path:
+            # A newly restored plain log takes precedence over this archive.
+            watch(source.parent)
+    binary = shutil.which("zstd") or "/opt/homebrew/bin/zstd"
+    with subprocess.Popen(
+        [binary, "-dc", "--", str(source)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as proc:
+        assert proc.stdout is not None
+        timeout = threading.Timer(3.5, proc.kill)
+        timeout.daemon = True
+        timeout.start()
+        try:
+            yield from bounded(proc.stdout)
+            if proc.wait():
+                raise OSError("Incomplete compressed rollout")
+        finally:
+            timeout.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _group_usage(rows):
+    grouped = {}
+    for row in rows:
+        grouped.setdefault((row["kind"], row["name"]), []).append(f"{row['evidence']} × {row['count']}")
+    return grouped
 
 
 def _compose_external_detail_payload(
@@ -1534,6 +1567,7 @@ def _compose_external_detail_payload(
     primary_model: str,
     turns: List[Dict[str, Any]],
     tool_counts: Counter[str],
+    usage: RunUsage,
     files_read: List[Dict[str, Any]],
     files_modified: List[Dict[str, Any]],
     artifacts: List[Dict[str, Any]],
@@ -1542,6 +1576,7 @@ def _compose_external_detail_payload(
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
     home_dir: pathlib.Path,
+    timing: Optional[MessageTiming] = None,
 ) -> Dict[str, Any]:
     ws_obj, ws_id, ws_lbl = _match_cwd_to_workspace(cwd, workspaces, home_dir)
     if not turns:
@@ -1549,7 +1584,7 @@ def _compose_external_detail_payload(
             {
                 "id": "turn-1",
                 "turnIndex": 1,
-                "timestamp": ts_to_local_hhmm(updated_ts),
+                "timestamp": "—",
                 "userPrompt": title,
                 "fullPrompt": title,
                 "slashCommand": "",
@@ -1598,7 +1633,13 @@ def _compose_external_detail_payload(
             }
         )
 
-    awakened = []
+    observed = usage.items()
+    equipment = []
+    for (kind, name), evidence in _group_usage(observed).items():
+        equipment.append({
+            "id": f"observed-{len(equipment)}", "name": name, "kind": kind.upper(),
+            "state": "active", "badge": "RECORDED", "usedInRun": True, "meta": ", ".join(evidence),
+        })
     errors = [
         {"id": f"call-{t['turnIndex']}-{idx}", "severity": "warn", "kind": "tool_failure",
          "title": message, "turnIndex": t["turnIndex"], "category": message.split(" · ")[-1].split()[0]}
@@ -1644,9 +1685,9 @@ def _compose_external_detail_payload(
             "summary": str(t.get("userPrompt") or title)[:120],
             "activeSkills": [],
             "wokenSkills": [],
-            "turnSkills": [],
+            "turnSkills": [sk["name"] for sk in t.get("triggeredSkills", [])],
             "permFlags": [],
-            "toolNames": [u["name"] for u in (t.get("toolUsage") or [])[:4]],
+            "toolNames": [u["name"] for u in (t.get("toolUsage") or [])],
             "cmd": "",
             "exitCode": None,
             "stderrExcerpt": "",
@@ -1678,6 +1719,7 @@ def _compose_external_detail_payload(
         "sessionKind": "human",
         "linkedCardId": "",
         "durationSec": tot_dur,
+        "runWindow": timing.export() if timing else None,
         "modifiedFileCount": len(files_modified),
         "anomalyCount": len(errors),
         "anomalySeverity": "warn" if errors else "none",
@@ -1697,7 +1739,8 @@ def _compose_external_detail_payload(
             "cacheHitRate": 0.0,
         },
         "diagnosticVerdict": f"{len(errors)} recorded tool failures" if errors else "",
-        "awakened": awakened,
+        "awakened": [],
+        "runUsage": observed,
         "skillSequence": [],
         "workspaceAccess": {
             "selected": [
@@ -1774,8 +1817,8 @@ def _compose_external_detail_payload(
             ],
             "steps": osc_steps,
         },
-        "equipment": [],
-        "equipmentCounts": {"active": 0, "anomaly": 0, "idle": 0},
+        "equipment": equipment,
+        "equipmentCounts": {"active": len(equipment), "anomaly": 0, "idle": 0},
         "deliverables": deliverables,
         "tmpFiles": [],
     }
@@ -1786,6 +1829,9 @@ def _load_codex_detail(
     home_dir: pathlib.Path,
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
+    *,
+    journal=None,
+    watch: Optional[_WatchSource] = None,
 ) -> Optional[Dict[str, Any]]:
     if not _is_safe_ext_id(tid):
         return None
@@ -1907,121 +1953,43 @@ def _load_codex_detail(
         except OSError as exc:
             _LOG.debug("Ignored summary parse error: %s", exc)
 
-    lines = _read_jsonl_or_zst_lines(pathlib.Path(rollout_path_str)) if rollout_path_str else []
-    turns: List[Dict[str, Any]] = []
-    tool_counts: Counter[str] = Counter()
-    cur_turn: Optional[Dict[str, Any]] = None
-    last_turn_ts: Optional[float] = None
-
-    trace = Trace()
-    for ln in lines:
-        if not ln.strip():
-            continue
-        try:
-            ev = json.loads(ln)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        if not isinstance(ev, dict):
-            continue
-        trace.feed(ev, cur_turn)
-        ev_ts = parse_iso_timestamp(str(ev.get("timestamp") or ""))
-        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-        ev_type = str(ev.get("type") or "")
-        p_type = str(payload.get("type") or "")
-
-        if ev_type == "session_meta":
-            if not cwd and payload.get("cwd"):
-                cwd = str(payload.get("cwd"))
-            if payload.get("model_provider") and model == "Codex":
-                model = f"Codex ({payload.get('model_provider')})"
-        elif ev_type == "event_msg" and p_type == "user_message":
-            msg_txt = str(payload.get("message") or "").strip()
-            if msg_txt and not _is_noise_user_text(msg_txt):
-                if cur_turn is not None and last_turn_ts is not None and ev_ts is not None:
-                    cur_turn["durationSec"] = round(max(0.0, min(1800.0, ev_ts - last_turn_ts)), 1)
-                t_idx = len(turns) + 1
-                one_ln = _clean_one_line(msg_txt, 120)
-                if not title:
-                    title = one_ln
-                cur_turn = {
-                    "id": f"turn-{t_idx}",
-                    "turnIndex": t_idx,
-                    "timestamp": ts_to_local_hhmm(ev_ts or updated_ts),
-                    "userPrompt": one_ln,
-                    "fullPrompt": scrub_sensitive_text(msg_txt[:1200]),
-                    "slashCommand": "",
-                    "stepRange": f"Turn {t_idx}",
-                    "models": [model],
-                    "triggeredSkills": [],
-                    "toolCallCount": 0,
-                    "toolUsage": [],
-                    "filesRead": [],
-                    "artifactsTouched": [],
-                    "durationSec": 0.0,
-                    "filesModified": [],
-                    "errorCount": 0,
-                    "errorSummaries": [],
-                    "hasAnomaly": False,
-                    "severity": "none",
-                    "_tc": Counter(),
-                }
-                turns.append(cur_turn)
-                last_turn_ts = ev_ts
-        elif ev_type == "response_item":
-            if p_type == "message" and str(payload.get("role") or "") == "user":
-                msg_txt = ""
-                c_list = payload.get("content")
-                if isinstance(c_list, list):
-                    for part in c_list:
-                        if isinstance(part, dict) and part.get("text"):
-                            cand = str(part["text"]).strip()
-                            if not _is_noise_user_text(cand):
-                                msg_txt = cand
-                                break
-                elif isinstance(c_list, str) and not _is_noise_user_text(c_list):
-                    msg_txt = c_list.strip()
-
-                if msg_txt and (cur_turn is None or cur_turn["userPrompt"] != _clean_one_line(msg_txt, 120)):
-                    if cur_turn is not None and last_turn_ts is not None and ev_ts is not None:
-                        cur_turn["durationSec"] = round(max(0.0, min(1800.0, ev_ts - last_turn_ts)), 1)
-                    t_idx = len(turns) + 1
-                    one_ln = _clean_one_line(msg_txt, 120)
-                    if not title:
-                        title = one_ln
-                    cur_turn = {
-                        "id": f"turn-{t_idx}",
-                        "turnIndex": t_idx,
-                        "timestamp": ts_to_local_hhmm(ev_ts or updated_ts),
-                        "userPrompt": one_ln,
-                        "fullPrompt": scrub_sensitive_text(msg_txt[:1200]),
-                        "slashCommand": "",
-                        "stepRange": f"Turn {t_idx}",
-                        "models": [model],
-                        "triggeredSkills": [],
-                        "toolCallCount": 0,
-                        "toolUsage": [],
-                        "filesRead": [],
-                        "artifactsTouched": [],
-                        "durationSec": 0.0,
-                        "filesModified": [],
-                        "errorCount": 0,
-                        "errorSummaries": [],
-                        "hasAnomaly": False,
-                        "severity": "none",
-                        "_tc": Counter(),
-                    }
-                    turns.append(cur_turn)
-                    last_turn_ts = ev_ts
-            elif p_type in ("function_call", "custom_tool_call", "local_shell_call"):
-                tname = str(payload.get("name") or p_type).strip() or "shell"
-                tool_counts[tname] += 1
-                if cur_turn is not None:
-                    cur_turn["toolCallCount"] = int(cur_turn["toolCallCount"]) + 1
-                    cur_turn["_tc"][tname] += 1
-
-    for t in turns:
-        tc_c = t.pop("_tc", Counter())
-        t["toolUsage"] = [{"name": k, "count": int(v)} for k, v in tc_c.most_common(6)]
+    from .session_store import FULL_TRANSCRIPT_BYTE_BUDGET
+    run = CodexRun(global_items, model, updated_ts, journal=journal)
+    run.partial = not rollout_path_str
+    limited = False
+    try:
+        records = _rollout_lines(
+            pathlib.Path(rollout_path_str), codex_dir, FULL_TRANSCRIPT_BYTE_BUDGET, watch=watch,
+        ) if rollout_path_str else ()
+        for ln in records:
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+            except (ValueError, RecursionError):
+                run.partial = True
+                continue
+            if not isinstance(ev, dict):
+                run.partial = True
+                continue
+            if ev.get("type") == "session_meta" and isinstance(ev.get("payload"), dict):
+                meta = ev["payload"]
+                if not cwd and meta.get("cwd"):
+                    cwd = str(meta["cwd"])
+                if meta.get("model_provider") and model == "Codex":
+                    run.model = model = f"Codex ({meta['model_provider']})"
+            run.feed(ev)
+    except _RolloutLimit:
+        limited = run.partial = True
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.debug("Could not read all rollout records: %s", exc)
+        run.partial = True
+    stats = run.finish()
+    if journal:
+        stats.update(journal.data())
+    if limited:
+        stats["evidenceLimitMiB"] = FULL_TRANSCRIPT_BYTE_BUDGET // (1024 * 1024)
+    turns = run.turns
 
     if not turns and summary_sections:
         for idx_s, (sec_h, sec_body) in enumerate(summary_sections, start=1):
@@ -2029,7 +1997,7 @@ def _load_codex_detail(
                 {
                     "id": f"turn-{idx_s}",
                     "turnIndex": idx_s,
-                    "timestamp": ts_to_local_hhmm(updated_ts),
+                    "timestamp": "—",
                     "userPrompt": _clean_one_line(sec_h, 120),
                     "fullPrompt": scrub_sensitive_text(f"{sec_h}\n\n{sec_body}"[:1200]),
                     "slashCommand": "",
@@ -2053,7 +2021,7 @@ def _load_codex_detail(
             {
                 "id": "turn-1",
                 "turnIndex": 1,
-                "timestamp": ts_to_local_hhmm(updated_ts),
+                "timestamp": "—",
                 "userPrompt": _clean_one_line(first_user_msg, 120),
                 "fullPrompt": scrub_sensitive_text(first_user_msg[:1200]),
                 "slashCommand": "",
@@ -2074,7 +2042,7 @@ def _load_codex_detail(
         )
 
     clean_disp_title = f"[Codex] {_clean_one_line(title or first_user_msg, 74) or resolved_tid[:8]}"
-    return _compose_external_detail_payload(
+    result = _compose_external_detail_payload(
         full_id=f"codex:{resolved_tid}",
         source_app="codex",
         mode_label=model,
@@ -2083,7 +2051,8 @@ def _load_codex_detail(
         updated_ts=updated_ts,
         primary_model=model,
         turns=turns,
-        tool_counts=tool_counts,
+        tool_counts=run.tools,
+        usage=run.usage,
         files_read=[],
         files_modified=[],
         artifacts=artifacts,
@@ -2093,6 +2062,8 @@ def _load_codex_detail(
         global_items=global_items,
         home_dir=home_dir,
     )
+    result.update(stats)
+    return result
 
 
 def _record_tool_file_touch(
@@ -2141,6 +2112,8 @@ def _load_claude_detail(
     home_dir: pathlib.Path,
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
+    *,
+    watch: Optional[_WatchSource] = None,
 ) -> Optional[Dict[str, Any]]:
     if not _is_safe_ext_id(sid):
         return None
@@ -2158,6 +2131,8 @@ def _load_claude_detail(
         return None
 
     jf = sorted(matches, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+    if watch:
+        watch(jf)
     resolved_sid = jf.stem
     updated_ts = float(jf.stat().st_mtime)
     cwd = ""
@@ -2170,13 +2145,14 @@ def _load_claude_detail(
     writes_by_path: Dict[str, Dict[str, Any]] = {}
     turns: List[Dict[str, Any]] = []
     cur_turn: Optional[Dict[str, Any]] = None
-    cur_start_ts: Optional[float] = None
+    timing = MessageTiming()
 
     try:
         raw_lines = jf.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return None
 
+    run_usage = RunUsage(global_items)
     trace = Trace()
     for ln in raw_lines:
         if not ln.strip():
@@ -2207,12 +2183,11 @@ def _load_claude_detail(
             msg = obj.get("message")
             content = msg.get("content") if isinstance(msg, dict) else msg
             if isinstance(content, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in content):
+                timing.reply(cur_turn, ev_ts)
                 continue
             txt = _extract_claude_text(content)
             if not txt or _is_noise_user_text(txt):
                 continue
-            if cur_turn is not None and cur_start_ts is not None and ev_ts is not None:
-                cur_turn["durationSec"] = round(max(0.0, min(1800.0, ev_ts - cur_start_ts)), 1)
             t_idx = len(turns) + 1
             one_ln = _clean_one_line(txt, 120)
             if not title:
@@ -2220,7 +2195,7 @@ def _load_claude_detail(
             cur_turn = {
                 "id": f"turn-{t_idx}",
                 "turnIndex": t_idx,
-                "timestamp": ts_to_local_hhmm(ev_ts or updated_ts),
+                "timestamp": ts_to_local_hhmm(ev_ts) or "—",
                 "userPrompt": one_ln,
                 "fullPrompt": scrub_sensitive_text(txt[:1200]),
                 "slashCommand": "",
@@ -2240,11 +2215,13 @@ def _load_claude_detail(
                 "_tc": Counter(),
             }
             turns.append(cur_turn)
-            cur_start_ts = ev_ts
+            timing.begin(ev_ts)
+            run_usage.turn = t_idx
         elif ev_t == "assistant":
             msg = obj.get("message")
             if not isinstance(msg, dict):
                 continue
+            timing.reply(cur_turn, ev_ts)
             m_name = str(msg.get("model") or "").strip()
             if m_name and not m_name.startswith("<"):
                 model = m_name
@@ -2261,6 +2238,7 @@ def _load_claude_detail(
                         continue
                     tname = str(block.get("name") or "tool").strip()
                     tinput = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    run_usage.tool(tname, tinput)
                     tool_counts[tname] += 1
                     t_num = int(cur_turn["turnIndex"]) if cur_turn is not None else 1
                     if cur_turn is not None:
@@ -2280,7 +2258,7 @@ def _load_claude_detail(
 
     for t in turns:
         tc_c = t.pop("_tc", Counter())
-        t["toolUsage"] = [{"name": k, "count": int(v)} for k, v in tc_c.most_common(6)]
+        t["toolUsage"] = [{"name": k, "count": int(v)} for k, v in tc_c.most_common()]
         if not t["models"]:
             t["models"] = [model]
 
@@ -2295,6 +2273,8 @@ def _load_claude_detail(
         primary_model=model,
         turns=turns,
         tool_counts=tool_counts,
+        usage=run_usage,
+        timing=timing,
         files_read=list(reads_by_path.values()),
         files_modified=list(writes_by_path.values()),
         artifacts=[],
@@ -2311,6 +2291,8 @@ def _load_pi_detail(
     home_dir: pathlib.Path,
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
+    *,
+    watch: Optional[_WatchSource] = None,
 ) -> Optional[Dict[str, Any]]:
     if not _is_safe_ext_id(sid):
         return None
@@ -2341,6 +2323,8 @@ def _load_pi_detail(
         return None
 
     jf = sorted(matches, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+    if watch:
+        watch(jf)
     resolved_sid = _extract_pi_sid_from_filename(jf)
     updated_ts = float(jf.stat().st_mtime)
     cwd = ""
@@ -2353,13 +2337,14 @@ def _load_pi_detail(
     writes_by_path: Dict[str, Dict[str, Any]] = {}
     turns: List[Dict[str, Any]] = []
     cur_turn: Optional[Dict[str, Any]] = None
-    cur_start_ts: Optional[float] = None
+    timing = MessageTiming()
 
     try:
         raw_lines = jf.read_text(encoding="utf-8", errors="ignore").splitlines()
     except OSError:
         return None
 
+    run_usage = RunUsage(global_items)
     trace = Trace()
     for ln in raw_lines:
         if not ln.strip():
@@ -2396,8 +2381,6 @@ def _load_pi_detail(
                 txt = _extract_claude_text(msg.get("content"))
                 if not txt or _is_noise_user_text(txt):
                     continue
-                if cur_turn is not None and cur_start_ts is not None and ev_ts is not None:
-                    cur_turn["durationSec"] = round(max(0.0, min(1800.0, ev_ts - cur_start_ts)), 1)
                 t_idx = len(turns) + 1
                 one_ln = _clean_one_line(txt, 120)
                 if not title:
@@ -2405,7 +2388,7 @@ def _load_pi_detail(
                 cur_turn = {
                     "id": f"turn-{t_idx}",
                     "turnIndex": t_idx,
-                    "timestamp": ts_to_local_hhmm(ev_ts or updated_ts),
+                    "timestamp": ts_to_local_hhmm(ev_ts) or "—",
                     "userPrompt": one_ln,
                     "fullPrompt": scrub_sensitive_text(txt[:1200]),
                     "slashCommand": "",
@@ -2425,8 +2408,12 @@ def _load_pi_detail(
                     "_tc": Counter(),
                 }
                 turns.append(cur_turn)
-                cur_start_ts = ev_ts
+                timing.begin(ev_ts)
+                run_usage.turn = t_idx
+            elif role in ("toolResult", "tool_result", "tool"):
+                timing.reply(cur_turn, ev_ts)
             elif role == "assistant":
+                timing.reply(cur_turn, ev_ts)
                 m_name = str(msg.get("model") or msg.get("modelId") or "").strip()
                 if m_name:
                     model = m_name
@@ -2447,6 +2434,7 @@ def _load_pi_detail(
                         targs = block.get("arguments")
                         if not isinstance(targs, dict):
                             targs = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        run_usage.tool(tname, targs)
                         tool_counts[tname] += 1
                         t_num = int(cur_turn["turnIndex"]) if cur_turn is not None else 1
                         if cur_turn is not None:
@@ -2466,7 +2454,7 @@ def _load_pi_detail(
 
     for t in turns:
         tc_c = t.pop("_tc", Counter())
-        t["toolUsage"] = [{"name": k, "count": int(v)} for k, v in tc_c.most_common(6)]
+        t["toolUsage"] = [{"name": k, "count": int(v)} for k, v in tc_c.most_common()]
         if not t["models"]:
             t["models"] = [model]
 
@@ -2481,6 +2469,8 @@ def _load_pi_detail(
         primary_model=model,
         turns=turns,
         tool_counts=tool_counts,
+        usage=run_usage,
+        timing=timing,
         files_read=list(reads_by_path.values()),
         files_modified=list(writes_by_path.values()),
         artifacts=[],
@@ -2497,22 +2487,24 @@ def get_external_session_detail(
     workspaces: Sequence[WorkspaceNode],
     global_items: Sequence[GlobalItem],
     session_id: str,
+    *,
+    watch: Optional[_WatchSource] = None,
 ) -> Optional[Dict[str, Any]]:
     prov, clean_id = _normalize_external_query_id(session_id)
     if not clean_id:
         return None
     if prov == "codex":
-        return _load_codex_detail(clean_id, home_dir, workspaces, global_items)
+        return _load_codex_detail(clean_id, home_dir, workspaces, global_items, watch=watch)
     if prov == "claude":
-        return _load_claude_detail(clean_id, home_dir, workspaces, global_items)
+        return _load_claude_detail(clean_id, home_dir, workspaces, global_items, watch=watch)
     if prov == "pi":
-        return _load_pi_detail(clean_id, home_dir, workspaces, global_items)
+        return _load_pi_detail(clean_id, home_dir, workspaces, global_items, watch=watch)
 
     # Bare session UUID fallback: try Codex, Claude Code, then Pi
-    codex_hit = _load_codex_detail(clean_id, home_dir, workspaces, global_items)
+    codex_hit = _load_codex_detail(clean_id, home_dir, workspaces, global_items, watch=watch)
     if codex_hit is not None:
         return codex_hit
-    claude_hit = _load_claude_detail(clean_id, home_dir, workspaces, global_items)
+    claude_hit = _load_claude_detail(clean_id, home_dir, workspaces, global_items, watch=watch)
     if claude_hit is not None:
         return claude_hit
-    return _load_pi_detail(clean_id, home_dir, workspaces, global_items)
+    return _load_pi_detail(clean_id, home_dir, workspaces, global_items, watch=watch)

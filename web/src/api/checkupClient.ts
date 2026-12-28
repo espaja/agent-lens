@@ -1,7 +1,10 @@
 import type {
   CheckupHandoffResponse,
+  CheckupSummary,
+  CheckupGaps,
   CheckupSuppressResponse,
   CheckupViewResponse,
+  RegressionReview,
 } from "../types/checkup";
 import { appendMockStateParam, parseErrorFields, readUrlMockState } from "./client";
 
@@ -63,11 +66,30 @@ async function requestUncached<T>(
   return parsed as T;
 }
 
-export const fetchCheckup = (mockState?: string | null, signal?: AbortSignal) =>
-  requestUncached<CheckupViewResponse>(withMock("/api/checkup", mockState), {
+export const fetchCheckupSummary = (mockState?: string | null, signal?: AbortSignal) =>
+  requestUncached<CheckupSummary>(withMock("/api/checkup?view=summary", mockState), {
     method: "GET",
     signal,
   });
+
+export const fetchCheckup = (mockState?: string | null, signal?: AbortSignal) =>
+  requestUncached<CheckupViewResponse>(withMock("/api/checkup?view=panel", mockState), {
+    method: "GET",
+    signal,
+  });
+
+export const fetchCheckupGaps = (mockState?: string | null, signal?: AbortSignal) =>
+  requestUncached<CheckupGaps>(withMock("/api/checkup?view=gaps", mockState), { method: "GET", signal });
+
+export const fetchCheckupHistory = (mockState?: string | null, signal?: AbortSignal) =>
+  requestUncached<Pick<CheckupViewResponse, "ok" | "regressionReview">>(
+    withMock("/api/checkup?view=history", mockState), { method: "GET", signal },
+  );
+
+export const fetchBoundHistory = (mockState?: string | null, signal?: AbortSignal) =>
+  requestUncached<{ ok: true; regressionReview: RegressionReview }>(
+    withMock("/api/checkup?view=bound-history", mockState), { method: "GET", signal },
+  );
 
 export const runCheckupScan = (opts?: { days?: number; mockState?: string | null; signal?: AbortSignal }) =>
   requestUncached<CheckupViewResponse>(withMock("/api/checkup/run", opts?.mockState), {

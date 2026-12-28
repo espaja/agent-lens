@@ -123,6 +123,16 @@ def _atomic_write_text(
     mode: int = 0o600,
     pre_replace_check: Optional[Callable[[], None]] = None,
 ) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), mode=mode, pre_replace_check=pre_replace_check)
+
+
+def _atomic_write_bytes(
+    path: pathlib.Path,
+    content: bytes,
+    *,
+    mode: int = 0o600,
+    pre_replace_check: Optional[Callable[[], None]] = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".backread-obs-", dir=str(path.parent))
     try:
@@ -130,8 +140,8 @@ def _atomic_write_text(
             os.fchmod(fd, mode)
         except OSError as exc:
             _LOG.debug("Temp observer chmod skipped: %s", exc)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         if pre_replace_check is not None:
@@ -286,6 +296,7 @@ def _pi_extension_content(agent_lens_home: Optional[pathlib.Path] = None) -> str
     return (
         f"// {BACKREAD_HOOK_MARKER} v2 (opt-in read-only telemetry; safe to remove)\n"
         'import { spawn } from "node:child_process";\n'
+        'import { randomUUID } from "node:crypto";\n'
         "\n"
         "function emit(eventType: string, payload: Record<string, unknown>) {\n"
         "  try {\n"
@@ -316,14 +327,23 @@ def _pi_extension_content(agent_lens_home: Optional[pathlib.Path] = None) -> str
         "}\n"
         "\n"
         "export default function backreadObserver(pi: any) {\n"
+        "  const prompts = new Map<string, string[]>();\n"
+        "  let sequence = 0;\n"
         "  pi.on('ui_prompt_start', (ev: any, ctx: any) => {\n"
-        "    emit('ui_prompt_start', { session_id: resolveSessionId(ctx), cwd: process.cwd(), summary: ev?.title || ev?.kind || 'Pi UI prompt open' });\n"
+        "    const session_id = resolveSessionId(ctx);\n"
+        "    const request_id = randomUUID();\n"
+        "    prompts.set(session_id, [...(prompts.get(session_id) || []), request_id]);\n"
+        "    emit('ui_prompt_start', { session_id, request_id, sourceSequence: ++sequence, promptTimeMs: Date.now(), cwd: process.cwd(), summary: ev?.title || ev?.kind || 'Pi UI prompt open' });\n"
         "  });\n"
         "  pi.on('ui_prompt_end', (_ev: any, ctx: any) => {\n"
-        "    emit('ui_prompt_end', { session_id: resolveSessionId(ctx), cwd: process.cwd(), summary: 'Pi UI prompt closed' });\n"
+        "    const session_id = resolveSessionId(ctx);\n"
+        "    const request_id = prompts.get(session_id)?.pop();\n"
+        "    emit('ui_prompt_end', { session_id, request_id, sourceSequence: ++sequence, promptTimeMs: Date.now(), cwd: process.cwd(), summary: 'Pi UI prompt closed' });\n"
         "  });\n"
         "  pi.on('agent_end', (_ev: any, ctx: any) => {\n"
-        "    emit('turn_stop', { session_id: resolveSessionId(ctx), cwd: process.cwd(), summary: 'Pi turn ended' });\n"
+        "    const session_id = resolveSessionId(ctx);\n"
+        "    prompts.delete(session_id);\n"
+        "    emit('turn_stop', { session_id, sourceSequence: ++sequence, promptTimeMs: Date.now(), cwd: process.cwd(), summary: 'Pi turn ended' });\n"
         "  });\n"
         "}\n"
     )
@@ -780,6 +800,49 @@ def _target_for_agent(agent: str, home_dir: pathlib.Path) -> pathlib.Path:
     if agent == "codex":
         return home_dir / ".codex" / "hooks.json"
     raise ValueError(f"Unsupported observer agent: {agent}")
+
+
+def observer_coverage(
+    home: pathlib.Path, agent: str, agent_lens_home: Optional[pathlib.Path],
+) -> dict:
+    """Compare the current slots with this installation, without implying runtime trust."""
+    target = _target_for_agent(agent, home)
+    if _has_symlink_component(target, home):
+        return {"state": "unreadable"}
+    raw, status = _read_exact_file(target)
+    if status == "absent":
+        return {"state": "absent"}
+    if status != "ok" or raw is None:
+        return {"state": "unreadable"}
+    if agent == "pi":
+        expected = _pi_extension_content(agent_lens_home).encode()
+        return {"state": "complete" if raw == expected else "different"}
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {"state": "unreadable"}
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        return {"state": "unreadable"}
+    desired = (_codex_hook_entries if agent == "codex" else _claude_hook_entries)(agent_lens_home)
+    matchers = _expected_matchers_by_event(desired)
+    missing = []
+    for slot, leaves in _expected_hooks_by_event(desired).items():
+        entries = data.get("hooks", {}).get(slot, [])
+        if not isinstance(entries, list):
+            return {"state": "unreadable"}
+        if not any(
+            isinstance(group, dict) and _wrapper_matches_canonical_scope(group, matchers[slot])
+            and isinstance(group.get("hooks"), list)
+            and any(_is_direct_backread_hook(h, allowed_entries=leaves) for h in group["hooks"])
+            for group in entries
+        ):
+            missing.append(slot)
+    if not missing:
+        return {"state": "complete"}
+    if len(missing) == len(desired):
+        return {"state": "different" if BACKREAD_HOOK_MARKER.encode() in raw else "absent"}
+    return {"state": "partial", "missing": missing}
 
 
 def get_observer_status(

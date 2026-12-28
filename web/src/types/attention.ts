@@ -63,7 +63,38 @@ export interface LiveObservationItem {
   cwd: string;
 }
 
+export interface Intervention {
+  id: string;
+  sessionId: string;
+  turn: number;
+  agent: string;
+  title: string;
+  description?: string;
+  workspaceLabel: string;
+  tool: string;
+  kind: "permission" | "input" | "question";
+  status: "waiting" | "unverified";
+  observedAt: number;
+  /** End of badge eligibility. Only log-only questions disappear at this time. */
+  expiresAt: number;
+  recovered?: boolean;
+  /** A pinned identity survives, but the native turn could not be proved. */
+  turnUnavailable?: boolean;
+}
+
+export type ClearingReason = "execution_end" | "tool_result" | "claude_result" | "aborted" | "turn_end" | "prompt_end";
+
+/** History is independent of the active alert and its three-minute badge deadline. */
+export type ClearedRequest = Omit<Intervention, "status" | "expiresAt" | "description" | "recovered" | "kind"> & {
+  kind: "permission" | "input";
+  clearing: { id: string; at: number; reason: ClearingReason; expiresAt: number };
+};
+
 export interface AttentionItem {
+  intervention?: Intervention;
+  otherInterventions?: Intervention[];
+  /** An observed prompt whose original turn cannot be safely linked. */
+  unverifiedPrompt?: boolean;
   compositeKey: string;
   kind: "session" | "live_observation" | "goal_alert";
   id: string;
@@ -104,6 +135,8 @@ export interface AttentionProjectionResponse {
   ok: boolean;
   scannedAt: string;
   counts: {
+    /** Restorable occurrences across all workspaces. Excluded from the active counts. */
+    ignored?: number | null;
     needsInput: number;
     loopRisk: number;
     reviewRequired: number;
@@ -180,6 +213,43 @@ export interface ObserverStatusResponse {
   ok: boolean;
   agents: ObserverAgentStatus[];
   liveInbox: LiveInboxStatus;
+}
+
+export interface ObserverSignal {
+  at: number;
+  resultAt?: number;
+  expiresAt?: number;
+  turn?: number;
+  /** Opaque reference only. The current Attention queue supplies the validated link. */
+  linkId?: string;
+  clearedByLog?: boolean;
+  status: "possible" | "unverified" | "progress" | "logOnly";
+  reason: "recent" | "aged" | "insufficient" | "ambiguous" | "restarted" | "started" | "aborted" |
+    "recovered" | "missingTurn" | "settling" | "incomplete" | ClearingReason;
+}
+
+export interface ObserverHealthAgent {
+  agent: ObserverAgentStatus["agent"];
+  configuration: {
+    state: "complete" | "partial" | "different" | "absent" | "unreadable";
+    missing?: string[];
+  };
+  lastRequestAt?: number | null;
+  lastPairedEndAt?: number | null;
+  records?: ObserverSignal[];
+  limited?: boolean;
+  unavailable?: boolean;
+  repeated?: boolean;
+}
+
+export interface ObserverHealthResponse {
+  ok: boolean;
+  checkedAt?: number;
+  limit?: number;
+  graceSeconds?: number;
+  incomplete?: boolean;
+  error?: string;
+  agents: ObserverHealthAgent[];
 }
 
 export interface ObserverInstallResponse {

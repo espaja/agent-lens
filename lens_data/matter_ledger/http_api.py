@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import closing
 import urllib.parse
 from http import HTTPStatus
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -722,7 +723,7 @@ def handle_matters_post_api(
         for field in ("seedText", "nextAction", "brief", "doneWhen", "wakeCondition", "summary", "category", "projectGroup", "note", "text", "source", "title", "url", "rawRef", "resumePoint", "playbookId", "statusGate", "targetCode", "relation", "direction", "slug", "prompt"):
             if payload.get(field) is not None and not isinstance(payload[field], str):
                 raise LedgerError("ERR_INVALID_FIELD", f"{field} must be text")
-        for bfield in ("isPinned", "localOnly", "dryRun", "setResumePoint", "auto", "force", "clearBrief", "lockBrief"):
+        for bfield in ("learning", "isPinned", "localOnly", "dryRun", "setResumePoint", "auto", "force", "clearBrief", "lockBrief"):
             if bfield in payload and not isinstance(payload[bfield], bool):
                 raise LedgerError("invalid_boolean_field", f"Field '{bfield}' must be a JSON boolean (true or false).")
         if "scheduleReview" in payload and payload["scheduleReview"] is not None:
@@ -745,7 +746,10 @@ def handle_matters_post_api(
             for ref in refs:
                 if not isinstance(ref, str) or not ref.strip().lower().startswith(("session://", "conversation://")):
                     continue
-                verify_session_ref(ref.strip(), environ=env)
+                verify_session_ref(
+                    ref.strip(), environ=env, allow_native=True,
+                    require_turn=path == "/api/matters/seed" and payload.get("learning") is True,
+                )
         if os.path.isfile(_db_path) and not (path.endswith("/import") and payload.get("dryRun") is True):
             snapshot_backup(Path(_db_path))
         if path == "/api/matters/init":
@@ -821,41 +825,46 @@ def handle_matters_post_api(
                 paths=(eff_scope, resume_pt, *(raw_repos if isinstance(raw_repos, list) else ())),
                 git_common_dir=common_dir,
             )
-            created = store.seed_matter(
-                seed_text,
-                actor_source="human",
-                status_gate=raw_gate,
-                is_pinned=(payload.get("isPinned") is True),
-                is_grounded=True,
-                visibility="local_only" if is_sens else "normal",
-                scope_hint=eff_scope,
-                done_when=done_when,
-                resume_point=resume_pt,
-                category=category,
-                project_group=project_group,
-                sources_json=sources_json,
-                next_action=next_action,
-                repos_json=repos_json,
-                playbook_id=playbook_id,
-                curated=curated,
-            )
-            if resume_pt and resume_pt.startswith("session://"):
-                store.append_trace("Linked conversation", kind="context", matter_id=created.id,
-                                   raw_ref=resume_pt, visibility=created.visibility,
-                                   idempotency_key=f"claim-session:{created.id}:{resume_pt}", curated=True)
-            raw_links = payload.get("links")
-            if isinstance(raw_links, list):
-                for entry in raw_links:
-                    if not isinstance(entry, Mapping):
-                        continue
-                    t_code = str(entry.get("targetCode") or "").strip()
-                    rel = str(entry.get("relation") or "").strip().lower()
-                    if t_code and rel in VALID_LINK_RELATIONS:
-                        store.add_link(created.code, t_code, rel)
-            sched_raw = payload.get("scheduleReview")
-            if sched_raw is True or (isinstance(sched_raw, int) and not isinstance(sched_raw, bool) and sched_raw > 0):
-                days_val = 1 if sched_raw is True else int(sched_raw)
-                store.update_review(created.code, action="schedule", next_days=days_val)
+            # Keep the new topic, its source turn, project relation and review atomic.
+            with closing(SqliteLedgerStore(_db_path, keep_open=True)) as writer, writer.transaction() as con:
+                created = writer.seed_matter(
+                    seed_text,
+                    actor_source="human",
+                    status_gate=raw_gate,
+                    is_pinned=(payload.get("isPinned") is True),
+                    is_grounded=True,
+                    visibility="local_only" if is_sens else "normal",
+                    scope_hint=eff_scope,
+                    done_when=done_when,
+                    resume_point=resume_pt,
+                    category=category,
+                    project_group=project_group,
+                    sources_json=sources_json,
+                    next_action=next_action,
+                    repos_json=repos_json,
+                    playbook_id=playbook_id,
+                    curated=curated,
+                )
+                if resume_pt and resume_pt.startswith("session://"):
+                    writer.append_trace("Linked conversation", kind="context", matter_id=created.id,
+                                       raw_ref=resume_pt, visibility=created.visibility,
+                                       idempotency_key=f"claim-session:{created.id}:{resume_pt}", curated=True)
+                raw_links = payload.get("links")
+                if isinstance(raw_links, list):
+                    for entry in raw_links:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        t_code = str(entry.get("targetCode") or "").strip()
+                        rel = str(entry.get("relation") or "").strip().lower()
+                        if t_code and rel in VALID_LINK_RELATIONS:
+                            writer.add_link(created.code, t_code, rel)
+                sched_raw = payload.get("scheduleReview")
+                if sched_raw is True or (isinstance(sched_raw, int) and not isinstance(sched_raw, bool) and sched_raw > 0):
+                    days_val = 1 if sched_raw is True else int(sched_raw)
+                    writer.update_review(created.code, action="schedule", next_days=days_val)
+                if payload.get("learning") is True:
+                    from .learning import enroll
+                    enroll(con, created.id, created.created_at)
             _, detail = get_matter_detail_api_payload(created.code, home_dir=home_dir)
             return int(HTTPStatus.CREATED), {
                 "ok": True,
@@ -872,7 +881,7 @@ def handle_matters_post_api(
             if not summary:
                 return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_SUMMARY", "message": "Trace summary is required."}
             raw_ref_in = str(payload.get("rawRef") or "").strip() or None
-            verified_ref = verify_raw_ref(raw_ref_in, cwd=eff_cwd, environ=env)
+            verified_ref = verify_raw_ref(raw_ref_in, cwd=eff_cwd, environ=env, allow_native=True)
             raw_scope = str(payload.get("scopeHint") or "").strip() or None
             occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
             is_sens = (payload.get("localOnly") is True) or policy.is_sensitive(
@@ -959,6 +968,13 @@ def handle_matters_post_api(
             if len(parts) == 2:
                 code, action = parts[0], parts[1]
 
+                if action == "practice":
+                    from .learning import record_practice
+                    created = record_practice(_db_path, code, payload)
+                    return int(HTTPStatus.OK), {
+                        "ok": True, "created": created, "snapshot": list_matters_api_payload(home_dir=home_dir),
+                    }
+
                 if action == "focus":
                     mode = str(payload.get("action") or "pin").strip().lower()
                     existing = store.get_matter(code)
@@ -1015,7 +1031,7 @@ def handle_matters_post_api(
                             continue
                         turn_n = sess_item.get("turnIndex")
                         ref_uri = f"session://{sid}" + (f"#turn={int(turn_n)}" if isinstance(turn_n, int) and turn_n > 0 else "")
-                        verified_ref = verify_raw_ref(ref_uri, cwd=eff_cwd, environ=env)
+                        verified_ref = verify_raw_ref(ref_uri, cwd=eff_cwd, environ=env, allow_native=True)
                         sum_txt = "Linked conversation"
                         is_sens = policy.is_sensitive(sum_txt, verified_ref, existing.scope_hint, paths=(existing.scope_hint,))
                         appended = store.append_trace(
@@ -1130,7 +1146,7 @@ def handle_matters_post_api(
                         return int(HTTPStatus.BAD_REQUEST), {"ok": False, "error": "ERR_EMPTY_SUMMARY", "message": "Trace summary is required."}
                     raw_ref_in = str(payload.get("rawRef") or "").strip() or None
                     ref_cwd = existing.scope_hint if (existing.scope_hint and os.path.isdir(existing.scope_hint)) else eff_cwd
-                    verified_ref = verify_raw_ref(raw_ref_in, cwd=ref_cwd, environ=env)
+                    verified_ref = verify_raw_ref(raw_ref_in, cwd=ref_cwd, environ=env, allow_native=True)
                     occurred_at = _parse_optional_epoch(payload.get("occurredAt"))
                     step = str(payload.get("nextAction") or "").strip()
                     if kind == "blocker" and not step:
@@ -1465,5 +1481,5 @@ def handle_matters_post_api(
     except (LedgerError, PolicyConfigError, RefVerificationError) as exc:
         code_err = getattr(exc, "code", exc.__class__.__name__)
         msg_err = getattr(exc, "message", str(exc))
-        status_code = HTTPStatus.CONFLICT if code_err in ("ERR_PIN_CAP", "ERR_IMMUTABLE_TRACE") else HTTPStatus.BAD_REQUEST
+        status_code = HTTPStatus.CONFLICT if code_err in ("ERR_PIN_CAP", "ERR_IMMUTABLE_TRACE", "ERR_PRACTICE_CONFLICT") else HTTPStatus.BAD_REQUEST
         return int(status_code), {"ok": False, "error": code_err, "message": msg_err, "field": getattr(exc, "slot", None)}

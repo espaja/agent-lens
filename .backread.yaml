@@ -1,0 +1,23 @@
+project_id: backread
+positioning: Help people resume local coding work, verify what an agent did and reuse decisions across sessions.
+stack_constraints:
+  - Python and local SQLite with a React and TypeScript web interface.
+  - Support English and Simplified Chinese on desktop and mobile using the shared Backread controls.
+architecture_redlines:
+  - Keep session discovery, diagnostics and configuration scans read-only.
+  - Keep replay evidence separate from reviewed matters. A missing event never proves success.
+  - Require consent for changes to agent settings or other repositories.
+  - Prepare a handoff for review. Never dispatch agent tasks or worktrees.
+current_baseline:
+  - Matters connect decisions, unresolved work and practice questions to their source turns.
+  - Dynamic workflow can retrieve documented decisions and previously recorded mistakes within one project.
+  - Session timelines distinguish outer tool calls from actions inside wrappers and flag missing evidence.
+  - Checkup can propose historical regression checks for review without sharing local commit records.
+  - Intake compares external material with a project profile and separates accepted scope from exclusions.
+pain_ledger:
+  - id: reuse
+    summary: A new session may redo work when earlier decisions and failures are hard to find.
+  - id: evidence
+    summary: Counts can obscure missing receipts, retries, or commands that finish during a later turn.
+  - id: regressions
+    summary: Prevent recurring defects using deterministic checks with verified before and after evidence and bounded cost.

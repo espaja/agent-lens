@@ -10,32 +10,16 @@ import {
   raceShort,
   startNavHandoffFetch,
 } from "../api/bootFetch";
-import { fetchCheckup } from "../api/checkupClient";
+import { fetchCheckupSummary } from "../api/checkupClient";
 import { useLocale } from "../i18n/locale";
 import {
   cancelPendingPostSettlePreload,
   preloadOverviewMode,
   useRouteChunkState,
 } from "../routeRegistry";
-import type { CheckupViewResponse } from "../types/checkup";
-import type { UsageRangeKey } from "../types/usage";
+import type { CheckupSummary } from "../types/checkup";
+import { readUsagePreferences } from "./usage/preferences";
 import type { OverviewProps } from "./ToolTrace";
-
-const USAGE_PREFS_STORAGE_KEY = "backread-usage-prefs-v1";
-
-function readInitialUsageRange(): UsageRangeKey {
-  if (typeof window === "undefined") return "7d";
-  try {
-    const raw = window.localStorage?.getItem(USAGE_PREFS_STORAGE_KEY);
-    if (!raw) return "7d";
-    const parsed = JSON.parse(raw) as { range?: UsageRangeKey };
-    return parsed?.range ?? "7d";
-  } catch (err) {
-    document.documentElement.dataset.usagePrefsFallback =
-      err instanceof Error ? err.name : "storage_unavailable";
-    return "7d";
-  }
-}
 
 function formatClock(value: string): string {
   const date = new Date(value);
@@ -47,17 +31,18 @@ export const Overview = memo(function Overview({
   mockState,
   onMatter,
   onSession,
+  onSessionContext,
   onOpenCheckup,
 }: OverviewProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const mountNavTokenRef = useRef<number>(getNavToken());
-  const [bootCheckup] = useState<CheckupViewResponse | null>(() =>
+  const [bootCheckup] = useState<CheckupSummary | null>(() =>
     !mockState && !hasUrlMockStateParam()
-      ? consumeNavHandoffSync<CheckupViewResponse>("/api/checkup", mountNavTokenRef.current)
+      ? consumeNavHandoffSync<CheckupSummary>("/api/checkup?view=summary", mountNavTokenRef.current)
       : null,
   );
-  const [checkup, setCheckup] = useState<CheckupViewResponse | null>(bootCheckup);
+  const [checkup, setCheckup] = useState<CheckupSummary | null>(bootCheckup);
   const skipInitialCheckupRef = useRef(Boolean(bootCheckup));
   const [checkupDismissed, setCheckupDismissed] = useState(false);
   const [tick, setTick] = useState(0);
@@ -117,8 +102,12 @@ export const Overview = memo(function Overview({
 
     if (typeof window !== "undefined" && !mockState) {
       const params = new URLSearchParams(window.location.search);
-      if (next === "recent") params.delete("view");
-      else params.set("view", next);
+      if (next !== "activity" && params.get("panel") === "cleared") params.delete("panel");
+      if (next !== "usage") {
+        params.delete("range");
+        params.delete("currency");
+      }
+      params.set("view", next);
       const qs = params.toString();
       const url = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
       if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
@@ -138,7 +127,7 @@ export const Overview = memo(function Overview({
       const dataPromise =
         next === "usage"
           ? (() => {
-              const initialRange = readInitialUsageRange();
+              const initialRange = readUsagePreferences().range;
               const url = `/api/usage?range=${encodeURIComponent(initialRange)}&limit=50`;
               return startNavHandoffFetch(url, navToken);
             })()
@@ -173,14 +162,14 @@ export const Overview = memo(function Overview({
     const controller = new AbortController();
     const run = async () => {
       if (tick === 0 && !mockState && !hasUrlMockStateParam()) {
-        const handed = await consumeNavHandoff<CheckupViewResponse>(
-          "/api/checkup",
+        const handed = await consumeNavHandoff<CheckupSummary>(
+          "/api/checkup?view=summary",
           controller.signal,
           mountNavTokenRef.current,
         );
         if (handed) return handed;
       }
-      return fetchCheckup(mockState, controller.signal);
+      return fetchCheckupSummary(mockState, controller.signal);
     };
     void run()
       .then((data) => {
@@ -203,12 +192,44 @@ export const Overview = memo(function Overview({
     [onSession],
   );
   const handleUsageOpenSession = useCallback(
-    (sessionId: string) => onSession(sessionId),
+    (sessionId: string, turn?: "latest") => onSession(sessionId, false, undefined, turn),
     [onSession],
   );
 
+  const checkupReminder = !usageMode && checkup?.overdue && !checkupDismissed && onOpenCheckup && (
+    <div className="br-checkup-banner" role="status" data-slot="checkup-overdue-banner">
+      <div className="br-checkup-banner-copy">
+        <Clock3 size={14} aria-hidden="true" />
+        <span>
+          {checkup.hasSnapshot
+            ? zh
+              ? `距离上次每周体检已超过 ${Math.floor(checkup.ageDays ?? 7)}\u00A0天，建议到配置页复核一次。`
+              : `Last weekly checkup was ${Math.floor(checkup.ageDays ?? 7)} days ago (over 7 days).`
+            : showActivity
+              ? (zh ? "本周尚未体检" : "No weekly checkup yet")
+              : zh
+                ? "尚未运行每周环境与 AI 治理体检，可随时在配置页生成只读快照。"
+                : "Weekly environment & AI governance checkup has not been run yet."}
+        </span>
+      </div>
+      <div className="br-checkup-banner-actions">
+        <button type="button" className="br-checkup-cta" onClick={onOpenCheckup}>
+          <span>{zh ? "打开体检" : "Open Checkup"}</span>
+          <ArrowRight size={13} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          aria-label={zh ? "本次隐藏提醒" : "Dismiss reminder"}
+          onClick={() => setCheckupDismissed(true)}
+        >
+          <span>{zh ? "忽略" : "Dismiss"}</span>
+        </button>
+      </div>
+    </div>
+  );
+
   return (
-    <div className={reading ? "br-overview br-reading" : "br-overview"}>
+    <div className={reading ? "br-overview br-reading" : showActivity ? "br-overview br-activity-view" : "br-overview"}>
       <header className="br-between br-heading">
         <h1 className={mockState ? undefined : "br-title-accessible"}>
           {zh ? "工作概览" : "Work overview"}
@@ -260,7 +281,7 @@ export const Overview = memo(function Overview({
                   : "Updates every 15 seconds while visible"
             }
           >
-            {busy
+            <span className={!busy && !activityStatus.hasAnyError ? "br-updated-time" : undefined}>{busy
               ? zh
                 ? "正在读取"
                 : "Reading"
@@ -272,40 +293,12 @@ export const Overview = memo(function Overview({
                   ? zh
                     ? "重新读取"
                     : "Refresh"
-                  : (zh ? "更新于 " : "Updated ") + formatClock(activityStatus.lastUpdatedIso)}
+                  : (zh ? "更新于 " : "Updated ") + formatClock(activityStatus.lastUpdatedIso)}</span>
             <RefreshCw size={14} />
           </button>
         )}
       </header>
-      {checkup?.overdue && !checkupDismissed && onOpenCheckup && (
-        <div className="br-checkup-banner" role="status" data-slot="checkup-overdue-banner">
-          <div className="br-checkup-banner-copy">
-            <Clock3 size={14} aria-hidden="true" />
-            <span>
-              {checkup.hasSnapshot
-                ? zh
-                  ? `距离上次每周体检已超过 ${Math.floor(checkup.ageDays ?? 7)}\u00A0天，建议到配置页复核一次。`
-                  : `Last weekly checkup was ${Math.floor(checkup.ageDays ?? 7)} days ago (over 7 days).`
-                : zh
-                  ? "尚未运行每周环境与 AI 治理体检，可随时在配置页生成只读快照。"
-                  : "Weekly environment & AI governance checkup has not been run yet."}
-            </span>
-          </div>
-          <div className="br-checkup-banner-actions">
-            <button type="button" className="br-checkup-cta" onClick={onOpenCheckup}>
-              <span>{zh ? "打开体检" : "Open Checkup"}</span>
-              <ArrowRight size={13} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label={zh ? "本次隐藏提醒" : "Dismiss reminder"}
-              onClick={() => setCheckupDismissed(true)}
-            >
-              <span>{zh ? "忽略" : "Dismiss"}</span>
-            </button>
-          </div>
-        </div>
-      )}
+      {reading && checkupReminder}
       {!ActiveSubView ? (
         subChunkError ? (
           <div role="alert" className="rw-blank">
@@ -331,8 +324,10 @@ export const Overview = memo(function Overview({
           onStatusChange={handleStatusChange}
           onMatter={onMatter}
           onSession={onSession}
+          onSessionContext={onSessionContext}
         />
       ) : null}
+      {showActivity && checkupReminder}
     </div>
   );
 });

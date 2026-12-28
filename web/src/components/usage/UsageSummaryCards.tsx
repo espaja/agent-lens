@@ -8,6 +8,7 @@ import { formatCount, formatCurrency, formatTokens } from "./format";
 
 export interface UsageSummaryCardsProps {
   summary: UsageSummaryMetrics;
+  unpriced?: boolean;
   currency: UsageCurrency;
   exchangeRates: Record<UsageCurrency, number>;
   locale: Locale;
@@ -15,6 +16,7 @@ export interface UsageSummaryCardsProps {
 
 export const UsageSummaryCards = memo(function UsageSummaryCards({
   summary,
+  unpriced,
   currency,
   exchangeRates,
   locale,
@@ -33,9 +35,11 @@ export const UsageSummaryCards = memo(function UsageSummaryCards({
           <span className="mono">{currency}</span>
         </div>
         <div className="usg-kpi-value">
-          <RollingNumber value={formatCurrency(summary.totalCostUsd, currency, exchangeRates)} />
+          {unpriced && !summary.totalCostUsd ? "—" : <RollingNumber value={formatCurrency(summary.totalCostUsd, currency, exchangeRates)} />}
         </div>
-        <div className="usg-kpi-sub">
+        {unpriced ? <div className="usg-kpi-sub">
+          {locale === "zh-CN" ? "部分请求缺少单价" : "Some rates unavailable"}
+        </div> : <div className="usg-kpi-sub">
           <span className="usg-kpi-sub-text">
             {t(
               "usage.kpi.todayCost",
@@ -50,7 +54,7 @@ export const UsageSummaryCards = memo(function UsageSummaryCards({
               locale,
             )}
           </span>
-        </div>
+        </div>}
       </article>
 
       {/* 2. Total Requests & Local Effective tok/s */}
@@ -97,10 +101,11 @@ export const UsageSummaryCards = memo(function UsageSummaryCards({
           <button
             type="button"
             className="usg-kpi-more-btn"
+            aria-label={t(showMoreTokens ? "usage.action.hideMetrics" : "usage.action.moreMetrics", undefined, locale)}
             aria-expanded={showMoreTokens}
             onClick={() => setShowMoreTokens((prev) => !prev)}
           >
-            {t(showMoreTokens ? "usage.action.hideMetrics" : "usage.action.moreMetrics", undefined, locale)}
+            <span>{t(showMoreTokens ? "usage.action.hideMetrics" : "usage.action.moreMetrics", undefined, locale)}</span>
             {showMoreTokens ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
           </button>
         </div>

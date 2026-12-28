@@ -1,5 +1,6 @@
 export const USAGE_ZH_CN: Record<string, string> = {
   "usage.mode.tab": "用量统计",
+  "usage.range.label": "时间范围",
   "usage.range.today": "今天",
   "usage.range.24h": "近 24 小时",
   "usage.range.7d": "近 7 天",
@@ -45,7 +46,7 @@ export const USAGE_ZH_CN: Record<string, string> = {
   "usage.tok.reasoning": "思考推理",
   "usage.tok.total": "总 Tokens",
 
-  "usage.pulse.quotaTitle": "实时配额窗口",
+  "usage.pulse.quotaTitle": "账户配额",
   "usage.pulse.quotaWindow": "{window} 周期",
   "usage.pulse.quotaUsed": "已用 {pct}%",
   "usage.pulse.quotaLeft": "剩余 {pct}%",
@@ -135,8 +136,8 @@ export const USAGE_ZH_CN: Record<string, string> = {
   "usage.status.empty": "当前筛选条件下暂无本地用量记录。",
   "usage.status.meta": "{events} 条调用 · {files} 个文件 · {ms}ms",
 
-  "usage.live.title": "当前在跑会话",
-  "usage.live.runningCount": "{count} 个运行中",
+  "usage.live.title": "本机会话",
+  "usage.live.runningCount": "{count} 个活跃",
   "usage.live.recentCount": "{count} 个近期活跃",
   "usage.live.none": "当前没有正在运行的本地会话。启动 Antigravity、Claude Code、Codex 或 Pi 后将自动实时显示。",
   "usage.live.statusRunning": "运行中",
@@ -145,7 +146,7 @@ export const USAGE_ZH_CN: Record<string, string> = {
   "usage.live.phaseReasoning": "思考推理中",
   "usage.live.phaseToolUse": "执行工具中",
   "usage.live.phaseResponding": "生成回复中",
-  "usage.live.phaseIdle": "待命",
+  "usage.live.phaseIdle": "活跃",
   "usage.live.ageSec": "{n}秒前",
   "usage.live.ageMin": "{n}分钟前",
   "usage.live.justNow": "刚刚",
@@ -162,9 +163,9 @@ export const USAGE_ZH_CN: Record<string, string> = {
 
   "usage.cmdk.trigger": "快速定位",
   "usage.cmdk.title": "用量快速命令面板",
-  "usage.cmdk.placeholder": "直达在跑会话、切换时间范围，或按模型 / 工作区筛选…",
+  "usage.cmdk.placeholder": "直达本机会话、切换时间范围，或按模型 / 工作区筛选…",
   "usage.cmdk.empty": "没有匹配的命令或筛选项。",
-  "usage.cmdk.groupLive": "当前在跑会话",
+  "usage.cmdk.groupLive": "本机会话",
   "usage.cmdk.groupActions": "快捷操作",
   "usage.cmdk.groupRanges": "时间范围",
   "usage.cmdk.groupAgents": "本地 Agent",

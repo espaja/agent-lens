@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/obsidian.css";
+import "./styles/architecture.css";
 import "./styles/canvas-session.css";
 import "./styles/controls.css";
 import "./styles/manage.css";
@@ -16,6 +17,8 @@ import "./styles/recent-work.css";
 import "./styles/reading-story.css";
 import "./styles/session-page.css";
 import "./styles/replay.css";
+import "./styles/ask.css";
+import "./styles/run-overview.css";
 import { App } from "./App";
 import {
   clearCommitStaging,
@@ -25,22 +28,8 @@ import {
   raceShort,
   startNavHandoffFetch,
 } from "./api/bootFetch";
-import { loadInitialRoute, resolveRoute } from "./routeRegistry";
-
-const USAGE_PREFS_KEY = "backread-usage-prefs-v1";
-
-function readBootUsageRange(): string {
-  try {
-    const raw = window.localStorage?.getItem(USAGE_PREFS_KEY);
-    if (!raw) return "7d";
-    const parsed = JSON.parse(raw) as { range?: string };
-    return parsed?.range && typeof parsed.range === "string" ? parsed.range : "7d";
-  } catch (err) {
-    document.documentElement.dataset.usagePrefsFallback =
-      err instanceof Error ? err.name : "storage_unavailable";
-    return "7d";
-  }
-}
+import { isQuestionView, loadInitialRoute, resolveRoute } from "./routeRegistry";
+import { readUsagePreferences } from "./components/usage/preferences";
 
 function kickInitialRouteFetches(
   pathname: string,
@@ -51,10 +40,11 @@ function kickInitialRouteFetches(
   const params = new URLSearchParams(search || "");
   const route = resolveRoute(pathname);
   if (route === "overview") {
+    if (isQuestionView(search)) return null;
     const view = params.get("view")?.trim().toLowerCase();
-    const checkupP = startNavHandoffFetch("/api/checkup", navToken);
+    const checkupP = startNavHandoffFetch("/api/checkup?view=summary", navToken);
     if (view === "usage") {
-      const range = readBootUsageRange();
+      const range = readUsagePreferences().range;
       const usageP = startNavHandoffFetch(
         `/api/usage?range=${encodeURIComponent(range)}&limit=50`,
         navToken,
@@ -77,7 +67,7 @@ function kickInitialRouteFetches(
         maxWaitMs: 45,
       };
     }
-    // Default Recent Work: await in-flight __BR_BOOT for up to 25 ms so warm reloads mount in 1 pass
+    // Recent Work: await in-flight __BR_BOOT for up to 25 ms so warm reloads mount in 1 pass
     const recentBoot = peekBootFetchPromise("/api/recent-work?view=reading");
     if (recentBoot) {
       return { promise: Promise.all([recentBoot, checkupP]), maxWaitMs: 25 };
@@ -110,7 +100,7 @@ function kickInitialRouteFetches(
     const critical: Promise<unknown>[] = [
       startNavHandoffFetch("/api/observer/status", navToken),
       startNavHandoffFetch("/api/bridge/capabilities", navToken),
-      startNavHandoffFetch("/api/checkup", navToken),
+      startNavHandoffFetch("/api/checkup?view=summary", navToken),
     ];
     if (invBoot) critical.push(invBoot);
     return {

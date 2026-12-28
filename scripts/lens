@@ -37,6 +37,15 @@ if [ -z "${LENS_PYTHON:-}" ] && [ -x /opt/homebrew/bin/python3 ]; then
 fi
 
 case "${1:-}" in
+  workflow)
+    # Workflow runs from many checkouts. Load Backread from this installation only.
+    exec "${LENS_PYTHON:-python3}" -I -S -B -c '
+import os, sys
+sys.path.insert(0, os.path.realpath(sys.argv.pop(1)))
+from lens_data.cli import cli_main
+raise SystemExit(cli_main())
+' "$ROOT_DIR" "$@"
+    ;;
   goal|intake|checkup|recent|replay|write-card|sync-sessions|usage)
     case "$1" in
       goal) module=lens_data.goals.cli ;;
@@ -62,7 +71,7 @@ case "${1:-}" in
     shift
     exec bash "${ROOT_DIR}/scripts/release_host.sh" "$@"
     ;;
-  ""|--host|--port|--repo|--home|--code-root|--mock-only|--static-dir|--agent-lens-home)
+  ""|--no-menubar|--host|--port|--repo|--home|--code-root|--mock-only|--static-dir|--agent-lens-home)
     set -- serve "$@"
     ;;
 esac

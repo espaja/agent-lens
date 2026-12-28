@@ -34,18 +34,13 @@ export const UsageQuotaStrip = memo(function UsageQuotaStrip({
             <Gauge size={14} aria-hidden="true" />
             {t("usage.pulse.quotaTitle", undefined, locale)}
           </span>
-          {quotas.length > 0 && (
-            <span className={`usg-badge${quotas[0].stale ? " is-warn" : " is-live"}`}>
-              {t(quotas[0].stale ? "usage.pulse.quotaStale" : "usage.pulse.quotaLive", undefined, locale)}
-            </span>
-          )}
         </div>
         {quotas.length === 0 ? (
           <p className="usg-panel-sub">{t("usage.pulse.quotaEmpty", undefined, locale)}</p>
         ) : (
           quotas.map((q) => {
             const fillTone =
-              q.usedPercent >= 85 ? " is-danger" : q.usedPercent >= 65 ? " is-warn" : "";
+              q.stale ? " is-mono" : q.usedPercent >= 85 ? " is-danger" : q.usedPercent >= 65 ? " is-warn" : "";
             return (
               <div key={q.id} className="usg-subcard-list">
                 <div className="usg-pulse-metrics">
@@ -61,17 +56,22 @@ export const UsageQuotaStrip = memo(function UsageQuotaStrip({
                 <div
                   className="usg-meter-track"
                   role="progressbar"
-                  aria-valuenow={Math.round(q.usedPercent)}
+                  aria-valuenow={Math.round(q.remainingPercent)}
+                  aria-valuetext={t("usage.pulse.quotaLeft", { pct: q.remainingPercent.toFixed(0) }, locale)}
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-label={`${q.agentLabel} ${q.windowLabel}`}
                 >
-                  <div className={`usg-meter-fill${fillTone}`} style={{ width: `${Math.min(100, Math.max(0, q.usedPercent))}%` }} />
+                  <div className={`usg-meter-fill${fillTone}`} style={{ width: `${Math.min(100, Math.max(0, q.remainingPercent))}%` }} />
                 </div>
                 <div className="usg-pulse-metrics">
-                  <span>
-                    {t("usage.pulse.resetsIn", { time: formatCountdown(q.resetsInSeconds, locale) }, locale)}
-                  </span>
+                  {q.stale ? (
+                    <span className="usg-badge is-warn">{t("usage.pulse.quotaStale", undefined, locale)}</span>
+                  ) : (
+                    <span>{q.resetsInSeconds != null && q.resetsInSeconds > 0
+                      ? t("usage.pulse.resetsIn", { time: formatCountdown(q.resetsInSeconds, locale) }, locale)
+                      : t("usage.pulse.quotaLive", undefined, locale)}</span>
+                  )}
                   <span className="mono">{formatLocalTimeShort(q.observedAtIso)}</span>
                 </div>
               </div>

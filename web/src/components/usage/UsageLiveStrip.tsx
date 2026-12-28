@@ -56,7 +56,7 @@ export const UsageLiveStrip = memo(function UsageLiveStrip({
         </div>
 
         <div className="usg-toolbar-group">
-          {liveSummary?.liveEffectiveTps != null && (
+          {runningCount > 0 && liveSummary?.liveEffectiveTps != null && (
             <FloatingTip content={t("usage.tps.tip", undefined, locale)}>
               <span className="usg-tps-pill" tabIndex={0}>
                 <Gauge size={12} aria-hidden="true" />

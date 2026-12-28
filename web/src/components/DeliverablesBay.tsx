@@ -1,7 +1,10 @@
+import type { ReactNode } from "react";
 import { t, useLocale } from "../i18n/locale";
 import type { DeliverableWafer, ModifiedFileItem } from "../types/lens";
 
 export interface DeliverablesBayProps {
+  turnIds?: Set<number>;
+  onTurn?: (index: number) => void;
   deliverables?: DeliverableWafer[];
   filesModified?: ModifiedFileItem[];
   onInspectFile: (relPath: string, fullPath?: string) => void;
@@ -19,7 +22,28 @@ interface FileRowItem {
   isArtifact: boolean;
 }
 
+export function FileWithTurns({ path, indices, turnIds, onTurn, children }: {
+  path: string; indices?: number[]; turnIds?: Set<number>; onTurn?: (index:number) => void; children: ReactNode;
+}) {
+  const zh = useLocale() === "zh-CN";
+  const available = indices?.filter(n => turnIds?.has(n)) ?? [];
+  if (!available.length || !onTurn) return children;
+  const label = (zh ? "查看涉及此文件的轮次 " : "Show turns involving ") + path;
+  return <div className="sw-file-turns">
+    {children}
+    {available.length === 1 ?
+      <button type="button" className="mt-btn" aria-label={label+" #"+available[0]} onClick={() => onTurn(available[0])}>
+        #{available[0]}
+      </button> :
+      <select value="" aria-label={label} onChange={e => onTurn(Number(e.target.value))}>
+        <option value="" disabled>{zh ? available.length+" 轮" : available.length+" turns"}</option>
+        {available.map(n => <option key={n} value={n}>#{n}</option>)}
+      </select>}
+  </div>;
+}
+
 export function DeliverablesBay({
+  turnIds, onTurn,
   deliverables = [],
   filesModified = [],
   onInspectFile,
@@ -63,9 +87,10 @@ export function DeliverablesBay({
     );
   }
 
+  const turnsByPath = new Map(filesModified.map(f => [f.fullPath || f.relPath, f.turnIndices]));
   const renderRow = (row: FileRowItem) => (
+    <FileWithTurns key={row.key} path={row.relPath} indices={turnsByPath.get(row.key)} turnIds={turnIds} onTurn={onTurn}>
     <button
-      key={row.key}
       type="button"
       className="dlv-row"
       onClick={() => onInspectFile(row.relPath, row.fullPath)}
@@ -85,6 +110,7 @@ export function DeliverablesBay({
         <span>×{row.editCount}</span>
       </span>
     </button>
+    </FileWithTurns>
   );
 
   return (

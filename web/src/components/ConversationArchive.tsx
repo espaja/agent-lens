@@ -1,15 +1,23 @@
 import "../i18n/registerSessions";
 import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
 import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
+import { fetchInterventionTurn, fetchMenuAttention } from "../api/attentionClient";
+import type { ClearedRequest, Intervention } from "../types/attention";
+import type { OverviewProps } from "./ToolTrace";
+import { ClearedTurnNotice } from "./RecentClearances";
+import { requestStatus } from "../utils/attention";
+import { useRequestIgnore } from "./RequestIgnore";
 import { ApiError, createJsonHttpClient } from "../api/client";
 import { appendMatterTrace, bufferUnassignedTrace, fetchMatters, seedMatter } from "../api/mattersClient";
 import { loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
 import type { MatterProfileItem } from "../types/matters";
 import { localized, matterError } from "../utils/matterCopy";
 import { formatMonthDayTime23, formatMonthDayYear } from "../utils/timeLabels";
+import { hasOriginal } from "../utils/originalTurn";
+import { SessionRunSummary } from "./SessionRunSummary";
 import type { SessionsWorkspaceProps } from "./SessionsWorkspace";
 
 registerDictionary(
@@ -53,11 +61,15 @@ type Message = {
 };
 type Link = Pick<MatterProfileItem, "code" | "displayTitle" | "copy"> & { turn: number | null };
 type Thread = {
+  ready?: boolean;
+  turnUnavailable?: boolean;
+  savedClearance?: ClearedRequest;
   item: Chat;
   messages: Message[];
   first: number;
   links: Link[];
   anchor?: number;
+  intervention?: Intervention | ClearedRequest;
   malformed?: number;
   context?: { item: string; title: Record<Locale, string>; change: Record<Locale, string> }[];
 };
@@ -96,6 +108,106 @@ function titleOf(chat: Chat, locale: Locale) {
   return text && !text.startsWith("This session is being continued")
     ? text
     : t("sessions.archive.untitled", undefined, locale);
+}
+
+type NoticeStatus = Intervention["status"] | "gone" | "unavailable";
+
+function RequestNotice({ request, app, onTurnLost }: {
+  request: Intervention; app: string; onTurnLost: () => void;
+}) {
+  const zh = useLocale() === "zh-CN";
+  const [status, setStatus] = useState<NoticeStatus>(() => requestStatus(request));
+  const [revision, setRevision] = useState(0);
+  const ignore = useRequestIgnore((ignored) => {
+    if (ignored) setStatus("gone");
+    setRevision((n) => n + 1);
+  });
+  useEffect(() => {
+    // Aging changes urgency only. Keep checking the exact request without moving the reader.
+    const controller = new AbortController();
+    let timer: number;
+    let pending = false;
+    let misses = 0;
+    const updateAge = () => {
+      if (Date.now() >= request.expiresAt * 1000) {
+        setStatus((previous) => previous === "waiting" || previous === "unverified" ? requestStatus(request) : previous);
+      }
+    };
+    const remaining = Math.ceil(request.expiresAt * 1000 - Date.now());
+    const deadline = remaining > 0 ? window.setTimeout(updateAge, remaining) : undefined;
+    const verify = async () => {
+      if (controller.signal.aborted || document.hidden) return;
+      updateAge();
+      if (pending) return;
+      window.clearTimeout(timer);
+      pending = true;
+      try {
+        const menu = await fetchMenuAttention(controller.signal);
+        if (controller.signal.aborted) return;
+        if (!menu.ok) {
+          setStatus("unavailable");
+          return;
+        }
+        const match = menu.requests.find((row) =>
+          row.id === request.id && row.sessionId === request.sessionId && row.turn === request.turn);
+        if (match?.turnUnavailable) {
+          onTurnLost();
+          return;
+        }
+        setStatus(match ? requestStatus(match) : "gone");
+        // Stop periodic checks for absent requests, but recheck when returning
+        // to the tab after a later restore in Attention.
+        misses = match ? 0 : misses + 1;
+      } catch {
+        if (!controller.signal.aborted) setStatus("unavailable");
+      } finally {
+        pending = false;
+        if (!controller.signal.aborted && misses < 2) timer = window.setTimeout(verify, 15000);
+      }
+    };
+    if (revision) void verify();
+    else timer = window.setTimeout(verify, 15000);
+    document.addEventListener("visibilitychange", verify);
+    window.addEventListener("pageshow", verify);
+    return () => {
+      controller.abort();
+      window.clearTimeout(deadline);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", verify);
+      window.removeEventListener("pageshow", verify);
+    };
+  }, [request, revision, onTurnLost]);
+
+  const label = request.kind === "permission" ? (zh ? "权限请求" : "Permission request")
+    : request.kind === "input" ? (zh ? "输入请求" : "Input request")
+    : (zh ? "日志中的提问" : "Logged question");
+  const note = status === "gone"
+    ? (zh ? "这条请求已不在列表中。下方保留当时的对话。" :
+      "This request is no longer listed. The original conversation is shown below.")
+    : status === "unavailable"
+      ? (zh ? "暂时无法核实请求状态，请在 " + app + " 中确认。" :
+        "Status is temporarily unavailable. Check " + app + " for updates.")
+      : request.kind === "question"
+        ? (zh ? "请在 " + app + " 中确认是否还需要回答。" : "Check " + app + " to see if a reply is still needed.")
+        : status === "unverified" && request.recovered
+          ? t("attention.health.recovered", undefined, zh ? "zh-CN" : "en")
+        : status === "unverified"
+          ? (zh ? "暂时无法确认这次请求是否结束。请在 " + app + " 中核对。" :
+            "It’s unclear whether this request ended. Check " + app + " to confirm.")
+          : (zh ? "请回到 " + app + " 查看当前状态并处理。Backread 只展示原文。" :
+            "Check the current prompt and respond in " + app + ". Backread is read-only.");
+  return (
+    <div className="chat-request" role="status" data-status={status}>
+      <strong>
+        {status === "unverified" && (zh ? "待核实 · " : "Needs verification · ")}
+        {label}{request.tool && " · " + request.tool}
+      </strong>
+      {request.description && <span>{request.description}</span>}
+      {!ignore.feedback && <span>{note}</span>}
+      {ignore.feedback}
+      {status === "unverified" && request.kind !== "question" && ignore.ignoreButton(request)}
+    </div>
+  );
 }
 
 function MessageText({ message, search }: { message: Message; search: string }) {
@@ -194,12 +306,15 @@ function LinkTurn({
     const rawRef = `session://${id}#turn=${turn}`;
     const occurredAt = Math.floor(Date.parse(stamp) / 1000) || undefined;
     try {
-      if (code === "new") {
+      if (code === "new" || code === "learn") {
         await seedMatter({
           seedText: text.trim(),
           resumePoint: rawRef,
           localOnly: true,
-          nextAction: action.trim(),
+          ...(code === "learn" ? {
+            learning: true, category: locale === "zh-CN" ? "学习" : "Learning",
+            statusGate: "proposed" as const, playbookId: "builtin:jit-drill",
+          } : { nextAction: action.trim() }),
         });
       } else {
         const payload = {
@@ -230,6 +345,7 @@ function LinkTurn({
       >
         <option value="">{t("sessions.archive.pick")}</option>
         <option value="new">{t("sessions.archive.new")}</option>
+        <option value="learn">{locale === "zh-CN" ? "留作待学" : "Save for practice"}</option>
         <option value="inbox">{t("matters.filter.unassigned")}</option>
         {choices.map((m) => (
           <option key={m.code} value={m.code}>
@@ -242,7 +358,8 @@ function LinkTurn({
         value={text}
         required
         onChange={(e) => setText(e.target.value)}
-        placeholder={t(code === "new" ? "sessions.archive.subject" : "sessions.archive.note")}
+        placeholder={code==="learn" ? locale==="zh-CN" ? "想独立弄懂哪个问题？" : "What do you want to understand?"
+          : t(code === "new" ? "sessions.archive.subject" : "sessions.archive.note")}
       />
       {code === "new" && (
         <input
@@ -269,9 +386,13 @@ function LinkTurn({
 export const ConversationArchive = memo(function ConversationArchive(
   props: SessionsWorkspaceProps & {
     diagnose?: boolean;
+    latestTurn?: boolean;
+    attentionId?: string | null;
+    clearingId?: string | null;
+    onRecovered: OverviewProps["onSession"];
     reading?: { ref: string; revision: string };
     onBackToReading: () => void;
-    onChooseTurn: (id: string, turn: number) => void;
+    onChooseTurn: (id: string, turn?: number) => void;
   },
 ) {
   const locale = useLocale();
@@ -300,10 +421,15 @@ export const ConversationArchive = memo(function ConversationArchive(
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState("");
   const [unsupported, setUnsupported] = useState(false);
-  const [missing, setMissing] = useState(false);
+  const [missing, setMissing] = useState<boolean | "turn" | "unavailable" | ClearedRequest>(false);
+  const onTurnLost = useCallback((receipt?: ClearedRequest) => {
+    setThread(null);
+    setMissing(receipt ?? "turn");
+  }, []);
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const legacy = Boolean(unsupported || props.mockState);
+  const legacy = !props.attentionId && Boolean(unsupported || props.mockState);
+  const directInspector = Boolean(diagnostics && props.diagnose && !props.reading && !props.attentionId);
   const needsWorkspace = legacy || diagnostics;
   const {
     Component: LazySessionsWorkspace,
@@ -323,8 +449,36 @@ export const ConversationArchive = memo(function ConversationArchive(
   const citation = props.reading;
   const focusTitle = useRef<HTMLHeadingElement>(null);
   const lastSelection = useRef("");
+  const verifiedJump = useRef<Thread | null>(null);
+  const focusJump = useRef<Thread | null>(null);
+  const [textOnly, setTextOnly] = useState("");
+  const [transcript, setTranscript] = useState<{ id: string; open: boolean; target?: number }>();
+  const directed = Boolean(citation || props.turnFilter || props.latestTurn || props.attentionId || search);
+  const shortTextOnly =
+    thread?.item.id === textOnly &&
+    thread.item.turns === 1 &&
+    thread.messages.reduce((n, m) => n + m.body.length, 0) <= 360;
+  const showTranscript =
+    transcript?.id === selected ? transcript.open : directed || shortTextOnly || !!thread?.item.summaries;
+  const jump = transcript?.id === selected ? transcript.target : undefined;
   useEffect(() => {
-    if (thread && selected) focusTitle.current?.focus({ preventScroll: true });
+    if (!showTranscript || !jump) return;
+    const el = reader.current?.querySelector<HTMLElement>(`[data-turn-index="${jump}"]`);
+    if (el) {
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: "start" });
+    }
+  }, [showTranscript, jump, transcript, selected, thread]);
+  function showOriginal(index: number) {
+    if (!selected || !thread?.messages.some((m) => m.turn === index)) return false;
+    setTranscript({ id: selected, open: true, target: index });
+    return true;
+  }
+  useEffect(() => {
+    if (thread && thread === focusJump.current && selected === thread.item.id) {
+      focusJump.current = null;
+      showOriginal(thread.first);
+    } else if (thread && selected) focusTitle.current?.focus({ preventScroll: true });
     if (!selected && lastSelection.current) {
       const row = list.current?.querySelector<HTMLButtonElement>(
         '[data-chat="' + CSS.escape(lastSelection.current) + '"]',
@@ -335,6 +489,7 @@ export const ConversationArchive = memo(function ConversationArchive(
     if (selected) lastSelection.current = selected;
   }, [selected, thread]);
   useEffect(() => {
+    setTranscript(undefined);
     setSelected(props.sessionFilter ?? "");
     setTurn(props.turnFilter ?? 1);
   }, [props.sessionFilter, props.turnFilter]);
@@ -344,6 +499,11 @@ export const ConversationArchive = memo(function ConversationArchive(
   }, [query]);
   useLayoutEffect(() => {
     if (legacy || citation) return;
+    // A direct inspector link does not need the search index or a page of messages.
+    if (directInspector) {
+      notifyRouteSettled();
+      return;
+    }
     if (skipInitialListRef.current && !search && !app && !system && offset === 0 && refresh === 0) {
       skipInitialListRef.current = false;
       notifyRouteSettled();
@@ -385,28 +545,66 @@ export const ConversationArchive = memo(function ConversationArchive(
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [search, app, offset, system, refresh, legacy, Boolean(citation)]);
+  }, [search, app, offset, system, refresh, legacy, directInspector, Boolean(citation)]);
 
-  const start = hit?.hit || turn;
+  const attentionId = selected && selected === props.sessionFilter ? props.attentionId : null;
+  const clearingId = attentionId ? props.clearingId : null;
+  const latest = !attentionId && props.latestTurn && !citation && Boolean(selected) && selected === props.sessionFilter;
+  const requestedTurn = hit?.hit || (latest ? "latest" : turn);
+  const start = requestedTurn === "latest" ? (thread?.first ?? 1) : requestedTurn;
   useEffect(() => {
+    if (directInspector) return;
+    const page = verifiedJump.current;
+    if (page && !legacy && !citation && !attentionId && page.item.id === current && props.turnFilter === page.first) {
+      // The router updates the requested turn one render after the URL.
+      if (requestedTurn !== page.first) return;
+      verifiedJump.current = null;
+      focusJump.current = page;
+      setLinkTurn(null);
+      setMissing(false);
+      setThread(page);
+      if (reader.current) reader.current.dataset.page = current + ":" + requestedTurn;
+      return;
+    }
+    verifiedJump.current = null;
     setThread((previous) =>
-      previous && previous.item.id === current && previous.first === start ? previous : null,
+      previous && !attentionId && !previous.intervention && previous.item.id === current &&
+        (requestedTurn === "latest" || previous.first === requestedTurn)
+        ? previous
+        : null,
     );
     setMissing(false);
     setLinkTurn(null);
     if (!current || legacy) return;
     const controller = new AbortController();
-    const params = new URLSearchParams({ id: current, turn: String(start) });
+    const params = new URLSearchParams({ id: current, turn: String(requestedTurn) });
     if (citation) {
       params.set("ref", citation.ref);
       params.set("revision", citation.revision);
     }
     const readEndpoint = citation ? "/api/recent-work/session" : endpoint;
-    service
-      .get<Thread>(readEndpoint + "?" + params, controller.signal, { cache: false })
+    if (attentionId) {
+      params.set("attention", attentionId);
+      if (clearingId) params.set("clearing", clearingId);
+      params.set("turn", String(props.turnFilter ?? 0));
+    }
+    const request = attentionId
+      ? fetchInterventionTurn<Thread>(params, controller.signal)
+      : service.get<Thread>(readEndpoint + "?" + params, controller.signal, { cache: false });
+    request
       .then((r) => {
         if (controller.signal.aborted) return;
-        if (!r.item) setMissing(true);
+        const returnedClearing = r.intervention && "clearing" in r.intervention ? r.intervention.clearing.id : null;
+        const receipt = r.savedClearance;
+        if (attentionId && (r.turnUnavailable || r.intervention?.turnUnavailable)) {
+          onTurnLost(clearingId && receipt?.turnUnavailable && receipt.id === attentionId &&
+            receipt.sessionId === current && receipt.turn === props.turnFilter && receipt.clearing?.id === clearingId
+            ? receipt : undefined);
+        }
+        else if (attentionId && r.ready === false && !r.item) setMissing("unavailable");
+        else if (!r.item || (attentionId && (r.intervention?.id !== attentionId || returnedClearing !== (clearingId ?? null) ||
+            r.item.id !== current || r.intervention.sessionId !== current ||
+            r.intervention.turn !== props.turnFilter || r.anchor !== props.turnFilter || r.first !== props.turnFilter))) setMissing(true);
         else {
           if (props.sessionFilter === current && Boolean(r.item.system) !== system) {
             setSystem(Boolean(r.item.system));
@@ -414,17 +612,17 @@ export const ConversationArchive = memo(function ConversationArchive(
             setApp("");
           }
           setThread(r);
-          if (reader.current && reader.current.dataset.page !== current + ":" + start) {
-            reader.current.dataset.page = current + ":" + start;
+          if (reader.current && reader.current.dataset.page !== current + ":" + requestedTurn) {
+            reader.current.dataset.page = current + ":" + requestedTurn;
             reader.current.scrollTop = 0;
           }
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setMissing(true);
+        if (!controller.signal.aborted) setMissing(attentionId ? "unavailable" : true);
       });
     return () => controller.abort();
-  }, [current, start, refresh, reloadThread, legacy, citation?.ref, citation?.revision]);
+  }, [current, requestedTurn, attentionId, clearingId, props.turnFilter, refresh, reloadThread, legacy, directInspector, citation?.ref, citation?.revision, onTurnLost]);
   const related = useMemo(() => {
     const byCode = new Map<string, Link>();
     for (const link of thread?.links ?? []) {
@@ -454,6 +652,9 @@ export const ConversationArchive = memo(function ConversationArchive(
     return Array.from(grouped);
   }, [thread]);
 
+  // A request for a verified original only opens that turn. The full
+  // conversation remains available without navigating away from the run.
+  const visibleTurns = jump ? turns.filter(([index]) => index === jump) : turns;
   const match =
     hit && thread?.item.id === hit.id
       ? thread.messages.find((m) => m.turn === hit.hit && m.body.toLowerCase().includes(search.toLowerCase()))
@@ -478,13 +679,15 @@ export const ConversationArchive = memo(function ConversationArchive(
   }
   function resetSelection(resetPage = true) {
     if (resetPage) setOffset(0);
+    setTranscript(undefined);
     setSelected("");
     setTurn(1);
     if (props.sessionFilter) props.onClearFilter?.();
   }
-  function open(id: string, index: number) {
+  function open(id: string, index?: number) {
+    setTranscript(undefined);
     setSelected(id);
-    setTurn(index);
+    setTurn(index ?? 1);
     props.onChooseTurn(id, index);
     setNotice("");
   }
@@ -509,44 +712,53 @@ export const ConversationArchive = memo(function ConversationArchive(
     }
     return <LazySessionsWorkspace {...props} />;
   }
-  if (diagnostics) {
-    return (
-      <div className="chat-diagnostics">
-        <button
-          className="mt-btn mt-btn-quiet"
-          onClick={() => {
+  const diagnosticView = diagnostics ? (
+    <div className="chat-diagnostics">
+      <button
+        className="mt-btn mt-btn-quiet"
+        onClick={() => {
+          setDiagnostics(false);
+          if (props.diagnose && selected) props.onChooseTurn(selected, props.turnFilter ?? undefined);
+        }}
+      >
+        <ChevronLeft size={16} />
+        {selected ? (zh ? "返回会话" : "Back to session") : t("sessions.archive.back")}
+      </button>
+      {LazySessionsWorkspace ? (
+        <LazySessionsWorkspace
+          {...props}
+          onReadConversation={(id: string, n: number) => {
             setDiagnostics(false);
-            if (props.diagnose && selected) props.onChooseTurn(selected, 1);
+            open(id, n);
           }}
-        >
-          <ChevronLeft size={16} />
-          {t("sessions.archive.back")}
-        </button>
-        {LazySessionsWorkspace ? (
-          <LazySessionsWorkspace {...props} sessionFilter={selected || null} turnFilter={props.turnFilter} />
-        ) : workspaceChunkError ? (
-          <div className="state-panel" role="alert">
-            <p>
-              {locale === "zh-CN"
-                ? "诊断视图加载失败，请重试。"
-                : "Could not load diagnostics. Please retry."}
-            </p>
-            <button type="button" className="mt-btn" onClick={retryWorkspaceChunk}>
-              {t("common.action.retry", undefined, locale)}
-            </button>
-          </div>
-        ) : (
-          <div className="state-panel" role="status">
-            {t("common.status.loading")}
-          </div>
-        )}
-      </div>
-    );
-  }
+          exactSession={Boolean(selected)}
+          sessionFilter={selected || null}
+          turnFilter={props.diagnose ? props.turnFilter : undefined}
+        />
+      ) : workspaceChunkError ? (
+        <div className="state-panel" role="alert">
+          <p>
+            {locale === "zh-CN" ? "诊断视图加载失败，请重试。" : "Could not load diagnostics. Please retry."}
+          </p>
+          <button type="button" className="mt-btn" onClick={retryWorkspaceChunk}>
+            {t("common.action.retry", undefined, locale)}
+          </button>
+        </div>
+      ) : (
+        <div className="state-panel" role="status">
+          {t("common.status.loading")}
+        </div>
+      )}
+    </div>
+  ) : null;
+  if (diagnostics && (!selected || props.diagnose)) return diagnosticView;
   return (
+    <>
+    {diagnosticView}
     <section
+      hidden={diagnostics}
       className="mt-shell chat-shell chat-page"
-      data-slot="sessions-workspace"
+      data-slot={diagnostics ? undefined : "sessions-workspace"}
       data-mobile-detail={Boolean(selected)}
     >
       <aside className="mt-rail" data-slot="session-board" aria-label={t("sessions.archive.title")}>
@@ -649,7 +861,7 @@ export const ConversationArchive = memo(function ConversationArchive(
                   preloadConversationText();
                   if (search && row.hit) setFocusedHit(row.id);
                 }}
-                onClick={() => open(row.id, row.hit || 1)}
+                onClick={() => open(row.id, search && row.hit ? row.hit : undefined)}
               >
                 <span className="mt-dot-row-body">
                   <span className="mt-dot-row-title">{titleOf(row, locale)}</span>
@@ -730,6 +942,24 @@ export const ConversationArchive = memo(function ConversationArchive(
                 {zh ? "返回近期工作" : "Back to recent work"}
               </button>
             </div>
+          ) : typeof missing === "object" && attentionId ? (
+            <div className="mt-detail-canvas">
+              <ClearedTurnNotice key={missing.clearing.id} row={missing} onRecovered={props.onRecovered}
+                onTurnLost={onTurnLost} recheck={() => setReloadThread((n) => n + 1)} />
+            </div>
+          ) : missing && attentionId ? (
+            <div className="mt-calm-empty" role="status">
+              <p>{missing === "turn" ? t("attention.cleared.missing", { n: props.turnFilter ?? 0 }, locale)
+                : missing === "unavailable" ? (zh ? "暂时无法核对这条请求，请重试。" : "Couldn’t check this request. Try again.")
+                : clearingId ? t("attention.cleared.changed", undefined, locale) : zh ? "请求已不在列表中，或暂时无法核实原轮次。" :
+                "The request is no longer listed or its original turn could not be verified."}</p>
+              <button className="mt-btn" onClick={() => setReloadThread((n) => n + 1)}>
+                {zh ? "重新核对" : "Check again"}
+              </button>
+              <a className="mt-btn" href={"/?view=activity&" + (clearingId ? "panel=cleared&" : "") + "lang=" + locale}>
+                {clearingId ? t("attention.cleared.back", undefined, locale) : zh ? "查看活动记录" : "View activity"}
+              </a>
+            </div>
           ) : missing ? (
             <div className="mt-calm-empty">
               <p>{t("sessions.archive.lost")}</p>
@@ -751,6 +981,48 @@ export const ConversationArchive = memo(function ConversationArchive(
               <h1 tabIndex={-1} ref={focusTitle} className="mt-hero-title">
                 {(citation ? undefined : focusedTitle) || titleOf(thread.item, locale)}
               </h1>
+              {selected === thread.item.id &&
+                !thread.item.summaries &&
+                !citation &&
+                !thread.intervention &&
+                (!directed || !showTranscript) && (
+                  <SessionRunSummary
+                    key={selected}
+                    id={selected}
+                    updated={thread.item.updated}
+                    onTextOnly={setTextOnly}
+                    onLocate={async (target, signal) => {
+                      const index = target.turnIndex;
+                      if (index < 1 || index > thread.item.turns || attentionId || clearingId || citation)
+                        return false;
+                      if (index >= thread.first && index < thread.first + 20)
+                        return hasOriginal(thread, target) && showOriginal(index);
+                      const params = new URLSearchParams({ id: selected, turn: String(index) });
+                      const page = await service.get<Thread>(endpoint + "?" + params, signal, {
+                        cache: false,
+                      });
+                      if (
+                        signal.aborted ||
+                        page.item?.id !== selected ||
+                        page.first !== index ||
+                        page.intervention ||
+                        page.item.summaries ||
+                        !hasOriginal(page, target)
+                      )
+                        return false;
+                      verifiedJump.current = page;
+                      props.onChooseTurn(selected, index);
+                      return true;
+                    }}
+                  />
+                )}
+              {thread.intervention && ("clearing" in thread.intervention ? (
+                <ClearedTurnNotice key={thread.intervention.clearing.id} row={thread.intervention}
+                  onRecovered={props.onRecovered} onTurnLost={onTurnLost} />
+              ) : (
+                <RequestNotice key={thread.intervention.id} request={thread.intervention}
+                  app={thread.item.app} onTurnLost={onTurnLost} />
+              ))}
               {thread.context && (
                 <div className="chat-origin">
                   <span>{thread.context.map((c) => c.title[locale]).join(" · ")}</span>
@@ -810,76 +1082,123 @@ export const ConversationArchive = memo(function ConversationArchive(
               ) : (
                 start > thread.item.turns && <p role="status">{t("matters.drawer.noTurn")}</p>
               )}
-              {thread.first > 1 && (
+              {thread.item.turns > 0 && !thread.intervention && !citation && !thread.item.summaries && (
                 <button
-                  className="mt-btn"
-                  onClick={() => open(thread.item.id, Math.max(1, thread.first - 20))}
+                  type="button"
+                  className="chat-transcript-toggle"
+                  data-action="toggle-transcript"
+                  aria-expanded={!!showTranscript}
+                  onClick={() => setTranscript({ id: selected, open: !showTranscript })}
                 >
-                  <ChevronLeft size={16} />
-                  {t("sessions.archive.previous")}
+                  {showTranscript
+                    ? zh
+                      ? "收起对话"
+                      : "Hide conversation"
+                    : zh
+                      ? "查看对话"
+                      : "View conversation"}
+                  <span>{countOf(thread.item)}</span>
+                  <ChevronRight size={15} aria-hidden="true" />
                 </button>
               )}
-              {turns.map(([index, messages]) => (
-                <article
-                  key={thread.item.id + ":" + index}
-                  className="chat-turn"
-                  data-turn-index={index}
-                  data-cited={index === thread.anchor || undefined}
-                >
-                  <div className="mt-section-head">
-                    <span>
-                      {index === thread.anchor && (
-                        <b className="chat-cited">{zh ? "引用原文" : "Cited turn"}</b>
-                      )}
-                      {t(
-                        thread.item.summaries ? "sessions.archive.summaryNumber" : "sessions.wake.turnLabel",
-                        { turn: index },
-                      )}
-                    </span>
-                    {Number.isFinite(Date.parse(messages[0].stamp)) && (
-                      <time dateTime={messages[0].stamp} className="chat-turn-time">
-                        {formatTurnTime(Date.parse(messages[0].stamp), locale)}
-                      </time>
-                    )}
+              {showTranscript && (
+                <>
+                  {thread.first > 1 && (
                     <button
-                      className="mt-btn mt-btn-quiet"
-                      aria-expanded={index === linkTurn}
-                      onClick={() => setLinkTurn(index === linkTurn ? null : index)}
+                      className="mt-btn"
+                      onClick={() => open(thread.item.id, Math.max(1, thread.first - 20))}
                     >
-                      <Link2 size={14} />
-                      {t("sessions.archive.attach")}
+                      <ChevronLeft size={16} />
+                      {t("sessions.archive.previous")}
                     </button>
-                  </div>
-                  {index === linkTurn && (
-                    <LinkTurn
-                      id={thread.item.id}
-                      turn={index}
-                      stamp={messages[0].stamp}
-                      onClose={() => setLinkTurn(null)}
-                      onSave={() => {
-                        setNotice(t("matters.notice.saved"));
-                        setLinkTurn(null);
-                        setReloadThread((v) => v + 1);
-                      }}
-                    />
                   )}
-                  {thread.item.system && !search ? (
-                    <details className="mt-original" open={Boolean(selected && index === start) || undefined}>
-                      <summary>{t("sessions.archive.original")}</summary>
-                      {messages.map((msg, i) => (
-                        <MessageText key={i} message={msg} search={search} />
-                      ))}
-                    </details>
-                  ) : (
-                    messages.map((msg, i) => <MessageText key={i} message={msg} search={search} />)
+                  {jump && turns.length > 1 && (
+                    <button
+                      type="button"
+                      className="mt-btn mt-btn-quiet"
+                      data-action="more-context"
+                      onClick={() => setTranscript({ id: selected, open: true })}
+                    >
+                      {zh ? "展开本页其他轮次" : "Show other turns on this page"}
+                    </button>
                   )}
-                </article>
-              ))}
-              {thread.first + 20 <= thread.item.turns && (
-                <button className="mt-btn" onClick={() => open(thread.item.id, thread.first + 20)}>
-                  {t("sessions.archive.next")}
-                  <ChevronRight size={16} />
-                </button>
+                  {visibleTurns.map(([index, messages]) => (
+                    <article
+                      key={thread.item.id + ":" + index}
+                      className="chat-turn"
+                      tabIndex={-1}
+                      data-turn-index={index}
+                      data-cited={index === thread.anchor || undefined}
+                    >
+                      <div className="mt-section-head">
+                        <span>
+                          {index === thread.anchor && (
+                            <b className="chat-cited">
+                              {thread.intervention
+                                ? zh
+                                  ? "请求所在轮次"
+                                  : "Requested turn"
+                                : zh
+                                  ? "引用原文"
+                                  : "Cited turn"}
+                            </b>
+                          )}
+                          {t(
+                            thread.item.summaries
+                              ? "sessions.archive.summaryNumber"
+                              : "sessions.wake.turnLabel",
+                            { turn: index },
+                          )}
+                        </span>
+                        {Number.isFinite(Date.parse(messages[0].stamp)) && (
+                          <time dateTime={messages[0].stamp} className="chat-turn-time">
+                            {formatTurnTime(Date.parse(messages[0].stamp), locale)}
+                          </time>
+                        )}
+                        <button
+                          className="mt-btn mt-btn-quiet"
+                          aria-expanded={index === linkTurn}
+                          onClick={() => setLinkTurn(index === linkTurn ? null : index)}
+                        >
+                          <Link2 size={14} />
+                          {t("sessions.archive.attach")}
+                        </button>
+                      </div>
+                      {index === linkTurn && (
+                        <LinkTurn
+                          id={thread.item.id}
+                          turn={index}
+                          stamp={messages[0].stamp}
+                          onClose={() => setLinkTurn(null)}
+                          onSave={() => {
+                            setNotice(t("matters.notice.saved"));
+                            setLinkTurn(null);
+                            setReloadThread((v) => v + 1);
+                          }}
+                        />
+                      )}
+                      {thread.item.system && !search ? (
+                        <details
+                          className="mt-original"
+                          open={Boolean(selected && index === start) || undefined}
+                        >
+                          <summary>{t("sessions.archive.original")}</summary>
+                          {messages.map((msg, i) => (
+                            <MessageText key={i} message={msg} search={search} />
+                          ))}
+                        </details>
+                      ) : (
+                        messages.map((msg, i) => <MessageText key={i} message={msg} search={search} />)
+                      )}
+                    </article>
+                  ))}
+                  {thread.first + 20 <= thread.item.turns && (
+                    <button className="mt-btn" onClick={() => open(thread.item.id, thread.first + 20)}>
+                      {t("sessions.archive.next")}
+                      <ChevronRight size={16} />
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -898,5 +1217,6 @@ export const ConversationArchive = memo(function ConversationArchive(
         </div>
       )}
     </section>
+    </>
   );
 });

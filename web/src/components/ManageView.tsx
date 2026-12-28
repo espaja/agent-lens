@@ -31,11 +31,11 @@ import {
   prefetchFilePreview,
   readUrlMockState,
 } from "../api/client";
-import { fetchCheckup } from "../api/checkupClient";
+import { fetchCheckup, fetchCheckupSummary } from "../api/checkupClient";
 import { t, useLocale } from "../i18n/locale";
 import { clearRouteChunkError, loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
 import type { BridgeCapabilitiesResponse, ObserverStatusResponse } from "../types/attention";
-import type { CheckupViewResponse } from "../types/checkup";
+import type { CheckupSummary, CheckupViewResponse } from "../types/checkup";
 import type {
   ManageIntent,
   ManageInventoryResponse,
@@ -133,11 +133,17 @@ export const ManageView = memo(function ManageView({
       br: consumeNavHandoffSync<BridgeCapabilitiesResponse>("/api/bridge/capabilities", tok),
     };
   });
-  const [bootCheckup] = useState<CheckupViewResponse | null>(() =>
+  const [badge, setBadge] = useState<CheckupSummary | null>(() =>
     !hasUrlMockStateParam()
-      ? consumeNavHandoffSync<CheckupViewResponse>("/api/checkup", mountNavTokenRef.current)
+      ? consumeNavHandoffSync<CheckupSummary>("/api/checkup?view=summary", mountNavTokenRef.current)
       : null,
   );
+  const [badgeUnavailable, setBadgeUnavailable] = useState(false);
+  const initialBadge = useRef(badge);
+  const updateBadge = useCallback(({ok, hasSnapshot, scannedAt, ageDays, overdue, summary}: CheckupSummary) => {
+    setBadge({ok, hasSnapshot, scannedAt, ageDays, overdue, summary});
+    setBadgeUnavailable(false);
+  }, []);
   const initInv = useMemo(() => bootInv ?? getCachedManageInventory(), [bootInv]);
   const [inventory, setInventory] = useState<ManageInventoryResponse | null>(initInv);
   const [loading, setLoading] = useState(() => !initInv);
@@ -152,6 +158,18 @@ export const ManageView = memo(function ManageView({
   );
   const scopePinnedRef = useRef<boolean>(Boolean(initInv));
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const jumpFromSession = useRef(false);
+  const configRoot = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!expandedKey || !jumpFromSession.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = configRoot.current?.querySelector<HTMLElement>('.wb-item.is-expanded .wb-row-trigger');
+      target?.focus({preventScroll:true});
+      target?.scrollIntoView({ block:"center" });
+      jumpFromSession.current = false;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [expandedKey]);
   const [modalMode, setModalMode] = useState<ManageModalMode>("none");
   const {
     Component: LazyManageModalContent,
@@ -159,8 +177,8 @@ export const ManageView = memo(function ManageView({
     retry: retryModalChunk,
   } = useRouteChunkState(modalMode !== "none" ? "manage-modals" : null);
   const [healthTab, setHealthTab] = useState<HealthTabId>("checkup");
-  const [checkup, setCheckup] = useState<CheckupViewResponse | null>(bootCheckup);
-  const [checkupLoading, setCheckupLoading] = useState(false);
+  const [checkup, setCheckup] = useState<CheckupViewResponse | null>(null);
+  const [checkupLoading, setCheckupLoading] = useState(true);
   const [checkupError, setCheckupError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedFindingId, setSelectedFindingId] = useState(
@@ -184,16 +202,8 @@ export const ManageView = memo(function ManageView({
     br: BridgeCapabilitiesResponse | null;
   } | null>(bootObserver);
   const skipInitialObserverRef = useRef<boolean>(Boolean(bootObserver.obs && bootObserver.br));
-  const skipInitialCheckupRef = useRef<boolean>(Boolean(bootCheckup));
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      inventoryReqSeqRef.current += 1;
-      observerReqSeqRef.current += 1;
-    };
-  }, []);
+  const started = useRef(false);
+  const checkupSeq = useRef(0);
 
   const loadObserver = useCallback(async (useInitialHandoff?: boolean) => {
     if (!mountedRef.current) return;
@@ -204,33 +214,31 @@ export const ManageView = memo(function ManageView({
     initialBootObsRef.current = null;
     const allowHandoff = isInitial && !hasUrlMockStateParam();
     const tok = mountNavTokenRef.current;
+    // Terminal discovery is independent. A slow or failed bridge is not an
+    // observer outage and must not prevent access to the hook settings.
+    const bridge = staged?.br
+      ? Promise.resolve(staged.br)
+      : allowHandoff
+        ? consumeNavHandoff<BridgeCapabilitiesResponse>("/api/bridge/capabilities", undefined, tok).then(
+            (d) => d ?? fetchBridgeCapabilities(effectiveMock),
+          )
+        : fetchBridgeCapabilities(effectiveMock);
+    void bridge.catch(() => null).then((br) => {
+      if (seq === observerReqSeqRef.current && mountedRef.current) setBridgeCaps(br);
+    });
     try {
-      const [obs, br] = await Promise.all([
-        staged?.obs
-          ? Promise.resolve(staged.obs)
-          : allowHandoff
-            ? consumeNavHandoff<ObserverStatusResponse>("/api/observer/status", undefined, tok).then(
-                (d) => d ?? fetchObserverStatus(effectiveMock),
-              )
-            : fetchObserverStatus(effectiveMock),
-        staged?.br
-          ? Promise.resolve(staged.br)
-          : allowHandoff
-            ? consumeNavHandoff<BridgeCapabilitiesResponse>(
-                "/api/bridge/capabilities",
-                undefined,
-                tok,
-              ).then((d) => d ?? fetchBridgeCapabilities(effectiveMock))
-            : fetchBridgeCapabilities(effectiveMock),
-      ]);
+      const initial = staged?.obs ?? (allowHandoff
+        ? await consumeNavHandoff<ObserverStatusResponse>("/api/observer/status", undefined, tok)
+        : null);
+      const obs = initial ?? await fetchObserverStatus(effectiveMock);
       if (seq === observerReqSeqRef.current && mountedRef.current) {
         setObserverStatus(obs);
-        setBridgeCaps(br);
         setObserverError(null);
         setObserverLoaded(true);
       }
     } catch (err: unknown) {
       if (seq === observerReqSeqRef.current && mountedRef.current) {
+        setObserverStatus(null);
         setObserverError(err instanceof Error && err.message ? err.message : "load_failed");
         setObserverLoaded(true);
       }
@@ -342,53 +350,63 @@ export const ManageView = memo(function ManageView({
     }
   }, []);
 
-  const loadCheckup = useCallback(async (useInitialHandoff?: boolean) => {
-    if (!mountedRef.current) return;
-    const isInitial = useInitialHandoff === true;
+  const loadCheckup = useCallback(async () => {
+    const request = ++checkupSeq.current;
     setCheckupLoading(true);
     setCheckupError(null);
     try {
-      const handed =
-        isInitial && !hasUrlMockStateParam()
-          ? await consumeNavHandoff<CheckupViewResponse>(
-              "/api/checkup",
-              undefined,
-              mountNavTokenRef.current,
-            )
-          : null;
-      const data = handed ?? (await fetchCheckup());
-      if (mountedRef.current) setCheckup(data);
+      const data = await fetchCheckup();
+      if (mountedRef.current && request === checkupSeq.current) {
+        setCheckup(data);
+        updateBadge(data);
+      }
     } catch (err: unknown) {
-      if (mountedRef.current) {
+      if (mountedRef.current && request === checkupSeq.current) {
         setCheckupError(normalizeManageError(err, t("manage.rail.loadErrorFallback")));
       }
     } finally {
-      if (mountedRef.current) setCheckupLoading(false);
+      if (mountedRef.current && request === checkupSeq.current) setCheckupLoading(false);
     }
-  }, []);
+  }, [updateBadge]);
 
   useLayoutEffect(() => {
-    void loadInventory(undefined, true);
-    if (skipInitialCheckupRef.current) {
-      skipInitialCheckupRef.current = false;
-    } else {
-      void loadCheckup(true);
+    mountedRef.current = true;
+    // Strict Mode replays setup and cleanup on the same instance. Retain its
+    // one-shot handoffs and in-flight requests until a real replacement mounts.
+    if (!started.current) {
+      started.current = true;
+      void loadInventory(undefined, true);
+      if (!skipInitialObserverRef.current) void loadObserver(true);
+      if (!initialBadge.current) {
+        const handed = hasUrlMockStateParam() ? Promise.resolve(null) :
+          consumeNavHandoff<CheckupSummary>("/api/checkup?view=summary", undefined, mountNavTokenRef.current);
+        void handed.then(summary => summary ?? fetchCheckupSummary()).then(summary => {
+          if (mountedRef.current && !checkupSeq.current) updateBadge(summary);
+        }).catch(() => {
+          if (mountedRef.current && !checkupSeq.current) setBadgeUnavailable(true);
+        });
+      }
     }
-    if (skipInitialObserverRef.current) {
-      skipInitialObserverRef.current = false;
-      initialBootObsRef.current = null;
-      observerReqSeqRef.current += 1;
-    } else {
-      void loadObserver(true);
-    }
-  }, [loadInventory, loadCheckup, loadObserver]);
+    return () => { mountedRef.current = false; };
+  }, [loadInventory, loadObserver, updateBadge]);
+
+  useLayoutEffect(() => {
+    if (modalMode !== "health" || healthTab !== "checkup") return;
+    void loadCheckup();
+    return () => {
+      checkupSeq.current += 1;
+      setCheckup(null);
+      setCheckupError(null);
+    };
+  }, [modalMode, healthTab, loadCheckup]);
 
   useEffect(() => {
     if (refreshTick !== prevTickRef.current) {
       prevTickRef.current = refreshTick;
       void loadInventory({ preserveRightMode: true });
+      void loadObserver();
     }
-  }, [refreshTick, loadInventory]);
+  }, [refreshTick, loadInventory, loadObserver]);
 
   useEffect(() => {
     if (!intent || !inventory) return;
@@ -427,23 +445,32 @@ export const ManageView = memo(function ManageView({
     }
 
     if (intent.targetPath) {
-      const rule = inventory.rules.find((r) => r.path === intent.targetPath);
-      if (rule) {
-        if (rule.scope === "workspace" && rule.workspaceId) {
-          scopePinnedRef.current = true;
-          setActiveScopeId(rule.workspaceId);
-        }
-        setExpandedKey(`rule:${rule.id}`);
-      } else {
-        const hk = (inventory.hooks || []).find(
-          (h) => h.filePath === intent.targetPath || h.displayPath === intent.targetPath,
-        );
-        if (hk) {
-          if (hk.scope === "workspace" && hk.workspaceId) {
+      // Same-named configurations may belong to different projects. Match a
+      // recorded path only when it uniquely identifies a row.
+      const target = intent.targetPath;
+      const matches = (path: string) => path === target || path + "/SKILL.md" === target;
+      const rules = inventory.rules.filter(r => r.path === target);
+      const hooks = (inventory.hooks ?? []).filter(h => h.filePath === target || h.displayPath === target);
+      const skills = inventory.skills.filter(sk => matches(sk.canonicalPath) || sk.mounts?.some(m => matches(m.linkPath)));
+      if (rules.length + hooks.length + skills.length === 1) {
+        jumpFromSession.current = true;
+        const item = rules[0] || hooks[0];
+        if (item) {
+          if (item.scope === "workspace" && item.workspaceId) {
             scopePinnedRef.current = true;
-            setActiveScopeId(hk.workspaceId);
+            setActiveScopeId(item.workspaceId);
           }
-          setExpandedKey(`hook:${hk.id}`);
+          setSearch("");
+          setExpandedKey((rules.length ? "rule:" : "hook:") + item.id);
+        } else {
+          const skill = skills[0];
+          const mount = skill.mounts?.find(m => matches(m.linkPath));
+          if (mount?.workspaceId && mount.scope !== "global") {
+            scopePinnedRef.current = true;
+            setActiveScopeId(mount.workspaceId);
+          }
+          setSearch(skill.slug);
+          setExpandedKey("skill:" + skill.id);
         }
       }
     }
@@ -608,6 +635,7 @@ export const ManageView = memo(function ManageView({
 
   return (
     <div
+      ref={configRoot}
       data-slot="manage-view"
       className="manage-shell"
       onPointerOver={(e: PointerEvent<HTMLDivElement>) => prefetchTarget(e.target)}
@@ -650,8 +678,9 @@ export const ManageView = memo(function ManageView({
             setHealthTab("checkup");
             setModalMode("health");
           }}
-          checkupActiveCount={checkup?.summary?.totalActiveCount ?? 0}
-          checkupOverdue={Boolean(checkup?.overdue)}
+          checkupActiveCount={badge?.summary?.totalActiveCount ?? 0}
+          checkupOverdue={Boolean(badge?.overdue)}
+          checkupUnavailable={badgeUnavailable}
           observerData={{
             status: observerStatus,
             bridge: bridgeCaps,
@@ -728,7 +757,7 @@ export const ManageView = memo(function ManageView({
                   onSelectHealthTab={setHealthTab}
                   onSelectFindingId={setSelectedFindingId}
                   onOpenSkillInline={openSkillInline}
-                  onCheckupUpdated={(next: CheckupViewResponse) => setCheckup(next)}
+                  onCheckupUpdated={(next: CheckupViewResponse) => { setCheckup(next); updateBadge(next); }}
                   onReloadCheckup={() => loadCheckup()}
                   onReloadInventory={(opts?: InventoryReloadOptions) => loadInventory(opts)}
                   onMutated={onMutated}

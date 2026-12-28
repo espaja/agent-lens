@@ -22,6 +22,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from .antigravity_status import live_activity, report_rank, running_flag
+
 _LOG: Any = None
 
 
@@ -71,7 +73,7 @@ def scrub_sensitive_text(text: str) -> str:
 
 _USAGE_LOCK = threading.Lock()
 _USAGE_QUERY_CACHE_LOCK = threading.Lock()
-_USAGE_QUERY_CACHE: Dict[Tuple[Any, ...], Tuple[Tuple[Optional[Tuple[Any, ...]], ...], Dict[str, Any]]] = {}
+_USAGE_QUERY_CACHE: Dict[Tuple[Any, ...], Tuple[int, Tuple[Optional[Tuple[Any, ...]], ...], Dict[str, Any]]] = {}
 _MAX_USAGE_QUERY_CACHE = 64
 
 USAGE_SCHEMA_REV = 3
@@ -2394,7 +2396,7 @@ def _load_antigravity_summaries_meta(
     if all(s is None for s in cur_sigs):
         return meta
 
-    sigs_key = json.dumps(cur_sigs, separators=(",", ":"))
+    sigs_key = json.dumps(("ag-presence-v2", cur_sigs), separators=(",", ":"))
     if cache_conn is not None:
         try:
             sig_row = cache_conn.execute(
@@ -2466,29 +2468,12 @@ def _load_antigravity_summaries_meta(
             sel_mod = "COALESCE(last_modified_time, '')" if "last_modified_time" in cols else "''"
             sel_par = "COALESCE(parent_conversation_id, '')" if "parent_conversation_id" in cols else "''"
 
-            if cache_conn is not None:
-                rows = list(
-                    con.execute(
-                        f"SELECT conversation_id, {sel_title}, {sel_ws}, {sel_st}, {sel_nfi}, {sel_kill}, {sel_mod}, {sel_par} "
-                        "FROM conversation_summaries"
-                    ).fetchall()
-                )
-            else:
-                sql_active = (
-                    f"SELECT conversation_id, {sel_title}, {sel_ws}, {sel_st}, {sel_nfi}, {sel_kill}, {sel_mod}, {sel_par} "
-                    "FROM conversation_summaries "
-                    f"WHERE ({sel_st} LIKE '%RUNNING%' OR {sel_nfi} = 1) AND {sel_kill} = 0 "
-                    f"ORDER BY {sel_mod} DESC LIMIT 32"
-                )
-                rows = list(con.execute(sql_active).fetchall())
-                if wanted:
-                    placeholders = ",".join("?" for _ in wanted)
-                    sql_wanted = (
-                        f"SELECT conversation_id, {sel_title}, {sel_ws}, {sel_st}, {sel_nfi}, {sel_kill}, {sel_mod}, {sel_par} "
-                        f"FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
-                    )
-                    rows.extend(con.execute(sql_wanted, tuple(wanted)).fetchall())
-
+            # Read idle copies too. A desktop stop can supersede an older
+            # CLI running flag for the same session, including on cold reads.
+            rows = con.execute(
+                f"SELECT conversation_id, {sel_title}, {sel_ws}, {sel_st}, {sel_nfi}, {sel_kill}, {sel_mod}, {sel_par} "
+                "FROM conversation_summaries"
+            )
             for r in rows:
                 cid = str(r[0] or "").strip()
                 if not cid:
@@ -2514,14 +2499,16 @@ def _load_antigravity_summaries_meta(
                     "workspaceId": ws_id_db,
                     "workspaceLabel": ws_lbl_db,
                     "statusRaw": st_str,
-                    "isTurnRunning": ("RUNNING" in st_str) and not killed,
+                    "isTurnRunning": running_flag(st_str) and not killed,
                     "isNotFullyIdle": nfi and not killed,
                     "killed": killed,
                     "lastModifiedMs": mod_ms,
                     "parentId": str(r[7] or "").strip(),
                 }
                 prev = all_entries.get(cid)
-                if prev is None or entry["lastModifiedMs"] >= prev["lastModifiedMs"]:
+                if prev is None or report_rank(mod_ms, killed, entry["isTurnRunning"] or nfi) >= report_rank(
+                    prev["lastModifiedMs"], prev["killed"], prev["isTurnRunning"] or prev["isNotFullyIdle"],
+                ):
                     all_entries[cid] = entry
         except (sqlite3.Error, OSError) as exc:
             had_error = True
@@ -2588,23 +2575,21 @@ def _load_antigravity_summaries_meta(
             except sqlite3.Error as clr_exc:
                 _debug_log("ag_summaries_cache clear skipped: %s", clr_exc)
 
-        active_sorted = sorted(
-            (
-                (cid, e)
-                for cid, e in all_entries.items()
-                if (e["isTurnRunning"] or e["isNotFullyIdle"]) and not e["killed"]
-            ),
-            key=lambda kv: kv[1]["lastModifiedMs"],
-            reverse=True,
-        )[:32]
-        for cid, e in active_sorted:
-            meta[cid] = e
-        for cid in wanted:
-            if cid in all_entries:
-                meta[cid] = all_entries[cid]
-        return meta
-
-    return all_entries
+    active_sorted = sorted(
+        (
+            (cid, e)
+            for cid, e in all_entries.items()
+            if (e["isTurnRunning"] or e["isNotFullyIdle"]) and not e["killed"]
+        ),
+        key=lambda kv: kv[1]["lastModifiedMs"],
+        reverse=True,
+    )[:32]
+    for cid, e in active_sorted:
+        meta[cid] = e
+    for cid in wanted:
+        if cid in all_entries:
+            meta[cid] = all_entries[cid]
+    return meta
 
 
 def _load_codex_thread_titles(
@@ -2732,14 +2717,18 @@ def _build_live_sessions(
         ).fetchall()
     )
 
-    # Also pull any Antigravity session natively marked RUNNING or not_fully_idle=1 (e.g. long background task)
+    # The menu and dashboard need the same clock even for a metadata-only run.
     recent_sids = [str(r[3] or "").strip() for r in rows]
     ag_meta = _load_antigravity_summaries_meta(home_dir, recent_sids, cache_conn=conn, ag_sigs=ag_sigs)
-    active_ag_ids = [
-        cid
-        for cid, info in ag_meta.items()
-        if (info["isTurnRunning"] or info["isNotFullyIdle"]) and not info["killed"] and not info["parentId"]
-    ]
+    recent_ms = int(LIVE_RECENT_WINDOW_SEC * 1000)
+    running_ms = int(LIVE_RUNNING_WINDOW_SEC * 1000)
+    active_ag_ids = []
+    for cid, info in ag_meta.items():
+        if info["parentId"]:
+            continue
+        signal = live_activity(info, now_ms, recent_ms=recent_ms, running_ms=running_ms)
+        if signal and signal[1]:
+            active_ag_ids.append(cid)
     seen_sids = set(recent_sids)
     missing_active_ag = [cid for cid in active_ag_ids if cid not in seen_sids]
     if missing_active_ag:
@@ -2771,27 +2760,22 @@ def _build_live_sessions(
         if not sid_s or sid_s in seen_cand_sids:
             continue
         ag_info = ag_meta.get(sid_s) if str(agent) == "antigravity" else None
-        mtime_ms = int(mtime_ns // 1_000_000)
-        eff_last_ms = max(mtime_ms, int(last_ev_ms or 0), int(ag_info["lastModifiedMs"]) if ag_info else 0)
-        age_sec = max(0, int((now_ms - eff_last_ms) // 1000))
-
-        ag_natively_running = bool(ag_info and (ag_info["isTurnRunning"] or ag_info["isNotFullyIdle"]))
-        if not ag_natively_running and age_sec > LIVE_RECENT_WINDOW_SEC:
-            continue
-
-        if ag_info is not None:
-            if ag_info["isTurnRunning"]:
-                is_running = True
-                eff_phase = str(phase) if str(phase) in ("tool_use", "reasoning") else "responding"
-            elif ag_info["isNotFullyIdle"]:
-                is_running = True
-                eff_phase = "bg_task"
-            else:
-                is_running = age_sec <= 15 and not ag_info["killed"]
-                eff_phase = str(phase or "idle")
+        if str(agent) == "antigravity":
+            signal = live_activity(
+                ag_info, now_ms, recent_ms=recent_ms, running_ms=running_ms,
+                event_ms=int(last_ev_ms or 0), phase=str(phase or ""), running_hint=bool(run_hint),
+            )
+            if not signal:
+                continue
+            eff_last_ms, is_running, eff_phase = signal
+            age_sec = (now_ms - eff_last_ms) // 1000
         else:
+            eff_last_ms = max(int(mtime_ns // 1_000_000), int(last_ev_ms or 0))
+            age_sec = max(0, int((now_ms - eff_last_ms) // 1000))
+            if age_sec > LIVE_RECENT_WINDOW_SEC:
+                continue
             is_running = bool(
-                age_sec <= 20
+                (age_sec <= 20 and phase != "idle")
                 or (age_sec <= LIVE_RUNNING_WINDOW_SEC and int(run_hint or 0) == 1)
             )
             eff_phase = str(phase or ("responding" if is_running else "idle"))
@@ -2828,7 +2812,7 @@ def _build_live_sessions(
         all_slots.append((0 if is_run else 1, age_s, "file", cand))
     for cid in ag_only_cids:
         info = ag_meta[cid]
-        mod_ms = info["lastModifiedMs"] or now_ms
+        mod_ms = info["lastModifiedMs"]
         age_s = max(0, int((now_ms - mod_ms) // 1000))
         all_slots.append((0, age_s, "ag_only", (cid, info, mod_ms, age_s)))
     all_slots.sort(key=lambda x: (x[0], x[1]))
@@ -2982,7 +2966,7 @@ def _build_live_sessions(
         key=lambda x: (0 if x["status"] == "running" else 1, x["ageSeconds"]),
     )[:12]
     running = [s for s in items if s["status"] == "running"]
-    tps_vals = [float(s["recentTps"]) for s in (running or items) if s["recentTps"] is not None]
+    tps_vals = [float(s["recentTps"]) for s in running if s["recentTps"] is not None]
     live_tps = round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else None
     live_summary = {
         "runningCount": len(running),
@@ -5017,6 +5001,41 @@ def _aggregate_breakdowns(
     return by_model, by_agent, by_workspace
 
 
+def _cached_usage(
+    key: Tuple[Any, ...], now_ms: int, ag_sigs: Tuple[Optional[Tuple[Any, ...]], ...],
+    home: pathlib.Path, agent_lens_home: Optional[pathlib.Path], sync_conn: Optional[sqlite3.Connection],
+) -> Optional[Dict[str, Any]]:
+    """Reuse historical totals without freezing time-sensitive local activity."""
+    with _USAGE_QUERY_CACHE_LOCK:
+        entry = _USAGE_QUERY_CACHE.get(key)
+    if entry is None:
+        return None
+    captured_ms, cached_sigs, cached = entry
+    # A rolling block's remaining minutes, progress and burn rates change even without writes.
+    if cached["activeBlock"] and captured_ms // 60_000 != now_ms // 60_000:
+        return None
+    result = dict(cached)
+    tick = captured_ms // 1000 != now_ms // 1000
+    refresh_live = cached_sigs != ag_sigs or (tick and bool(cached["liveSessions"]))
+    refresh_quota = tick and bool(cached["quotas"])
+    if refresh_live or refresh_quota:
+        conn = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
+        try:
+            if refresh_live:
+                result["liveSessions"], result["liveSummary"] = _build_live_sessions(
+                    conn, home, now_ms, load_pricing_config(home)["customModels"], ag_sigs=ag_sigs
+                )
+            if refresh_quota:
+                result["quotas"] = _load_codex_quotas(conn, now_ms)
+        finally:
+            if sync_conn is None:
+                conn.close()
+        with _USAGE_QUERY_CACHE_LOCK:
+            if _USAGE_QUERY_CACHE.get(key) is entry:
+                _USAGE_QUERY_CACHE[key] = (now_ms, ag_sigs, result)
+    return dict(result)
+
+
 def get_usage_dashboard(
     home_dir: Optional[pathlib.Path] = None,
     *,
@@ -5075,30 +5094,13 @@ def get_usage_dashboard(
                 off,
             )
             if not force_refresh:
-                with _USAGE_QUERY_CACHE_LOCK:
-                    cached_entry = _USAGE_QUERY_CACHE.get(q_cache_key)
-                if cached_entry is not None:
-                    cached_ag_sigs, cached = cached_entry
-                    res_copy = dict(cached)
-                    if cached_ag_sigs != ag_sigs:
-                        pricing_cfg_live = load_pricing_config(home)
-                        conn_live = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
-                        sync_conn = None
-                        try:
-                            live_sessions_new, live_summary_new = _build_live_sessions(
-                                conn_live, home, now_ms, pricing_cfg_live["customModels"], ag_sigs=ag_sigs
-                            )
-                        finally:
-                            conn_live.close()
-                        res_copy["liveSessions"] = live_sessions_new
-                        res_copy["liveSummary"] = live_summary_new
-                        with _USAGE_QUERY_CACHE_LOCK:
-                            _USAGE_QUERY_CACHE[q_cache_key] = (ag_sigs, res_copy)
+                res_copy = _cached_usage(q_cache_key, now_ms, ag_sigs, home, agent_lens_home, sync_conn)
+                if res_copy is not None:
                     res_copy["scannedAt"] = now_scanned_at()
                     res_copy["cacheStats"] = {
-                        **cached["cacheStats"],
+                        **res_copy["cacheStats"],
                         **cache_stats,
-                        "filesTotal": cached["cacheStats"]["filesTotal"],
+                        "filesTotal": res_copy["cacheStats"]["filesTotal"],
                     }
                     return res_copy
 
@@ -5293,7 +5295,7 @@ def get_usage_dashboard(
             with _USAGE_QUERY_CACHE_LOCK:
                 if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
                     _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
-                _USAGE_QUERY_CACHE[store_key] = (ag_sigs, payload)
+                _USAGE_QUERY_CACHE[store_key] = (now_ms, ag_sigs, payload)
         return dict(payload)
     finally:
         if sync_conn is not None:
@@ -5404,25 +5406,8 @@ def get_usage_summary(
                 pricing_sig,
                 today.isoformat(),
             )
-            with _USAGE_QUERY_CACHE_LOCK:
-                cached_sum_entry = _USAGE_QUERY_CACHE.get(sum_key)
-            if cached_sum_entry is not None:
-                cached_ag_sigs, cached_sum = cached_sum_entry
-                res_copy = dict(cached_sum)
-                if cached_ag_sigs != ag_sigs:
-                    pricing_cfg_live = load_pricing_config(home)
-                    conn_live = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
-                    sync_conn = None
-                    try:
-                        live_sessions_new, live_summary_new = _build_live_sessions(
-                            conn_live, home, now_ms, pricing_cfg_live["customModels"]
-                        )
-                    finally:
-                        conn_live.close()
-                    res_copy["liveSessions"] = live_sessions_new
-                    res_copy["liveSummary"] = live_summary_new
-                    with _USAGE_QUERY_CACHE_LOCK:
-                        _USAGE_QUERY_CACHE[sum_key] = (ag_sigs, res_copy)
+            res_copy = _cached_usage(sum_key, now_ms, ag_sigs, home, agent_lens_home, sync_conn)
+            if res_copy is not None:
                 res_copy["scannedAt"] = now_scanned_at()
                 res_copy["cacheStats"] = cache_stats
                 return res_copy
@@ -5541,7 +5526,7 @@ def get_usage_summary(
             with _USAGE_QUERY_CACHE_LOCK:
                 if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
                     _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
-                _USAGE_QUERY_CACHE[store_sum_key] = (ag_sigs, payload)
+                _USAGE_QUERY_CACHE[store_sum_key] = (now_ms, ag_sigs, payload)
         return dict(payload)
     finally:
         if sync_conn is not None:

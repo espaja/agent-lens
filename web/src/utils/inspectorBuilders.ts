@@ -51,6 +51,7 @@ export function formatCompactDuration(sec: number | undefined): string {
 }
 
 const SIMPLE_OUTCOMES: Record<string, [string, string, ResolvedOutcome["tone"]]> = {
+  unknown: ["sessions.outcome.unknown", "sessions.cap.unknown", "neutral"],
   running: ["sessions.outcome.running", "sessions.cap.running", "live"],
   passed: ["sessions.outcome.passed", "sessions.cap.passed", "ready"],
   merged: ["sessions.outcome.merged", "sessions.cap.merged", "ready"],

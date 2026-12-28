@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shlex
+import stat
 import subprocess
 import time
 from collections import Counter
@@ -250,6 +251,7 @@ _EXCLUDED_PROCESS_PATTERNS = re.compile(
 
 def _clean_git_env() -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_VARS}
+    env["GIT_NO_LAZY_FETCH"] = "1"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -436,6 +438,43 @@ def _read_bounded_text(path: pathlib.Path, max_bytes: int = MAX_TEXT_SCAN_BYTES)
     except OSError:
         return None
 
+
+def _read_failure(path: pathlib.Path) -> str:
+    """Distinguish deliberate size limits from other I/O failures."""
+    try:
+        if path.stat().st_size > MAX_TEXT_SCAN_BYTES:
+            return "file_too_large"
+    except OSError:
+        return "file_stat_failed"
+    return "file_read_failed"
+
+
+def explain_backup_limit(failure: Dict[str, Any], home: pathlib.Path) -> Dict[str, Any]:
+    """Attach current metadata to an old failure without changing its recorded cause."""
+    if failure.get("scope") != "config_parse" or failure.get("error") not in ("file_read_failed", "file_too_large"):
+        return failure
+    display = failure.get("displayPath")
+    if not isinstance(display, str) or not display.startswith("~/"):
+        return failure
+    # Only the same immediate backup locations covered by scan_multi_agent_configs.
+    # Do not follow links, accept arbitrary snapshot paths or read any contents.
+    parent, _, name = display[2:].rpartition("/")
+    if not name or "\x00" in display or display.startswith("~//"):
+        return failure
+    if not ((parent == ".codex" and ".bak" in name)
+            or (parent == ".claude" and (".bak" in name or ".backup" in name))
+            or (not parent and name.startswith(".claude.json.backup"))):
+        return failure
+    folder = home / parent
+    try:
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return failure
+        info = (folder / name).lstat()
+    except OSError:
+        return failure
+    if not stat.S_ISREG(info.st_mode):
+        return failure
+    return dict(failure, sizeNowBytes=info.st_size, limitBytes=MAX_TEXT_SCAN_BYTES)
 
 def _file_stat_sig(path: pathlib.Path) -> Optional[Dict[str, int]]:
     try:
@@ -1099,7 +1138,7 @@ def scan_multi_agent_configs(
         seen_real_files.add(rp)
         text = _read_bounded_text(cf)
         if text is None:
-            _rec_cfg_failure(display_path(cf, home_dir), "file_read_failed")
+            _rec_cfg_failure(display_path(cf, home_dir), _read_failure(cf))
             continue
         if not text:
             continue
@@ -1189,7 +1228,7 @@ def scan_multi_agent_configs(
         seen_unicode_docs.add(rp)
         text = _read_bounded_text(doc_p)
         if text is None:
-            _rec_cfg_failure(display_path(doc_p, home_dir), "file_read_failed")
+            _rec_cfg_failure(display_path(doc_p, home_dir), _read_failure(doc_p))
             continue
         if not text:
             continue

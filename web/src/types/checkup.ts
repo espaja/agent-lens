@@ -11,7 +11,7 @@ export type CheckupDeltaStatus = "new" | "woken" | "persisting" | "suppressed";
 export interface CheckupStateBuckets {
   matterStatus: "open" | "resolved" | "none" | string;
   sizeBucket: string;
-  nonCacheSuffixes: string[];
+  nonCacheSuffixes?: string[];
   configHash: string;
 }
 
@@ -29,7 +29,8 @@ export interface CheckupProvenance {
   latestFileMtime: number | null;
   latestFileMtimeIso: string;
   suffixDistribution: Record<string, number>;
-  nonCacheSuffixes: string[];
+  visibleNonCacheSuffixes?: string[];
+  nonCacheSuffixes?: string[];
 }
 
 export interface CheckupSuppressionMeta {
@@ -130,7 +131,24 @@ export interface CheckupSelfStorageLocation {
   latestMtimeIso: string;
 }
 
+export interface RegressionRepo {
+  key: string;
+  root: string;
+  label: string;
+  head: string;
+  examined: number;
+  missingParent: number;
+  pairs: { before: string; after: string }[];
+}
+
+export interface RegressionReview {
+  limit: number;
+  repos: RegressionRepo[];
+  unavailable: string[];
+}
+
 export interface CheckupViewResponse {
+  regressionReview?: RegressionReview | null;
   ok: boolean;
   schemaVersion: number;
   hasSnapshot: boolean;
@@ -152,6 +170,8 @@ export interface CheckupViewResponse {
   };
   scanFailures?: Array<{
     scope: string;
+    sizeNowBytes?: number;
+    limitBytes?: number;
     keyPrefix?: string;
     displayPath?: string;
     repoRoot?: string;
@@ -167,6 +187,11 @@ export interface CheckupViewResponse {
     locations: CheckupSelfStorageLocation[];
   };
 }
+
+export type CheckupSummary = Pick<CheckupViewResponse,
+  "ok" | "hasSnapshot" | "scannedAt" | "ageDays" | "overdue" | "summary">;
+
+export type CheckupGaps = CheckupSummary & Pick<CheckupViewResponse, "scanFailures" | "weeklyDelta">;
 
 export interface CheckupSuppressResponse {
   ok: boolean;

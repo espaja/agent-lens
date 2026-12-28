@@ -18,6 +18,7 @@ import type {
   UsageMetricKey,
   UsageRangeKey,
 } from "../../types/usage";
+import { UsageBreakdown } from "./UsageBreakdown";
 import { UsageHeatmap } from "./UsageHeatmap";
 import { UsageLiveStrip } from "./UsageLiveStrip";
 import { UsageQuotaStrip } from "./UsageQuotaStrip";
@@ -26,6 +27,7 @@ import { UsageTables, type UsageDetailTab } from "./UsageTables";
 import { UsageTrendChart } from "./UsageTrendChart";
 import { DateRangePicker } from "./primitives/DateRangePicker";
 import { UsageToastStack, useUsageToasts } from "./primitives/UsageToastStack";
+import { CURRENCIES, RANGE_OPTIONS, readUsagePreferences, saveUsagePreference } from "./preferences";
 import { formatCount } from "./format";
 
 const DEFAULT_EXCHANGE_RATES: Record<UsageCurrency, number> = {
@@ -37,60 +39,36 @@ const DEFAULT_EXCHANGE_RATES: Record<UsageCurrency, number> = {
 
 export interface UsageDashboardProps {
   mockState: string | null;
-  onOpenSession: (sessionId: string) => void;
+  onOpenSession: (sessionId: string, turn?: "latest") => void;
 }
 
-const RANGE_OPTIONS: readonly UsageRangeKey[] = ["today", "24h", "7d", "14d", "30d", "all"];
-const PREFS_STORAGE_KEY = "backread-usage-prefs-v1";
 const LIVE_POLL_INTERVAL_MS = 10_000;
-
-interface StoredPrefs {
-  range?: UsageRangeKey;
-  metric?: UsageMetricKey;
-  tab?: UsageDetailTab;
-  currency?: UsageCurrency;
-}
-
-function readStoredPrefs(): StoredPrefs {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage?.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as StoredPrefs;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch (err) {
-    if (typeof document !== "undefined") {
-      document.documentElement.dataset.usagePrefsFallback =
-        err instanceof Error ? err.name : "storage_unavailable";
-    }
-    return {};
-  }
-}
 
 export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps) {
   const locale = useLocale();
-  const initialPrefs = useRef<StoredPrefs>(readStoredPrefs()).current;
+  const openLiveSession = useCallback((id: string) => onOpenSession(id, "latest"), [onOpenSession]);
+  const [initialPrefs] = useState(readUsagePreferences);
   const mountNavTokenRef = useRef<number>(getNavToken());
   const { toasts, push: pushToast, dismiss: dismissToast } = useUsageToasts();
 
   const [syncClickData] = useState<UsageDashboardResponse | null>(() => {
     if (mockState || hasUrlMockStateParam()) return null;
-    const initRange = initialPrefs.range ?? "7d";
+    const initRange = initialPrefs.range;
     return consumeNavHandoffSync<UsageDashboardResponse>(
       `/api/usage?range=${encodeURIComponent(initRange)}&limit=50`,
       mountNavTokenRef.current,
     );
   });
 
-  const [range, setRange] = useState<UsageRangeKey>(initialPrefs.range ?? "7d");
+  const [range, updateRange] = useState<UsageRangeKey>(initialPrefs.range);
   const [customStart, setCustomStart] = useState<string>(() => syncClickData?.startDate ?? "");
   const [customEnd, setCustomEnd] = useState<string>(() => syncClickData?.endDate ?? "");
   const [agent, setAgent] = useState<string>("");
   const [model, setModel] = useState<string>("");
   const [workspace, setWorkspace] = useState<string>("");
-  const [metric, setMetric] = useState<UsageMetricKey>(initialPrefs.metric ?? "cost");
-  const [activeTab, setActiveTab] = useState<UsageDetailTab>(initialPrefs.tab ?? "models");
-  const [currencyOverride, setCurrencyOverride] = useState<UsageCurrency | null>(initialPrefs.currency ?? null);
+  const [metric, updateMetric] = useState<UsageMetricKey>(initialPrefs.metric ?? "cost");
+  const [activeTab, updateTab] = useState<UsageDetailTab>(initialPrefs.tab ?? "models");
+  const [currencyOverride, updateCurrency] = useState<UsageCurrency | null>(initialPrefs.currency ?? null);
   const [logOffset, setLogOffset] = useState<number>(0);
   const [selectedLog, setSelectedLog] = useState<UsageLogItem | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
@@ -114,22 +92,22 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
   const forceRefreshNextRef = useRef<boolean>(false);
   const announceSyncToastRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    try {
-      const next: StoredPrefs = {
-        range: range === "custom" ? "7d" : range,
-        metric,
-        tab: activeTab,
-        currency: currencyOverride ?? undefined,
-      };
-      window.localStorage?.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
-    } catch (err) {
-      if (typeof document !== "undefined") {
-        document.documentElement.dataset.usagePrefsFallback =
-          err instanceof Error ? err.name : "storage_unavailable";
-      }
-    }
-  }, [range, metric, activeTab, currencyOverride]);
+  const setRange = (next: UsageRangeKey) => {
+    updateRange(next);
+    saveUsagePreference({ range: next === "custom" ? "7d" : next });
+  };
+  const setCurrencyOverride = (next: UsageCurrency | null) => {
+    updateCurrency(next);
+    saveUsagePreference({ currency: next ?? undefined });
+  };
+  const setMetric = (next: UsageMetricKey) => {
+    updateMetric(next);
+    saveUsagePreference({ metric: next });
+  };
+  const setActiveTab = (next: UsageDetailTab) => {
+    updateTab(next);
+    saveUsagePreference({ tab: next });
+  };
 
   // Global ⌘K / Ctrl+K shortcut to open the cmdk command palette
   useEffect(() => {
@@ -145,6 +123,22 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
 
   const effectiveStart = range === "custom" ? customStart : "";
   const effectiveEnd = range === "custom" ? customEnd : "";
+  const [group, setGroup] = useState<"model" | "workspace">("model");
+  const [drill, setDrill] = useState(0);
+  const [returnTo, setReturnTo] = useState<{ model: string; workspace: string } | null>(null);
+  const comparison = useRef<HTMLDivElement>(null);
+  const selection = JSON.stringify([range, effectiveStart, effectiveEnd, agent, model, workspace, logOffset]);
+  const [shown, setShown] = useState(selection);
+  const replacing = shown !== selection;
+
+  const inspectRequests = (value: string) => {
+    setReturnTo({ model, workspace });
+    if (group === "model") setModel(value);
+    else setWorkspace(value);
+    setLogOffset(0);
+    updateTab("logs");
+    setDrill(n => n+1);
+  };
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -246,6 +240,7 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
       .then((res) => {
         if (!controller.signal.aborted) {
           setData(res);
+          setShown(selection);
           setError(null);
           setLoading(false);
           setSyncing(false);
@@ -332,7 +327,7 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
       <div className="usg-toolbar">
         <div className="usg-toolbar-row">
           <div className="usg-toolbar-group">
-            <div className="usg-pill-group" role="group" aria-label={t("usage.range.7d", undefined, locale)}>
+            <div className="usg-pill-group" role="group" aria-label={t("usage.range.label", undefined, locale)}>
               {RANGE_OPTIONS.map((rk) => (
                 <button
                   key={rk}
@@ -375,7 +370,7 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
               value={effectiveCurrency}
               onChange={(e) => setCurrencyOverride(e.target.value as UsageCurrency)}
             >
-              {(["USD", "CNY", "EUR", "JPY"] as const).map((cur) => (
+              {CURRENCIES.map((cur) => (
                 <option key={cur} value={cur}>
                   {cur}
                 </option>
@@ -486,6 +481,9 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
         </div>
       )}
 
+      {replacing && !error && <span role="status" className="usg-panel-sub">
+        {t("usage.status.loading", undefined, locale)}
+      </span>}
       {loading && !data ? (
         <div className="usg-panel">
           <div className="usg-empty" role="status">
@@ -494,20 +492,28 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
         </div>
       ) : data ? (
         <>
+          <div className="usg-results" aria-busy={replacing && !error} inert={replacing}>
+          <UsageSummaryCards
+            summary={data.summary}
+            unpriced={data.byModel.some(row => row.pricingMatch === "unknown" && row.requests > 0)}
+            currency={effectiveCurrency}
+            exchangeRates={exchangeRates}
+            locale={locale}
+          />
+
+          <div ref={comparison} tabIndex={-1}>
+            <UsageBreakdown data={data} group={group} onGroup={setGroup} metric={metric}
+              onMetric={setMetric} currency={effectiveCurrency} rates={exchangeRates} locale={locale}
+              disabled={!!error || replacing} onInspect={inspectRequests} />
+          </div>
+
           <UsageLiveStrip
             liveSummary={data.liveSummary}
             liveSessions={data.liveSessions}
             currency={effectiveCurrency}
             exchangeRates={exchangeRates}
             locale={locale}
-            onOpenSession={onOpenSession}
-          />
-
-          <UsageSummaryCards
-            summary={data.summary}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
+            onOpenSession={openLiveSession}
           />
 
           <UsageQuotaStrip
@@ -541,7 +547,19 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
             onApplyDateRange={handleApplyDateRange}
           />
 
+          {returnTo && activeTab === "logs" && <div className="usg-drill">
+            <span>{[model, data.filterOptions.workspaces.find(w => w.id === workspace)?.label || workspace].filter(Boolean).join(" · ")}</span>
+            <button type="button" onClick={() => {
+              setModel(returnTo.model);
+              setWorkspace(returnTo.workspace);
+              setLogOffset(0);
+              setReturnTo(null);
+              comparison.current?.focus({preventScroll:true});
+              comparison.current?.scrollIntoView({block:"center"});
+            }}>{locale === "zh-CN" ? "返回比较" : "Back to comparison"}</button>
+          </div>}
           <UsageTables
+            inspectSequence={!replacing && !error ? drill : undefined}
             activeTab={activeTab}
             onChangeTab={setActiveTab}
             byModel={data.byModel}
@@ -578,6 +596,7 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
             }}
           />
 
+          </div>
           {selectedLog &&
             (LazyRequestDetailDrawer ? (
               <LazyRequestDetailDrawer
@@ -628,7 +647,7 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
                 onSelectCurrency={setCurrencyOverride}
                 onSync={handleManualSync}
                 onResetFilters={handleResetFilters}
-                onOpenSession={onOpenSession}
+                onOpenSession={openLiveSession}
               />
             ) : cmdkChunkError ? (
               <div role="alert" className="usg-notice">

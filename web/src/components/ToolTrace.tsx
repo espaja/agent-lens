@@ -35,8 +35,17 @@ export type Feed = { scannedAt: string; sessions: Session[] };
 export type OverviewProps = {
   mockState: string | null;
   onMatter: (code?: string) => void;
-  onSession: (id?: string, diagnose?: boolean, event?: string, turn?: number, reading?: {ref: string; revision: string}) => void;
+  onSession: (
+    id?: string,
+    diagnose?: boolean,
+    event?: string,
+    turn?: number | "latest",
+    reading?: { ref: string; revision: string },
+    attention?: string,
+    clearing?: string,
+  ) => void;
   onOpenCheckup?: () => void;
+  onSessionContext?: (id: string | null) => void;
 };
 
 export const agent = (s: Session) => names[s.sourceApp] || s.sourceApp;

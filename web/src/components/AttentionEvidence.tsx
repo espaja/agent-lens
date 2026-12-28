@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, CircleAlert, FileText, RefreshCw, Terminal } from "lucide-react";
 import { fetchBridgeSnapshot, focusHostTerminal } from "../api/attentionClient";
+import { needsVerification } from "../utils/attention";
 import { t, useLocale } from "../i18n/locale";
 import type { AttentionItem, BridgeCapabilitiesResponse, BridgeSnapshotResponse } from "../types/attention";
 import type { MatterProfileItem } from "../types/matters";
@@ -9,7 +10,8 @@ import { PostmortemPreviewModal } from "./PostmortemPreviewModal";
 import { TracePanel, names, when, type OverviewProps, type Session } from "./ToolTrace";
 
 export interface AttentionEvidenceProps {
-  item: AttentionItem | null;
+  riskShown?: boolean;
+  item: AttentionItem;
   mockState: string | null;
   bridgeCaps: BridgeCapabilitiesResponse | null;
   matters: MatterProfileItem[];
@@ -34,6 +36,7 @@ function normalizePath(raw?: string | null): string {
 }
 
 export function AttentionEvidence({
+  riskShown,
   item,
   mockState,
   bridgeCaps,
@@ -51,7 +54,9 @@ export function AttentionEvidence({
   const [focusStatus, setFocusStatus] = useState<{ key: string; kind: "done" | "failed" } | null>(null);
   const [pmOpen, setPmOpen] = useState(false);
 
-  const evidenceKey = item ? `${item.compositeKey}|${item.revision}|${item.repoPath || ""}` : "";
+  const evidenceKey = `${item.compositeKey}|${item.revision}|${item.repoPath || ""}`;
+  const request = item.intervention;
+  const missingTurn = item.unverifiedPrompt || request?.turnUnavailable;
 
   const mirrorAbortRef = useRef<AbortController | null>(null);
   const focusAbortRef = useRef<AbortController | null>(null);
@@ -82,14 +87,14 @@ export function AttentionEvidence({
 
   const matchingPanes = useMemo(() => {
     const panes = bridgeCaps?.panes ?? [];
-    if (!item || !panes.length) return [];
+    if (missingTurn || !panes.length) return [];
     const normRepo = normalizePath(item.repoPath);
     if (!normRepo) return [];
     // Prefer exact canonical path matches before subdirectory containment; never match loose workspace substrings.
     const exact = panes.filter((p) => normalizePath(p.cwd) === normRepo);
     if (exact.length > 0) return exact;
     return panes.filter((p) => normalizePath(p.cwd).startsWith(`${normRepo}/`));
-  }, [item, bridgeCaps]);
+  }, [item.repoPath, bridgeCaps, missingTurn]);
 
   const isPaneAmbiguous = matchingPanes.length > 1;
   const matchingPane = useMemo(() => {
@@ -101,7 +106,6 @@ export function AttentionEvidence({
   }, [matchingPanes, selectedPaneId]);
 
   const loadSnapshot = async (overridePaneId?: string) => {
-    if (!item) return;
     const effPaneId = overridePaneId ?? matchingPane?.paneId;
     if (isPaneAmbiguous && !effPaneId) return;
     mirrorAbortRef.current?.abort();
@@ -152,7 +156,6 @@ export function AttentionEvidence({
   };
 
   const handleFocusTerminal = async () => {
-    if (!item) return;
     if (isPaneAmbiguous && !matchingPane) return;
     focusAbortRef.current?.abort();
     const controller = new AbortController();
@@ -180,9 +183,9 @@ export function AttentionEvidence({
     }
   };
 
-  const normalizedMatterCode = (item?.matterCode || "").trim().toLowerCase();
+  const normalizedMatterCode = (item.matterCode || "").trim().toLowerCase();
   const linkedMatters = useMemo(() => {
-    if (!item) return [];
+    if (missingTurn) return [];
     const out: MatterProfileItem[] = [];
     const seen = new Set<string>();
     for (const m of matters) {
@@ -197,21 +200,16 @@ export function AttentionEvidence({
       }
     }
     return out;
-  }, [item, matters, normalizedMatterCode]);
+  }, [item.sessionId, matters, normalizedMatterCode, missingTurn]);
 
-  if (!item) {
-    return (
-      <div className="br-evidence-pane">
-        <p className="br-muted">{t("attention.evidence.empty", undefined, locale)}</p>
-      </div>
-    );
-  }
-
+  const needsCheck = item.unverifiedPrompt || needsVerification(request);
+  const events = item.kind === "live_observation" ? item.liveEvents?.slice(0, 5) : undefined;
+  const oldOpener = item.unverifiedPrompt && Date.parse(item.updatedAt) <= Date.now() - 24 * 60 * 60 * 1000;
   const agentLabel =
     item.agent === "goal" || item.agent === "goal_observer"
       ? t("attention.agent.goal", undefined, locale)
       : names[item.agent] || item.agent;
-  const fallbackMatterCode = linkedMatters.length === 0 && item.matterCode ? item.matterCode : null;
+  const fallbackMatterCode = !missingTurn && !linkedMatters.length && item.matterCode;
   const knownGoalRules = new Set(["soft_budget", "error_streak", "stalled", "worktree_unclean"]);
   const alertRuleLabel = item.alertRule
     ? knownGoalRules.has(item.alertRule)
@@ -219,10 +217,10 @@ export function AttentionEvidence({
       : item.alertRule
     : null;
   const canMirror = Boolean(
-    bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
+    !missingTurn && bridgeCaps?.adapters.tmux.mirrorSupported && (matchingPanes.length > 0 || (mockState && item.repoPath)),
   );
   const canFocus = Boolean(
-    !mockState &&
+    !mockState && !missingTurn &&
       (bridgeCaps?.adapters.tmux.focusSupported ||
         bridgeCaps?.adapters.ghostty.focusSupported ||
         bridgeCaps?.adapters.iterm2.focusSupported ||
@@ -235,32 +233,20 @@ export function AttentionEvidence({
   return (
     <div className="br-evidence-pane" data-slot="attention-evidence">
       <div className="br-evidence-head">
-        <div className="br-evidence-pills">
-          <span className={`br-dim-pill is-attn-${item.attention}`}>
-            {t(`attention.bucket.${item.attention}`, undefined, locale)}
-          </span>
-          <span className="br-dim-pill">
-            {t(`attention.exec.${item.execution}`, undefined, locale)}
-          </span>
-          <span className={`br-dim-pill is-fresh-${item.freshness}`}>
-            {t(`attention.fresh.${item.freshness}`, undefined, locale)}
-          </span>
-          <span className="br-dim-pill is-source">
-            {t(`attention.source.${item.signalSource}`, undefined, locale)}
-          </span>
-          {alertRuleLabel && (
-            <span className="br-dim-pill">
-              {alertRuleLabel}
-            </span>
-          )}
-        </div>
-        <span className="br-muted">
-          {agentLabel} · {item.workspaceLabel} · {when(item.updatedAt, zh)}
-        </span>
+        <span>{[t(`attention.source.${item.signalSource}`, undefined, locale),
+          !needsCheck && t(`attention.exec.${item.execution}`, undefined, locale),
+          !needsCheck && t(`attention.fresh.${item.freshness}`, undefined, locale),
+          alertRuleLabel].filter(Boolean).join(" · ")}</span>
       </div>
+      {request?.description ? <p className="br-evidence-detail">{request.description}</p>
+        : !request && !events?.length && item.detail && <p className="br-evidence-detail">{item.detail}</p>}
 
-      <h3 className="br-evidence-title">{item.title}</h3>
-      {item.detail && <p className="br-evidence-detail">{item.detail}</p>}
+      {item.kind === "live_observation" && item.attention === "needs_input" && !request && (
+        <p className="br-muted">
+          {zh ? "还不能确认请求仍在等待或定位原轮次。请在原应用核对，菜单栏暂不提醒。" :
+            "The request or original turn is unconfirmed. Check the agent app. No menu bar alert was raised."}
+        </p>
+      )}
 
       {item.openIncidentCount > 1 && (
         <p className="br-alert">
@@ -269,24 +255,33 @@ export function AttentionEvidence({
         </p>
       )}
 
-      {item.freshness === "stale" && (
+      {needsCheck ? (
+        <p className="br-muted" role="status">
+          {request?.turnUnavailable ? t("attention.evidence.missingRestored", { n: request.turn, agent: agentLabel }, locale)
+            : oldOpener ? t("attention.evidence.oldOpener", { agent: agentLabel }, locale)
+            : item.unverifiedPrompt ? t("attention.evidence.unverifiedTurn", { agent: agentLabel }, locale)
+            : request?.recovered ? t("attention.health.recovered", undefined, locale)
+            : t("attention.evidence.unverifiedResult", { agent: agentLabel }, locale)}
+        </p>
+      ) : item.freshness === "stale" && (
         <p className="br-evidence-warn" role="status">
           {t("attention.evidence.staleWarning", undefined, locale)}
         </p>
       )}
 
-      {item.commandRisk && <CommandRiskStrip risk={item.commandRisk} />}
+      {!riskShown && item.commandRisk && <CommandRiskStrip risk={item.commandRisk} />}
 
-      {item.kind === "live_observation" && item.liveEvents && item.liveEvents.length > 0 && (
-        <div className="br-live-events">
-          {item.liveEvents.slice(0, 5).map((ev) => (
+      {!!events?.length && (
+        <details className="br-live-events">
+          <summary>{zh ? "观察器记录" : "Observer events"} · {events.length}</summary>
+          {events.map((ev) => (
             <div key={ev.observationId} className="br-live-event-row">
               <code>{ev.eventType}</code>
-              <span>{ev.summary || ev.tool || ev.observationId}</span>
+              <span>{ev.summary || ev.tool || "—"}</span>
               <time>{when(ev.occurredAt || ev.receivedAt, zh)}</time>
             </div>
           ))}
-        </div>
+        </details>
       )}
 
       {item.kind === "session" && (
@@ -326,7 +321,7 @@ export function AttentionEvidence({
           </button>
         )}
 
-        {item.kind !== "session" && item.sessionId && (
+        {!request && !item.unverifiedPrompt && item.kind !== "session" && item.sessionId && (
           <button
             type="button"
             onClick={() => onSession(item.sessionId || undefined, true)}

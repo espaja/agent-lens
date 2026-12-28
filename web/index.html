@@ -19,7 +19,7 @@
             var v = (p.get("view") || "").trim().toLowerCase();
             if (v === "activity") {
               urls = ["/api/matters"];
-            } else if (v !== "usage") {
+            } else if (v === "recent") {
               urls = ["/api/recent-work?view=reading"];
             }
           } else if (path === "/matters" || path.indexOf("/matters/") === 0) {

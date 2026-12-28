@@ -2,12 +2,14 @@ import "../i18n/registerGuide";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Clock, Minus, ShieldAlert, XCircle } from "lucide-react";
 import { t, useLocale } from "../i18n/locale";
+import { ArchitectureMap } from "./architecture/ArchitectureMap";
 import type { TopNavRoute } from "./BountyTopBar";
 
 export interface GuideViewProps { onNavigate?: (route: TopNavRoute) => void; }
-type GuideSectionId = "quick-start" | "diagnostics" | "config" | "shortcuts";
+type GuideSectionId = "architecture" | "quick-start" | "diagnostics" | "config" | "shortcuts";
 
 const GUIDE_SECTIONS: ReadonlyArray<{ id: GuideSectionId; labelKey: string }> = [
+  { id: "architecture", labelKey: "guide.section.architecture" },
   { id: "quick-start", labelKey: "guide.section.quickStart" },
   { id: "diagnostics", labelKey: "guide.section.diagnostics" },
   { id: "config", labelKey: "guide.section.config" },
@@ -28,7 +30,7 @@ const SHORTCUT_ROWS: ReadonlyArray<[string, string]> = [
 
 export function GuideView({ onNavigate }: GuideViewProps) {
   const locale = useLocale();
-  const [activeSection, setActiveSection] = useState<GuideSectionId>("quick-start");
+  const [activeSection, setActiveSection] = useState<GuideSectionId>("architecture");
   const contentRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const tx = (k: string) => t(k, undefined, locale);
@@ -45,12 +47,13 @@ export function GuideView({ onNavigate }: GuideViewProps) {
       const c = contentRef.current;
       if (!c) return;
       const top = c.getBoundingClientRect().top;
-      let current: GuideSectionId = "quick-start";
+      let current: GuideSectionId = "architecture";
       for (const sec of GUIDE_SECTIONS) {
         const el = c.querySelector<HTMLElement>(`[data-guide-section="${sec.id}"]`);
         if (el && el.getBoundingClientRect().top - top <= 72) current = sec.id;
       }
-      setActiveSection((prev) => (prev === current ? prev : current));
+      if (c.scrollTop + c.clientHeight >= c.scrollHeight - 2 && c.scrollTop > 0) current = "shortcuts";
+      setActiveSection(prev => prev === current ? prev : current);
     });
   }, []);
 
@@ -64,8 +67,9 @@ export function GuideView({ onNavigate }: GuideViewProps) {
         ))}
       </nav>
       <div ref={contentRef} tabIndex={0} role="region" aria-label={tx("guide.contentAria")} className="guide-content" onScroll={handleContentScroll}>
+        <ArchitectureMap onNavigate={onNavigate} />
         <div className="guide-prose">
-          <header className="guide-header"><h1 className="guide-h1">{tx("guide.title")}</h1><p className="guide-lead">{tx("guide.subtitle")}</p></header>
+          <header className="guide-header"><h2 className="guide-h1">{tx("guide.title")}</h2><p className="guide-lead">{tx("guide.subtitle")}</p></header>
           <article className="guide-section" data-guide-section="quick-start">
             <div className="guide-section-head">
               <h2 className="guide-h2">{tx("guide.section.quickStart")}</h2>

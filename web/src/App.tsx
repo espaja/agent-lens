@@ -17,11 +17,13 @@ import {
   raceShort,
   startNavHandoffFetch,
 } from "./api/bootFetch";
+import { useDialogSurface } from "./components/ui/useDialogSurface";
 import { BountyTopBar, type TopNavRoute } from "./components/BountyTopBar";
 import type { ManageIntent, TpTheme } from "./types/lens";
 import { t, normalizeLocale, setLocale, useLocale, type Locale } from "./i18n/locale";
 import {
   areRouteChunksLoaded,
+  isQuestionView,
   cancelPendingPostSettlePreload,
   preloadRoute,
   resolveRoute,
@@ -75,8 +77,10 @@ function buildRouteUrl(
     sessionId?: string | null;
     diagnose?: boolean;
     event?: string;
+    attention?: string;
+    clearing?: string;
     reading?: { ref: string; revision: string };
-    turn?: number | null;
+    turn?: number | "latest" | null;
     matterCode?: string | null;
     matterView?: "intake" | null;
   },
@@ -89,8 +93,11 @@ function buildRouteUrl(
     add("session", opts.sessionId);
     if (opts.diagnose) params.set("diagnose", "1");
     add("event", opts.event);
+    add("attention", opts.attention);
+    add("clearing", opts.clearing);
     add("ref", opts.reading?.ref);
     add("revision", opts.reading?.revision);
+    if (opts.turn === "latest" && !opts.reading) params.set("turn", "latest");
     if (typeof opts.turn === "number" && Number.isFinite(opts.turn) && opts.turn > 0) {
       params.set("turn", String(Math.floor(opts.turn)));
     }
@@ -113,12 +120,24 @@ const readTrimParam = (search: string, key: string): string | null => {
   return v || null;
 };
 
+function invalidAttentionLink(search: string) {
+  const params = new URLSearchParams(search);
+  if (!params.has("attention") && !params.has("clearing")) return false;
+  const exact = (key: string) => params.getAll(key).length === 1 ? params.get(key)! : "";
+  const digest = /^[0-9a-f]{40}$/;
+  return !exact("session").trim() || !/^[1-9]\d*$/.test(exact("turn")) || !digest.test(exact("attention")) ||
+    (params.has("clearing") && !digest.test(exact("clearing"))) ||
+    ["ref", "revision", "mockState", "diagnose", "event"].some((key) => params.has(key));
+}
+
 export function App() {
   const locale = useLocale();
   const [theme, setTheme] = useState<TpTheme>(readInitialTheme);
   const [loc, setLoc] = useState<LocationState>(readLocationState);
   const [tabRoute, setTabRoute] = useState<TopNavRoute>(() => resolveRoute(readLocationState().pathname));
-  const [manageIntent, setManageIntent] = useState<ManageIntent | null>(null);
+  const [manageIntent, setManageIntent] = useState<ManageIntent | null>(() =>
+    tabRoute === "manage" && new URLSearchParams(loc.search).get("view") === "checkup" ? { tab: "health" } : null,
+  );
   const [sessionsRefreshTick, setSessionsRefreshTick] = useState(0);
   const navSeqRef = useRef(0);
   const pendingCommitTokenRef = useRef(0);
@@ -166,7 +185,7 @@ export function App() {
       mockState: ms,
       rawMockState: rawMs,
       langParam: normLang ?? rawLang,
-      sessionFilter: params.get("session")?.trim() || null,
+      sessionFilter: params.getAll("session").length === 1 ? params.get("session")?.trim() || null : null,
       turnFilter: parsedTurn,
       matterFilter: params.get("matter")?.trim() || null,
       isReplay: params.has("replay") && !ms,
@@ -174,14 +193,26 @@ export function App() {
     };
   }, [loc.search]);
 
+  const home = activeRoute === "overview" && isQuestionView(loc.search);
+  const [askSelection, setAskSelection] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
+  const closeAsk = useCallback(() => setAsking(false), []);
+  const openAsk = useCallback(() => {
+    if (home) document.querySelector<HTMLTextAreaElement>(".ask-form textarea")?.focus();
+    else setAsking(true);
+  }, [home]);
+  const askDialog = useDialogSurface({open: asking, onClose: closeAsk});
+  const askChunk = useRouteChunkState(asking ? "ask" : null);
+  const QuestionView = askChunk.Component;
   const activeChunkKey: RouteChunkKey = useMemo(() => {
+    if (home) return "ask";
     if (activeRoute === "matters") {
       if (isReplay) return "replay";
       if (isIntake) return "intake";
       return "matters";
     }
     return activeRoute;
-  }, [activeRoute, isReplay, isIntake]);
+  }, [home, activeRoute, isReplay, isIntake]);
 
   const {
     Component: ActiveViewComponent,
@@ -204,6 +235,7 @@ export function App() {
 
   useEffect(() => {
     const onPop = () => {
+      setAsking(false);
       navSeqRef.current += 1;
       const popSeq = navSeqRef.current;
       advanceNavToken();
@@ -269,12 +301,15 @@ export function App() {
         sessionId?: string | null;
         diagnose?: boolean;
         event?: string;
+        attention?: string;
+        clearing?: string;
         reading?: { ref: string; revision: string };
-        turn?: number | null;
+        turn?: number | "latest" | null;
         matterCode?: string | null;
         matterView?: "intake" | null;
       },
     ) => {
+      setAsking(false);
       const nextUrl = buildRouteUrl(route, { mockState, rawMockState, lang: langParam, ...opts });
       const currentUrl = `${window.location.pathname}${window.location.search}`;
       // Re-clicking the already-active URL/route must not trigger unconsumed handoff fetches
@@ -288,7 +323,10 @@ export function App() {
       cancelPendingPostSettlePreload();
       const navToken = advanceNavToken();
       if (nextUrl !== currentUrl) {
-        if (opts?.reading && window.history.state?.fromReading && window.location.pathname === "/sessions") {
+        const recovered = opts?.attention && !opts.clearing && window.location.pathname === "/sessions" &&
+          new URLSearchParams(window.location.search).get("attention") === opts.attention &&
+          new URLSearchParams(window.location.search).has("clearing");
+        if (recovered || (opts?.reading && window.history.state?.fromReading && window.location.pathname === "/sessions")) {
           window.history.replaceState(window.history.state, "", nextUrl);
         } else {
           window.history.pushState(
@@ -306,10 +344,10 @@ export function App() {
       // Kick strictly nav-bound in-flight fetches in parallel with any chunk loading
       let dataPromise: Promise<unknown> | null = null;
       if (!mockState && !hasUrlMockStateParam(nextLoc.search)) {
-        if (route === "overview") {
+        if (route === "overview" && !isQuestionView(nextLoc.search)) {
           dataPromise = Promise.all([
             startNavHandoffFetch("/api/recent-work?view=reading", navToken),
-            startNavHandoffFetch("/api/checkup", navToken),
+            startNavHandoffFetch("/api/checkup?view=summary", navToken),
           ]);
         } else if (route === "matters" && !opts?.matterView) {
           void startNavHandoffFetch("/api/matters/playbooks", navToken);
@@ -324,7 +362,7 @@ export function App() {
             startNavHandoffFetch("/api/manage/inventory?usage=0", navToken),
             startNavHandoffFetch("/api/observer/status", navToken),
             startNavHandoffFetch("/api/bridge/capabilities", navToken),
-            startNavHandoffFetch("/api/checkup", navToken),
+            startNavHandoffFetch("/api/checkup?view=summary", navToken),
           ]);
         }
       }
@@ -371,9 +409,11 @@ export function App() {
       sessionId?: string,
       diagnose?: boolean,
       event?: string,
-      turn?: number,
+      turn?: number | "latest",
       citation?: { ref: string; revision: string },
-    ) => navigate("sessions", { sessionId, diagnose, event, turn, reading: citation }),
+      attention?: string,
+      clearing?: string,
+    ) => navigate("sessions", { sessionId, diagnose, event, turn, reading: citation, attention, clearing }),
     [navigate],
   );
   const handleOverviewCheckup = useCallback(() => {
@@ -400,7 +440,7 @@ export function App() {
     else navigate("overview");
   }, [navigate]);
   const handleChooseTurn = useCallback(
-    (sessionId: string, turn: number) => navigate("sessions", { sessionId, turn, reading }),
+    (sessionId: string, turn?: number) => navigate("sessions", { sessionId, turn, reading }),
     [navigate, reading],
   );
   const handleJumpToManage = useCallback(
@@ -420,7 +460,7 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.key !== "?") return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || !["?", "/"].includes(e.key)) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -435,11 +475,12 @@ export function App() {
         return;
       }
       e.preventDefault();
-      navigate("guide");
+      if (e.key === "/") openAsk();
+      else navigate("guide");
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate]);
+  }, [navigate, openAsk]);
 
   const loadingFallback = activeChunkError ? (
     <div className="state-panel" role="alert">
@@ -463,6 +504,7 @@ export function App() {
     >
       <BountyTopBar
         activeRoute={tabRoute}
+        onAsk={home ? undefined : asking ? closeAsk : openAsk}
         onNavigate={(r) => navigate(r)}
         theme={theme}
         onChangeTheme={setTheme}
@@ -472,6 +514,9 @@ export function App() {
       <main className="al-stage">
         {!ActiveViewComponent ? (
           loadingFallback
+        ) : activeChunkKey === "ask" ? (
+          <ActiveViewComponent key={sessionFilter || "home"} sessionId={sessionFilter}
+            direct={readTrimParam(loc.search,"view")==="run"} />
         ) : activeChunkKey === "overview" ? (
           <section className="bh-shell">
             <div className="bh-stage">
@@ -479,6 +524,7 @@ export function App() {
                 mockState={mockState}
                 onMatter={handleOverviewMatter}
                 onSession={handleOverviewSession}
+                onSessionContext={setAskSelection}
                 onOpenCheckup={handleOverviewCheckup}
               />
             </div>
@@ -496,25 +542,41 @@ export function App() {
             onOpenIntake={handleOpenIntake}
             onJumpToSessionTurn={handleJumpToSessionTurn}
           />
+        ) : activeChunkKey === "sessions" && invalidAttentionLink(loc.search) ? (
+          <div className="state-panel" role="alert">
+            <p>{locale === "zh-CN" ? "请求链接不完整或有冲突，无法核实原轮次。" :
+              "The request link is incomplete or conflicting. The original turn couldn’t be verified."}</p>
+            <a className="mt-btn" href={"/?view=activity&" +
+              (new URLSearchParams(loc.search).has("clearing") ? "panel=cleared&" : "") + "lang=" + locale}>
+              {locale === "zh-CN" ? "返回注意力队列" : "Back to Attention"}
+            </a>
+          </div>
         ) : activeChunkKey === "sessions" ? (
           <ActiveViewComponent
+            key={readTrimParam(loc.search, "attention") ? [sessionFilter, turnFilter, readTrimParam(loc.search, "attention"),
+              readTrimParam(loc.search, "clearing")].join("|") : "sessions"}
             eventFocus={readTrimParam(loc.search, "event")}
             diagnose={readTrimParam(loc.search, "diagnose") === "1"}
             mockState={mockState}
             sessionFilter={sessionFilter}
             turnFilter={turnFilter}
+            attentionId={!reading ? readTrimParam(loc.search, "attention") : null}
+            clearingId={!reading ? readTrimParam(loc.search, "clearing") : null}
+            onRecovered={handleOverviewSession}
+            latestTurn={!reading && readTrimParam(loc.search, "turn") === "latest"}
             refreshTick={sessionsRefreshTick}
             onClearFilter={handleClearSessionFilter}
             reading={reading}
             onBackToReading={handleBackToReading}
             onChooseTurn={handleChooseTurn}
+            onSessionContext={setAskSelection}
             onJumpToManage={handleJumpToManage}
             onJumpToMatter={handleJumpToMatter}
           />
         ) : activeChunkKey === "manage" ? (
           <ActiveViewComponent
             active={true}
-            escapeSuppressed={false}
+            escapeSuppressed={asking}
             refreshTick={0}
             intent={manageIntent}
             onConsumeIntent={handleConsumeManageIntent}
@@ -524,6 +586,12 @@ export function App() {
         ) : activeChunkKey === "guide" ? (
           <ActiveViewComponent onNavigate={navigate} />
         ) : null}
+        {asking && <div ref={askDialog.surfaceRef} className="ask-layer" tabIndex={-1} role="dialog" aria-modal="true"
+          aria-label={locale==="zh-CN"?"问 Backread":"Ask Backread"}>
+          {QuestionView ? <QuestionView sessionId={activeRoute==="sessions" ? sessionFilter ?? askSelection : askSelection} onExit={closeAsk} context={activeRoute}/> :
+            askChunk.error ? <button className="mt-btn" type="button" onClick={askChunk.retry}>{t("common.action.retry",undefined,locale)}</button> :
+            <p role="status">{t("common.status.loading",undefined,locale)}</p>}
+        </div>}
       </main>
     </div>
   );

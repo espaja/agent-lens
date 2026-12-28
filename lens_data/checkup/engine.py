@@ -37,6 +37,7 @@ from .provenance import (
     save_suppression_entry,
     size_to_bucket,
 )
+from .regressions import scan_regressions
 from .scanners import (
     DEFAULT_BACKUP_COUNT_THRESHOLD,
     DEFAULT_DIR_SIZE_THRESHOLD_BYTES,
@@ -365,6 +366,7 @@ def _package_compressed_view(
     profiler_summary: Mapping[str, Any],
     self_storage: Mapping[str, Any],
     workspace_count: int,
+    regression_review: Optional[Mapping[str, Any]],
     overdue_days: float = DEFAULT_OVERDUE_DAYS,
     snapshot_wakeups: Optional[Mapping[str, Mapping[str, Any]]] = None,
     woken_events_out: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -372,7 +374,12 @@ def _package_compressed_view(
     unverified_previous_keys: Optional[Sequence[str]] = None,
     scan_failures: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
-    failure_list = [dict(f) for f in scan_failures if isinstance(f, Mapping)]
+    # Older snapshots can contain diagnostic text from tools. Treat it as
+    # untrusted when showing the cause of an incomplete scan.
+    failure_list = [
+        {k: scrub_sensitive_text(v) if isinstance(v, str) else v for k, v in f.items()}
+        for f in scan_failures if isinstance(f, Mapping)
+    ]
     active, suppressed, weekly_delta = apply_suppressions_and_delta(
         raw_findings,
         suppressions,
@@ -440,6 +447,7 @@ def _package_compressed_view(
         "overdueDaysThreshold": overdue_days,
         "overdue": stale,
         "workspaceCount": workspace_count,
+        "regressionReview": regression_review,
         "summary": {
             "totalActiveCount": len(active_list),
             "lowRiskCount": len(low_risk_items),
@@ -565,6 +573,8 @@ def run_checkup(
         )
     )
 
+    regression_review = scan_regressions(eff_home, ws_list)
+
     # 6. Orphan dev/MCP processes
     all_raw.extend(
         scan_orphan_processes(
@@ -679,6 +689,7 @@ def run_checkup(
             profiler_summary=profiler_summary,
             self_storage=self_storage,
             workspace_count=len(ws_list),
+            regression_review=regression_review,
             woken_events_out=woken_events,
             retired_keys_out=retired_keys,
             unverified_previous_keys=unverified_prev_keys,
@@ -691,6 +702,7 @@ def run_checkup(
                 "scannedAt": ts_to_iso(eff_now),
                 "scannedAtTs": eff_now,
                 "workspaceCount": len(ws_list),
+                "regressionReview": regression_review,
                 "scanContext": {
                     "homeDir": str(eff_home),
                     "codeRoot": str(eff_code),
@@ -856,6 +868,7 @@ def load_checkup_view(
         previous_scanned_at=str(snap.get("previousScannedAt") or ""),
         profiler_summary=snap.get("profilerSummary") if isinstance(snap.get("profilerSummary"), dict) else {},
         self_storage=snap.get("selfStorage") if isinstance(snap.get("selfStorage"), dict) else {"totalBytes": 0, "locations": []},
+        regression_review=snap.get("regressionReview"),
         workspace_count=int(snap.get("workspaceCount") or 0),
         overdue_days=overdue_days,
         snapshot_wakeups=snap_wakeups,

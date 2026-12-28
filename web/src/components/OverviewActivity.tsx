@@ -1,6 +1,6 @@
 import "../i18n/registerAttention";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, ArrowUpRight, ChevronRight, CircleAlert, Clock3, Pin, Search } from "lucide-react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowRight, ChevronRight, CircleAlert, Clock3, Pin, Search, SlidersHorizontal } from "lucide-react";
 import { fetchAttention, fetchBridgeCapabilities } from "../api/attentionClient";
 import {
   consumeBootOrNav,
@@ -13,11 +13,13 @@ import {
 import { fetchMatters } from "../api/mattersClient";
 import { useLocale } from "../i18n/locale";
 import { notifyRouteSettled } from "../routeRegistry";
-import type { AttentionProjectionResponse, BridgeCapabilitiesResponse } from "../types/attention";
+import type { AttentionProjectionResponse, BridgeCapabilitiesResponse, Intervention } from "../types/attention";
 import type { MatterProfileItem, MattersListResponse } from "../types/matters";
+import { queueEntries, requestStatus } from "../utils/attention";
 import { localized } from "../utils/matterCopy";
-import { AttentionEvidence } from "./AttentionEvidence";
-import { AttentionQueue } from "./AttentionQueue";
+import { AttentionQueue, type QueueSelection } from "./AttentionQueue";
+import { AttentionPanels } from "./IgnoredRequests";
+import { useRequestIgnore } from "./RequestIgnore";
 import {
   TracePanel,
   agent,
@@ -31,7 +33,6 @@ import {
   workspace,
   type Feed,
   type OverviewProps,
-  type Session,
 } from "./ToolTrace";
 
 export interface OverviewActivityProps {
@@ -41,6 +42,7 @@ export interface OverviewActivityProps {
   onStatusChange: (status: { hasAnyError: boolean; lastUpdatedIso: string }) => void;
   onMatter: OverviewProps["onMatter"];
   onSession: OverviewProps["onSession"];
+  onSessionContext?: OverviewProps["onSessionContext"];
 }
 
 export const OverviewActivity = memo(function OverviewActivity({
@@ -50,6 +52,7 @@ export const OverviewActivity = memo(function OverviewActivity({
   onStatusChange,
   onMatter,
   onSession,
+  onSessionContext,
 }: OverviewActivityProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
@@ -87,15 +90,17 @@ export const OverviewActivity = memo(function OverviewActivity({
   const initialMattersDoneRef = useRef(Boolean(initialStaged.matters));
   const initialBridgeDoneRef = useRef(Boolean(initialStaged.bridge));
   const [selected, setSelected] = useState("");
-  const [selectedAttentionKey, setSelectedAttentionKey] = useState("");
-  const [wsFilter, setWsFilter] = useState("");
+  const [selection, setSelection] = useState<QueueSelection | null>(null);
+  const [wsFilter, setWsFilter] = useState<AttentionProjectionResponse["workspaces"][number] | null>(null);
   const [triageAgentFilter, setTriageAgentFilter] = useState("");
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("");
   const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
   const [limit, setLimit] = useState(6);
-  const panel = useRef<HTMLDivElement>(null);
-  const evidenceRef = useRef<HTMLDivElement>(null);
+  const [sessionFiltersOpen, setSessionFiltersOpen] = useState(false);
+  const sessionFilterId = useId();
+  const refreshAttention = useRef<() => void>(() => {});
+  const ignore = useRequestIgnore(() => refreshAttention.current());
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -123,6 +128,25 @@ export const OverviewActivity = memo(function OverviewActivity({
           if (!signal.aborted) setBridgeCaps(null);
         });
     }
+
+    // A pre-click poll or navigation handoff must not restore an ignored row.
+    let requestRevision = 0;
+    const readAttention = async (allowHandoff = false) => {
+      const revision = ++requestRevision;
+      try {
+        const initial = allowHandoff
+          ? await consumeNavHandoff<AttentionProjectionResponse>("/api/attention", signal, navTok)
+          : null;
+        const data = initial ?? await fetchAttention(mockState, signal);
+        if (!signal.aborted && revision === requestRevision) {
+          setAttention(data);
+          setAttentionError(false);
+        }
+      } catch {
+        if (!signal.aborted && revision === requestRevision) setAttentionError(true);
+      }
+    };
+    refreshAttention.current = () => void readAttention();
 
     const refresh = async () => {
       if (!document.hidden) {
@@ -157,25 +181,7 @@ export const OverviewActivity = memo(function OverviewActivity({
               }),
           );
         }
-        if (!skipAttn) {
-          const attnP = allowHandoff
-            ? consumeNavHandoff<AttentionProjectionResponse>("/api/attention", signal, navTok).then(
-                (d) => d ?? fetchAttention(mockState, signal),
-              )
-            : fetchAttention(mockState, signal);
-          tasks.push(
-            attnP
-              .then((data) => {
-                if (!signal.aborted) {
-                  setAttention(data);
-                  setAttentionError(false);
-                }
-              })
-              .catch(() => {
-                if (!signal.aborted) setAttentionError(true);
-              }),
-          );
-        }
+        if (!skipAttn) tasks.push(readAttention(allowHandoff));
         if (!skipMatters) {
           const mattersP = allowHandoff
             ? consumeBootOrNav<MattersListResponse>("/api/matters", signal, navTok).then(
@@ -230,6 +236,14 @@ export const OverviewActivity = memo(function OverviewActivity({
     };
   }, [tick, mockState, onBusy]);
 
+  useEffect(() => {
+    const recheck = () => {
+      if (!document.hidden) refreshAttention.current();
+    };
+    document.addEventListener("visibilitychange", recheck);
+    return () => document.removeEventListener("visibilitychange", recheck);
+  }, []);
+
   const hasAnyError = activityError || attentionError || ledgerError;
   const lastUpdatedIso = attention?.scannedAt || feed?.scannedAt || "";
 
@@ -250,27 +264,47 @@ export const OverviewActivity = memo(function OverviewActivity({
         ),
     [profiles],
   );
+  const due = priorities.filter((m) => m.needsMeReason);
+  const suggestions = priorities.filter((m) => !m.needsMeReason);
   const sessions = feed?.sessions ?? [];
-  const attentionItems = attention?.items ?? [];
+  // The visible queue follows the same deadline as the menu and the reader,
+  // even while the next Activity scan is in flight.
+  const [ageTick, setAgeTick] = useState(0);
+  const { attentionItems, nextDeadline } = useMemo(() => {
+    let nextDeadline = Infinity;
+    const now = Date.now();
+    const ageRequest = (request: Intervention): Intervention | undefined => {
+      const status = requestStatus(request, now);
+      if (status === "gone") return undefined;
+      if (status === "waiting" || request.kind === "question") {
+        nextDeadline = Math.min(nextDeadline, request.expiresAt * 1000);
+      }
+      return status === request.status ? request : { ...request, status };
+    };
+    const attentionItems = (attention?.items ?? []).map((item) => {
+      if (!item.intervention && !item.otherInterventions) return item;
+      return {
+        ...item,
+        intervention: item.intervention && ageRequest(item.intervention),
+        otherInterventions: item.otherInterventions?.map(ageRequest).filter((r) => r !== undefined),
+      };
+    });
+    return { attentionItems, nextDeadline };
+  }, [attention, ageTick]);
+  useEffect(() => {
+    if (!Number.isFinite(nextDeadline)) return;
+    // Re-arm on ageTick if an early callback leaves the deadline unchanged.
+    const age = () => setAgeTick((n) => n + 1);
+    const timer = window.setTimeout(age, Math.max(0, Math.ceil(nextDeadline - Date.now())));
+    document.addEventListener("visibilitychange", age);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", age);
+    };
+  }, [nextDeadline, ageTick]);
   const triageAgents = useMemo(
     () => Array.from(new Set(attentionItems.map((it) => it.agent).filter(Boolean))),
     [attentionItems],
-  );
-  const filteredAttention = useMemo(
-    () =>
-      attentionItems.filter(
-        (it) =>
-          (!wsFilter || it.workspaceId === wsFilter) &&
-          (!triageAgentFilter || it.agent === triageAgentFilter),
-      ),
-    [attentionItems, wsFilter, triageAgentFilter],
-  );
-  const activeAttention = useMemo(
-    () =>
-      filteredAttention.find((it) => it.compositeKey === selectedAttentionKey) ??
-      filteredAttention[0] ??
-      null,
-    [filteredAttention, selectedAttentionKey],
   );
   const degradedSources = useMemo(() => {
     const out: string[] = [];
@@ -295,15 +329,6 @@ export const OverviewActivity = memo(function OverviewActivity({
     return parts;
   }, [activityError, attentionError, ledgerError, feed?.scannedAt, attention?.scannedAt, matters, zh]);
 
-  const handleSelectAttention = (compositeKey: string) => {
-    setSelectedAttentionKey(compositeKey);
-    if (typeof window !== "undefined" && window.innerWidth <= 900) {
-      window.requestAnimationFrame(() =>
-        evidenceRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
-      );
-    }
-  };
-
   const apps = useMemo(() => Array.from(new Set(sessions.map((s) => s.sourceApp))), [sessions]);
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -322,24 +347,93 @@ export const OverviewActivity = memo(function OverviewActivity({
   const issues = useMemo(() => matches.filter(needsReview), [matches]);
   const history = useMemo(() => matches.filter((s) => s.activity?.failures), [matches]);
   const results = filter === "issues" ? issues : filter === "history" ? history : matches;
+  const showIssueFilters = filter !== "all" || issues.length > 0 || history.length > 0;
   const active = useMemo(
-    () => results.find((s) => s.id === selected) ?? results.find(needsReview) ?? results[0],
+    () => results.find((s) => s.id === selected),
     [results, selected],
   );
-  const recent = sessions[0];
+  useEffect(() => {
+    onSessionContext?.(active?.id ?? null);
+    return () => onSessionContext?.(null);
+  }, [active?.id, onSessionContext]);
   const activeLinks = useMemo(
     () => (active ? profiles.filter((m) => m.linkedSessionIds?.includes(active.id)) : []),
     [active, profiles],
   );
 
-  const focusSession = (session: Session) => {
-    setSelected(session.id);
-    window.requestAnimationFrame(() => panel.current?.scrollIntoView({ block: "nearest" }));
-  };
+  const stale = attentionError || !!attention?.sourceStatus.liveInbox.error || !!attention?.sourceStatus.activity.error;
+  const entries = useMemo(() => queueEntries(attentionItems, stale), [attentionItems, stale]);
+  const waitingSessions = new Set(entries.filter((entry) => entry.level === "waiting").map((entry) => entry.request?.sessionId));
+  const queue = (historyButton?: ReactNode) => attention && (
+    <AttentionQueue
+      entries={entries}
+      history={historyButton}
+      stale={stale}
+      selection={selection}
+      onSelect={setSelection}
+      workspaces={attention.workspaces}
+      workspaceFilter={wsFilter}
+      onWorkspaceFilterChange={setWsFilter}
+      agentFilter={triageAgentFilter}
+      onAgentFilterChange={setTriageAgentFilter}
+      agentOptions={triageAgents}
+      actions={ignore}
+      batchUnavailable={!!mockState || stale || attention.counts.ignored == null}
+      mockState={mockState}
+      bridgeCaps={bridgeCaps}
+      matters={profiles}
+      onMatter={onMatter}
+      onSession={onSession}
+    />
+  );
   const reset = () => {
     setSelected("");
     setLimit(6);
   };
+
+  const sessionFiltered = !!source || filter !== "all";
+  const canFilterSessions = sessionFiltered || sessionFiltersOpen || apps.length > 1 || showIssueFilters;
+  const allMatters = (
+    <button type="button" onClick={() => onMatter()}>
+      {zh ? "全部事项" : "All matters"}
+      <ArrowRight size={14} aria-hidden="true" />
+    </button>
+  );
+  const [expandDue, setExpandDue] = useState(false);
+  const matterRows = (list: MatterProfileItem[], expanded = false) => (
+    <div className="br-priorities">
+      {list.slice(0, expanded ? list.length : 3).map((m) => (
+        <button className="br-priority" key={m.code} onClick={() => onMatter(m.code)}>
+          <span className="br-meta">
+            {m.needsMeReason ? (
+              <><CircleAlert size={13} />{m.needsMeReason === "blocker"
+                ? (zh ? "有阻塞" : "Blocked") : (zh ? "到期跟进" : "Follow-up due")} · </>
+            ) : m.isPinned ? (
+              <Pin size={13} />
+            ) : (
+              <Clock3 size={13} />
+            )}
+            {m.projectGroup || m.scopeLabel || m.category || (zh ? "事项" : "Matter")} ·{" "}
+            {when(new Date(m.updatedAt * 1000).toISOString(), zh)}
+            {m.linkedSessionCount > 0 &&
+              (zh
+                ? ` · ${m.linkedSessionCount} 个会话`
+                : ` · ${m.linkedSessionCount} session${m.linkedSessionCount === 1 ? "" : "s"}`)}
+          </span>
+          <strong>{m.displayTitle}</strong>
+          <span className="br-next">
+            {(m.hasOpenBlocker && m.latestBlockerSummary) ||
+              (m.needsMeReason === "wake_due" && m.wakeCondition) ||
+              m.nextAction ||
+              m.wakeCondition ||
+              m.currentBrief ||
+              m.doneWhen}
+          </span>
+          <ChevronRight size={16} />
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <>
@@ -362,158 +456,35 @@ export const OverviewActivity = memo(function OverviewActivity({
               : `. Showing previous results (${staleNoticeParts.join(", ")}).`)}
         </div>
       )}
-      <div>
-        {attentionItems.length > 0 && (
-          <div className="br-triage-layout" data-slot="attention-triage-workbench">
-            <AttentionQueue
-              items={filteredAttention}
-              selectedKey={activeAttention?.compositeKey ?? ""}
-              onSelect={handleSelectAttention}
-              workspaces={attention?.workspaces ?? []}
-              workspaceFilter={wsFilter}
-              onWorkspaceFilterChange={setWsFilter}
-              agentFilter={triageAgentFilter}
-              onAgentFilterChange={setTriageAgentFilter}
-              agentOptions={triageAgents}
-            />
-            <div ref={evidenceRef}>
-              <AttentionEvidence
-                item={activeAttention}
-                mockState={mockState}
-                bridgeCaps={bridgeCaps}
-                matters={profiles}
-                onMatter={onMatter}
-                onSession={onSession}
-              />
-            </div>
+      <div className="br-activity">
+        {attention && (
+          <div data-slot="attention-triage-workbench">
+            {ignore.feedback}
+            {!mockState && attention.counts.ignored !== undefined ? (
+              <AttentionPanels attention={attention} actions={ignore} stale={stale} waiting={waitingSessions.size}
+                onRetry={() => refreshAttention.current()} onSession={onSession}>
+                {queue}
+              </AttentionPanels>
+            ) : queue()}
           </div>
         )}
-        {recent && (
-          <button
-            className="br-latest"
-            onClick={() => {
-              setQuery("");
-              setSource("");
-              setFilter("all");
-              setLimit(6);
-              focusSession(recent);
-            }}
-          >
-            <span>{zh ? "最近更新" : "Most recent"}</span>
-            <strong>{title(recent)}</strong>
-            <span>
-              {agent(recent)} · {when(recent.lastModifiedIso, zh)}
-            </span>
-            <ArrowUpRight size={14} />
-          </button>
+        {due.length > 0 && (
+          <section className="br-resume br-due">
+            <div className="br-between br-section">
+              <h2>{zh ? "需跟进的事项" : "Matters to follow up"} · {due.length}</h2>
+              {allMatters}
+            </div>
+            {matterRows(due, expandDue)}
+            {due.length > 3 && <button type="button" className="br-review-more" aria-expanded={expandDue}
+              onClick={() => setExpandDue(!expandDue)}>
+              {expandDue ? zh ? "收起" : "Show less" : zh ? "还有 "+(due.length-3)+" 件需跟进" : "Show "+(due.length-3)+" more follow-ups"}
+            </button>}
+          </section>
         )}
-        <div className="br-grid">
-          <section>
-            <div className="br-between br-section">
-              <h2>{zh ? "接着做" : "Pick up where you left off"}</h2>
-              <button onClick={() => onMatter()}>
-                {zh ? "全部事项" : "All matters"}
-                <ArrowRight size={14} />
-              </button>
-            </div>
-            <div className="br-priorities">
-              {!matters && !ledgerError && <div className="br-loading" />}
-              {matters && !priorities.length && (
-                <button onClick={() => onMatter()}>
-                  {zh ? "还没有待办事项，去添加" : "Add your first open matter"}
-                  <ArrowRight size={14} />
-                </button>
-              )}
-              {priorities.slice(0, 3).map((m) => (
-                <button className="br-priority" key={m.code} onClick={() => onMatter(m.code)}>
-                  <span className="br-meta">
-                    {m.needsMeReason ? (
-                      <CircleAlert size={13} />
-                    ) : m.isPinned ? (
-                      <Pin size={13} />
-                    ) : (
-                      <Clock3 size={13} />
-                    )}
-                    {m.projectGroup || m.scopeLabel || m.category || (zh ? "事项" : "Matter")} ·{" "}
-                    {when(new Date(m.updatedAt * 1000).toISOString(), zh)}
-                    {m.linkedSessionCount > 0 &&
-                      (zh
-                        ? ` · ${m.linkedSessionCount} 个会话`
-                        : ` · ${m.linkedSessionCount} session${m.linkedSessionCount === 1 ? "" : "s"}`)}
-                  </span>
-                  <strong>{m.displayTitle}</strong>
-                  <span className="br-next">
-                    {(m.hasOpenBlocker && m.latestBlockerSummary) ||
-                      m.nextAction ||
-                      m.wakeCondition ||
-                      m.currentBrief ||
-                      m.doneWhen}
-                  </span>
-                  <ChevronRight size={16} />
-                </button>
-              ))}
-            </div>
-          </section>
-          <section ref={panel}>
-            <div className="br-between br-section">
-              <h2>{zh ? "调用追踪" : "Tool trace"}</h2>
-              {active && <span className="br-muted">{when(active.lastModifiedIso, zh)}</span>}
-            </div>
-            {active ? (
-              <TracePanel
-                key={active.id}
-                session={active}
-                onMatter={onMatter}
-                onSession={onSession}
-                links={activeLinks}
-              />
-            ) : !feed && !activityError ? (
-              <div className="br-loading" />
-            ) : (
-              <p>{zh ? "没有可查看的会话" : "No matching sessions"}</p>
-            )}
-          </section>
-        </div>
         <section className="br-recent">
-          <div className="br-between br-section">
+          <div className="br-recent-head">
             <h2>{zh ? "最近会话" : "Recent sessions"}</h2>
-            <button onClick={() => onSession()}>
-              {zh ? "对话归档" : "Archive"}
-              <ArrowRight size={14} />
-            </button>
-          </div>
-          <div className="br-between br-filters">
-            <div className="br-segments">
-              {(["all", "issues", "history"] as const).map((key, i) => (
-                <button
-                  key={key}
-                  aria-pressed={filter === key}
-                  onClick={() => {
-                    setFilter(key);
-                    reset();
-                  }}
-                >
-                  {(zh ? ["全部", "末尾异常", "有过报错"] : ["All", "Check last step", "Any error"])[i]}{" "}
-                  <span>{[matches, issues, history][i].length}</span>
-                </button>
-              ))}
-            </div>
             <div className="br-search">
-              <select
-                value={source}
-                aria-label="Agent"
-                onChange={(e) => {
-                  setSource(e.target.value);
-                  reset();
-                }}
-              >
-                <option value="">{zh ? "所有 Agent" : "All agents"}</option>
-                {apps.map((app) => (
-                  <option key={app} value={app}>
-                    {names[app] ?? app}
-                  </option>
-                ))}
-              </select>
               <label>
                 <Search size={15} />
                 <input
@@ -528,33 +499,111 @@ export const OverviewActivity = memo(function OverviewActivity({
                 />
               </label>
             </div>
+            {canFilterSessions && (
+              <button type="button" className="br-session-filter" aria-expanded={sessionFiltersOpen || sessionFiltered}
+                aria-controls={sessionFilterId}
+                onClick={() => {
+                  if (sessionFiltered) { setSource(""); setFilter("all"); reset(); }
+                  setSessionFiltersOpen(!sessionFiltered && !sessionFiltersOpen);
+                }}>
+                <SlidersHorizontal size={15} aria-hidden="true" />
+                {sessionFiltered ? (zh ? "清除筛选" : "Clear filters") : (zh ? "筛选" : "Filter")}
+              </button>
+            )}
+            <button type="button" className="br-open-archive" onClick={() => onSession()}>
+              {zh ? "对话归档" : "Archive"}
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          </div>
+          {!activityError && showIssueFilters && !sessionFiltersOpen && filter === "all" && (
+            <div className="br-review-next">
+              <span>{issues.length ? (zh ? "最后一步报错或中断" : "The last step failed or stopped")
+                : (zh ? "有过报错，结果待核对" : "Recorded errors to review")} · {issues.length || history.length}</span>
+              <button type="button" onClick={() => {
+                const first = issues[0] || history[0];
+                if (!first) return;
+                setFilter(issues.length ? "issues" : "history");
+                setLimit(6);
+                setSelected(first.id);
+                window.requestAnimationFrame(() => {
+                  const row = document.querySelector<HTMLElement>(".br-recent .br-row[aria-expanded=true]");
+                  row?.focus({ preventScroll: true });
+                  row?.scrollIntoView({block:"nearest"});
+                });
+              }}>{zh ? "检查第一条" : "Inspect first trace"} <ArrowRight size={14} aria-hidden="true" /></button>
+            </div>
+          )}
+          <div id={sessionFilterId} className="br-between br-filters" hidden={!canFilterSessions || !(sessionFiltersOpen || sessionFiltered)}>
+            {showIssueFilters && <div className="br-segments">
+              {(["all", "issues", "history"] as const).map((key, i) => (
+                (key === "all" || key === filter || [matches, issues, history][i].length > 0) && <button
+                  key={key}
+                  aria-pressed={filter === key}
+                  onClick={() => {
+                    setFilter(key);
+                    reset();
+                  }}
+                >
+                  {(zh ? ["全部", "末尾异常", "有过报错"] : ["All", "Check last step", "Any error"])[i]}{" "}
+                  <span>{[matches, issues, history][i].length}</span>
+                </button>
+              ))}
+            </div>}
+            <div className="br-search">
+              {(apps.length > 1 || source) && <select
+                value={source}
+                aria-label="Agent"
+                onChange={(e) => {
+                  setSource(e.target.value);
+                  reset();
+                }}
+              >
+                <option value="">{zh ? "所有 Agent" : "All agents"}</option>
+                {source && !apps.includes(source) && <option value={source}>{names[source] ?? source}</option>}
+                {apps.map((app) => (
+                  <option key={app} value={app}>
+                    {names[app] ?? app}
+                  </option>
+                ))}
+              </select>}
+            </div>
           </div>
           <div className="br-rows">
             {results.slice(0, limit).map((s) => (
-              <button
-                className="br-row"
-                key={s.id}
-                aria-pressed={s.id === active?.id}
-                onClick={() => focusSession(s)}
-              >
-                <span className="br-agent">{agent(s)}</span>
-                <strong>{title(s)}</strong>
-                <span title={s.workspaceLabel}>{workspace(s, zh)}</span>
-                <span className={needsReview(s) ? "br-alert" : ""}>
-                  {needsReview(s) && <CircleAlert size={14} />}
-                  {stateLabel(s, zh)}
-                </span>
-                <span>
-                  {s.activity?.latest?.tool === "agent"
-                    ? zh
-                      ? "接口请求"
-                      : "API request"
-                    : s.activity?.latest?.tool || "—"}
-                </span>
-                <time>{when(s.lastModifiedIso, zh)}</time>
-              </button>
+              <Fragment key={s.id}>
+                <button
+                  type="button" className="br-row" title={zh ? "展开或收起调用追踪" : "Toggle tool trace"}
+                  aria-expanded={s.id === active?.id}
+                  onClick={() => setSelected(s.id === active?.id ? "" : s.id)}
+                >
+                  <span className="br-agent">{agent(s)}</span>
+                  <strong>{title(s)}</strong>
+                  <span title={s.workspaceLabel}>{workspace(s, zh)}</span>
+                  <span className={needsReview(s) ? "br-alert" : ""}>
+                    {needsReview(s) && <CircleAlert size={14} />}
+                    {stateLabel(s, zh)}
+                  </span>
+                  <span>
+                    {s.activity?.latest?.tool === "agent"
+                      ? zh
+                        ? "接口请求"
+                        : "API request"
+                      : s.activity?.latest?.tool || "—"}
+                  </span>
+                  <time>{when(s.lastModifiedIso, zh)}</time>
+                  <ChevronRight size={14} className="br-row-caret" aria-hidden="true" />
+                </button>
+                {s.id === active?.id && (
+                  <section className="br-session-trace" aria-label={zh ? "调用追踪" : "Tool trace"}>
+                    <TracePanel session={s} links={activeLinks} onMatter={onMatter} onSession={onSession} />
+                  </section>
+                )}
+              </Fragment>
             ))}
-            {feed && !results.length && <p>{zh ? "没有符合条件的会话" : "No matching sessions"}</p>}
+            {!feed && !activityError && <p role="status">{zh ? "正在读取会话…" : "Loading sessions…"}</p>}
+            {feed && !results.length && <p>{sessions.length
+              ? zh ? "没有符合条件的会话" : "No matching sessions"
+              : zh ? "暂无最近会话" : "No recent sessions"}</p>}
           </div>
           {results.length > limit && (
             <button className="br-more" onClick={() => setLimit((n) => n + 12)}>
@@ -562,6 +611,15 @@ export const OverviewActivity = memo(function OverviewActivity({
             </button>
           )}
         </section>
+        {suggestions.length > 0 && (
+          <section className="br-resume br-suggestions">
+            <div className="br-between br-section">
+              <h2>{zh ? "接着做" : "Pick up where you left off"}</h2>
+              {allMatters}
+            </div>
+            {matterRows(suggestions)}
+          </section>
+        )}
       </div>
     </>
   );

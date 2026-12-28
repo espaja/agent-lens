@@ -36,6 +36,14 @@ def format_checkup_text(view: Mapping[str, Any]) -> str:
         f"Delta: new={d.get('newCount', 0)}, woken={d.get('wokenCount', 0)}, persisting={d.get('persistingCount', 0)}, resolved={d.get('resolvedCount', 0)}, unverified={unverified_cnt}",
         f"Session Evidence: sessions={prof.get('matchedSessions', 0)}, rules-preload=~{prof.get('rulesPreloadTokensPerTurn', 0)} tok/turn, zombies={prof.get('zombieMountCount', 0)}, recurring-failures={prof.get('recurringFailureCount', 0)}",
     ]
+    review = view.get("regressionReview")
+    if review:
+        lines.append(f"CI review (latest {review['limit']} commits per repo, untested candidates)")
+        for repo in review["repos"]:
+            lines.append(f"  {repo['label']} @ {repo['head'][:10]} · {len(repo['pairs'])} pairs"
+                         f" · {repo['examined']} commits · {repo['missingParent']} missing parents")
+        for label in review["unavailable"]:
+            lines.append(f"  {label} · history unavailable")
     if scan_incomplete:
         scopes = ", ".join(
             f"{sf.get('scope') or 'scan'}({sf.get('displayPath') or sf.get('keyPrefix') or sf.get('error') or 'err'})"
@@ -76,6 +84,12 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--gemini-dir", "--antigravity-dir", dest="gemini_dir", default=None)
         p.add_argument("--agent-lens-home", default=None)
 
+    guard = sub.add_parser("guard", help="Check committed Python or compare a fix with its parent and HEAD")
+    guard.add_argument("--repo", help="Local Git worktree, defaults to the current directory")
+    guard.add_argument("--fix", help="Single-parent fix commit (hexadecimal)")
+    guard.add_argument("--expect-head", help="Require the exact HEAD recorded by Checkup")
+    guard.add_argument("--json", dest="as_json", action="store_true")
+
     p_run = sub.add_parser("run", help="Run deterministic checkup and persist snapshot (default)")
     _add_common(p_run)
     p_run.add_argument("--days", type=float, default=14.0)
@@ -105,13 +119,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def cli_main(argv: Optional[Sequence[str]] = None) -> int:
     eff_argv = list(argv) if argv is not None else sys.argv[1:]
-    known_sub = {"run", "status", "suppress", "unsuppress", "handoff"}
+    known_sub = {"guard", "run", "status", "suppress", "unsuppress", "handoff"}
     if not eff_argv or (eff_argv[0] not in known_sub and eff_argv[0] not in ("-h", "--help")):
         eff_argv = ["run", *eff_argv]
 
     parser = _build_parser()
     args = parser.parse_args(eff_argv)
     action = getattr(args, "action", "run") or "run"
+
+    if action == "guard":
+        from .guard import guard_main
+        return guard_main(args)
 
     if action == "status":
         res = load_checkup_view(

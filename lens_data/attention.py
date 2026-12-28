@@ -5,13 +5,21 @@ from __future__ import annotations
 import hashlib
 import pathlib
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .activity import recent_sessions
+from .attention_ignores import (
+    RequestChoices, change_request_choice, change_selected_choices, ignored_request_ids, occurrence_marker,
+    recover_cleared_request, request_choices, valid_request_key,
+)
+from .clearance_history import Anchor, load_anchors, read_with_anchors, scan_clearances
 from .command_risk import analyze_command_risk
 from .config_scanner import scan_workspaces
 from .goals.attribution import read_open_goal_alerts
-from .live_inbox import read_live_observations
+from .live_inbox import without_prompts
+from .intervention import (
+    RECENT_CLEAR_SECONDS, SETTLE_SECONDS, ClearedRequest, NativeSignal, event_prefix, intervention_for_item, menu_projection, prompt_marker,
+)
 from .observation import canonical_session_key
 from .schema import parse_iso_timestamp, scrub_sensitive_text, ts_to_iso
 from .session_store import SessionStore
@@ -160,7 +168,7 @@ def _project_live_item(
     sess: Dict[str, Any],
     workspaces: Sequence[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    latest = sess["latestEvent"]
+    latest = sess.get("openPrompt") or sess["latestEvent"]
     sk = str(sess["sessionKey"])
     ws_id, ws_lbl = _workspace_from_cwd(str(latest.get("cwd") or ""), workspaces)
     cmd = str(latest.get("command") or "")
@@ -236,12 +244,26 @@ def _project_goal_alert(alert: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _detached_reminder(anchor: Anchor) -> dict:
+    """Only an explicit Restore may create a reminder without a verified original."""
+    return {
+        "compositeKey": "restored:" + anchor.key, "kind": "live_observation", "id": anchor.sid,
+        "sessionId": anchor.sid, "revision": anchor.key, "agent": anchor.agent, "workspaceId": "unassigned",
+        "workspaceLabel": "", "title": "", "detail": "", "attention": "review_required",
+        "execution": "unknown", "freshness": "unavailable", "signalSource": anchor.source,
+        "severity": "normal", "openIncidentCount": 1, "updatedAt": ts_to_iso(anchor.observed),
+        "intervention": anchor.reminder(), "allowedActions": [],
+    }
+
+
 def build_attention_projection(
     store: SessionStore,
     *,
     allowed_repos: Sequence[pathlib.Path] = (),
     agent_lens_home: Optional[pathlib.Path] = None,
     session_limit: int = 60,
+    include_ignored: bool = False,
+    on_new_clearance: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Build strictly read-only unified Attention projection with independent source status."""
     _ = allowed_repos
@@ -257,17 +279,124 @@ def build_attention_projection(
         items.append(_project_goal_alert(ga))
 
     # 1. Opt-in Live Inbox projection (strictly read-only; no-op when uninitialized)
-    live_res = read_live_observations(agent_lens_home=agent_lens_home)
+    now = time.time()
+    choices = RequestChoices(set(), set(), {})
+    anchors: dict[str, Anchor] = {}
+    ignored_count: Optional[int] = 0
+    try:
+        choices = request_choices(agent_lens_home)
+        anchors = {k: a for k, a in load_anchors(agent_lens_home).items() if a.current(choices, now)}
+    except (OSError, ValueError, RecursionError):
+        ignored_count = None
+    confirmed: list[dict] = []
+    live_res = read_with_anchors(store.home_dir, agent_lens_home, anchors, now, closed_prompts=confirmed)
+    if not live_res["ok"]:
+        ignored_count = None
+        anchors = {}
+    for prompt in confirmed:
+        anchors.pop(prompt_marker(prompt), None)
+    ignored = set() if include_ignored else choices.ignored
+    removed, recovered = choices.removed, choices.recovered
+    detached = {k: a for k, a in anchors.items() if a.restored(choices)}
+    new_clearance = False
+    sessions_with_prompts: set[str] = set()
     if not live_res["ok"] and live_res.get("error"):
         source_errors["liveInbox"] = str(live_res["error"])
     live_by_canon: Dict[str, Tuple[Dict[str, Any], float]] = {}
     for sess in live_res.get("sessions") or ():
-        l_item = _project_live_item(sess, workspaces)
+        # Correlate duplicate deliveries and late ends first. A removal
+        # survives a missing or rewritten transcript, including on restore.
+        if removed:
+            excluded = {
+                p["observationId"] for p in sess["openPrompts"]
+                if occurrence_marker(sess["sessionKey"], event_prefix(p["observationId"]), p["occurredTs"]) in removed
+            }
+            if excluded:
+                sess = without_prompts(sess, excluded, now)
+                if not sess:
+                    continue
         canon_k = str(sess["sessionKey"]).lower()
+        # Pair each link with its own workspace and command evidence. A newer
+        # request may still be inside the six-second settling interval.
+        item = _project_live_item(sess, workspaces)
+        requests = []
+        hidden = set()
+        closed: set[str] = set()
+        for prompt in sess.get("openPrompts") or ():
+            subject = item if prompt is sess["openPrompt"] else _project_live_item(
+                {**sess, "openPrompt": prompt}, workspaces,
+            )
+            marker = prompt_marker(prompt)
+            pinned = anchors.get(marker)
+            if pinned and prompt.get("successor") and not pinned.successor:
+                new_clearance = True
+            if pinned and marker not in detached:
+                # Even a truncated log that still contains the opener must
+                # not raise the same badge again.
+                closed.add(prompt["observationId"])
+                continue
+            signals: list[NativeSignal] = []
+            request = intervention_for_item(store.home_dir, subject, prompt, now, closed=closed, recovered=recovered,
+                                            signals=signals)
+            signal = signals[0] if signals and signals[0].closed else None
+            if pinned:
+                if pinned.matches(request) or (signal and signal.key == pinned.key and signal.turn == pinned.turn):
+                    detached.pop(marker, None)
+                else:
+                    # A rewrite can mint a different ID at the same ordinal.
+                    # Hide that projection and keep only the original gray row.
+                    closed.add(prompt["observationId"])
+                    continue
+            if signal and signal.at - prompt["occurredTs"] >= SETTLE_SECONDS and now - signal.at < RECENT_CLEAR_SECONDS:
+                new_clearance = True
+            if request and request["status"] == "unverified" and request["id"] in ignored:
+                hidden.add(prompt["observationId"])
+            elif request:
+                requests.append((request, prompt))
+        # A native tool result can precede (or replace) the observer's end
+        # event. Don't surface its old opener as a new review after cleanup.
+        if hidden or closed:
+            if ignored_count is not None:
+                ignored_count += len(hidden)
+            sess = without_prompts(sess, hidden | closed, now)
+            if not sess:
+                continue
+            item = _project_live_item(sess, workspaces)
         eff_ts = float(sess.get("effectiveTs") or 0.0)
         prev = live_by_canon.get(canon_k)
-        if prev is None or eff_ts >= prev[1]:
-            live_by_canon[canon_k] = (l_item, eff_ts)
+        if prev and eff_ts < prev[1]:
+            continue
+        if sess.get("openPrompts"):
+            sessions_with_prompts.add(canon_k)
+        if requests:
+            requests.sort(key=lambda pair: pair[0]["status"] != "waiting")
+            request, prompt = requests[0]
+            if prompt is not sess["openPrompt"]:
+                item = _project_live_item({**sess, "openPrompt": prompt}, workspaces)
+            item["intervention"] = request
+            if len(requests) > 1:
+                item["otherInterventions"] = [r for r, _ in requests[1:]]
+            if request["status"] == "unverified":
+                item.update(attention="review_required", execution="unknown", severity="normal")
+                if now >= request["expiresAt"]:
+                    item["freshness"] = "stale"
+        elif sess.get("openPrompt"):
+            # Keep a settled but unlocatable opener visible without asserting
+            # that a dialog is live or offering a link to a different turn.
+            at = sess["openPrompt"].get("occurredTs")
+            if not at or at > now or now - at >= SETTLE_SECONDS:
+                item.update(attention="review_required", execution="unknown", severity="normal",
+                            unverifiedPrompt=True)
+        live_by_canon[canon_k] = (item, eff_ts)
+
+    for anchor in detached.values():
+        if anchor.key in ignored:
+            if ignored_count is not None:
+                ignored_count += 1
+        else:
+            items.append(_detached_reminder(anchor))
+    if new_clearance and on_new_clearance:
+        on_new_clearance()
 
     # 2. Read-only Activity JSONL projection (merge cleanly by canonical provider-qualified key)
     activity_sessions: List[Dict[str, Any]] = []
@@ -296,9 +425,15 @@ def build_attention_projection(
             # Never allow an older live event (even if within TTL) to hide a newer historical failure,
             # and never allow a stale live observation to hide a newer activity record or failure.
             if (act_ts > live_ts and act_item["attention"] != "none") or (
-                l_item["freshness"] == "stale" and (act_ts > live_ts or act_item["attention"] != "none")
+                l_item["freshness"] == "stale" and (
+                    act_item["attention"] != "none" or (
+                        act_ts > live_ts and not l_item.get("intervention") and not l_item.get("unverifiedPrompt")
+                    )
+                )
             ):
                 suppressed_live_keys.add(canon_k)
+                if l_item.get("intervention"):
+                    act_item["otherInterventions"] = [l_item["intervention"], *l_item.get("otherInterventions", [])]
                 activity_items.append(act_item)
                 continue
             # Live item is fresh and current: enrich it with recorded activity summary without duplicating
@@ -311,6 +446,13 @@ def build_attention_projection(
         if canon_k not in suppressed_live_keys:
             items.append(l_item)
     items.extend(activity_items)
+
+    for item in items:
+        if item.get("intervention") or str(item.get("sessionId") or "").lower() in sessions_with_prompts:
+            continue
+        request = intervention_for_item(store.home_dir, item, None, now)
+        if request:
+            item["intervention"] = request
 
     # Deterministic priority sort: attention -> execution -> severity -> updatedAt desc
     items.sort(key=lambda it: str(it.get("updatedAt") or ""), reverse=True)
@@ -330,6 +472,7 @@ def build_attention_projection(
             ws_options[wid] = wlbl
 
     counts = {
+        "ignored": ignored_count,
         "needsInput": sum(1 for it in items if it["attention"] == "needs_input"),
         "loopRisk": sum(1 for it in items if it["attention"] == "loop_risk"),
         "reviewRequired": sum(1 for it in items if it["attention"] == "review_required"),
@@ -357,3 +500,156 @@ def build_attention_projection(
         },
         "items": items,
     }
+
+
+def ignored_requests_projection(
+    store: SessionStore, *, agent_lens_home: Optional[pathlib.Path] = None,
+    on_new_clearance: Optional[Callable[[], None]] = None,
+) -> dict:
+    """List only restorable occurrences. No history, commands or private prompt bodies."""
+    try:
+        keys = ignored_request_ids(agent_lens_home, strict=True)
+    except (OSError, ValueError, RecursionError):
+        return {"ok": False, "requests": []}
+    if not keys:
+        return {"ok": True, "requests": []}
+    menu = menu_projection(build_attention_projection(
+        store, agent_lens_home=agent_lens_home, include_ignored=True, on_new_clearance=on_new_clearance,
+    ))
+    return {
+        "ok": menu["ok"],
+        "requests": [r for r in menu["requests"] if r["id"] in keys and _restorable(r)],
+    }
+
+
+def _recent_clearances(
+    store: SessionStore, agent_lens_home: Optional[pathlib.Path], choices: RequestChoices,
+    *, target: Optional[Tuple[str, str, int, str]] = None,
+    on_new_clearance: Optional[Callable[[], None]] = None,
+) -> list[ClearedRequest]:
+    """Recheck the pinned original before borrowing labels or offering a deep link."""
+    now = time.time()
+    workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir) if not target else ()
+    saved = load_anchors(agent_lens_home)
+    anchors, originals, _, _ = scan_clearances(
+        store.home_dir, agent_lens_home, choices, saved, now, target=target,
+        workspace=lambda p: _workspace_from_cwd(str(p.get("cwd") or ""), workspaces)[1],
+    )
+    if on_new_clearance and any(saved.get(k) != a for k, a in anchors.items()):
+        on_new_clearance()
+        persisted = load_anchors(agent_lens_home)
+        if any(persisted.get(k) != a for k, a in anchors.items() if saved.get(k) != a):
+            # Never present uncommitted or superseded evidence as retained history.
+            raise OSError("clearance_not_confirmed")
+    rows = [a.clearance(originals.get(k)) for k, a in anchors.items() if not a.restored(choices)]
+    if target:
+        rows = [c for c in rows if (c.request["id"], c.request["sessionId"], c.request["turn"],
+                                   c.request["clearing"]["id"]) == target]
+    return sorted(rows, key=lambda c: (-c.request["clearing"]["at"], c.request["id"]))
+
+
+def recent_clearances_projection(
+    store: SessionStore, *, agent_lens_home: Optional[pathlib.Path] = None,
+    target: Optional[Tuple[str, str, int, str]] = None,
+    on_new_clearance: Optional[Callable[[], None]] = None,
+) -> dict:
+    try:
+        rows = _recent_clearances(store, agent_lens_home, request_choices(agent_lens_home),
+                                  target=target, on_new_clearance=on_new_clearance)
+    except (OSError, ValueError, RecursionError):
+        return {"ok": False, "requests": []}
+    checked = time.time()
+    return {"ok": True, "checkedAt": checked,
+            "requests": [c.request for c in rows if c.request["clearing"]["expiresAt"] > checked]}
+
+
+def _restorable(request: dict) -> bool:
+    return request["status"] == "unverified" and request["kind"] in ("permission", "input")
+
+
+def _valid_target(target: dict) -> bool:
+    sid, turn = target.get("sessionId"), target.get("turn")
+    return (valid_request_key(target.get("id")) and isinstance(sid, str) and 0 < len(sid) <= 300
+            and type(turn) is int and turn >= 1)
+
+
+def _change_selected_visibility(
+    store: SessionStore, payload: dict, agent_lens_home: Optional[pathlib.Path],
+) -> Tuple[int, dict]:
+    targets, ignored = payload.get("targets"), payload.get("ignored")
+    invalid = (400, {"ok": False, "error": "invalid_request_target"})
+    if (set(payload) != {"targets", "ignored"} or not isinstance(ignored, bool)
+            or not isinstance(targets, list) or not targets):
+        return invalid
+    selected = {}
+    for target in targets:
+        if (not isinstance(target, dict) or set(target) != {"id", "sessionId", "turn"}
+                or not _valid_target(target) or target["id"] in selected):
+            return invalid
+        selected[target["id"]] = (target["sessionId"], target["turn"])
+
+    def lookup() -> Optional[list[dict]]:
+        # No maintenance callback here: the preference writer lock is already held.
+        projection = build_attention_projection(store, agent_lens_home=agent_lens_home, include_ignored=True)
+        menu = menu_projection(projection)
+        if not menu["ok"] or projection["counts"]["ignored"] is None:
+            return None
+        # A session and even a turn can have multiple independent openers.
+        rows = {r["id"]: r for r in menu["requests"] if r["id"] in selected and _restorable(r)}
+        return [rows[key] for key, identity in selected.items()
+                if key in rows and (rows[key]["sessionId"], rows[key]["turn"]) == identity]
+
+    try:
+        changed = change_selected_choices(agent_lens_home, ignored, lookup)
+    except (OSError, ValueError, RecursionError):
+        return 503, {"ok": False, "error": "ignore_save_failed"}
+    if changed is None:
+        return 503, {"ok": False, "error": "attention_unavailable"}
+    if not changed:
+        return 409, {"ok": False, "error": "request_changed"}
+    return 200, {"ok": True, "ids": changed, "ignored": ignored, "skipped": len(selected) - len(changed)}
+
+
+def change_request_visibility(
+    store: SessionStore, payload: dict, *, agent_lens_home: Optional[pathlib.Path] = None,
+) -> Tuple[int, dict]:
+    """Recheck the exact occurrence. An ignore never records a provider response."""
+    if "targets" in payload:
+        return _change_selected_visibility(store, payload, agent_lens_home)
+    key, sid, turn = payload.get("id"), payload.get("sessionId"), payload.get("turn")
+    ignored = payload.get("ignored")
+    # Older menu and web clients send a boolean. A permanent removal always
+    # requires its own explicit action and cannot be mixed with that flag.
+    remove = set(payload) == {"id", "sessionId", "turn", "action"} and payload.get("action") == "remove"
+    recover = (set(payload) == {"id", "sessionId", "turn", "action", "clearing"}
+               and payload.get("action") == "recover" and valid_request_key(payload["clearing"]))
+    toggle = set(payload) == {"id", "sessionId", "turn", "ignored"} and isinstance(ignored, bool)
+    if not (toggle or remove or recover) or not _valid_target(payload):
+        return 400, {"ok": False, "error": "invalid_request_target"}
+    if recover:
+        def lookup(choices: RequestChoices) -> Optional[ClearedRequest]:
+            rows = _recent_clearances(store, agent_lens_home, choices, target=(key, sid, turn, payload["clearing"]))
+            return rows[0] if len(rows) == 1 else None
+
+        try:
+            if not recover_cleared_request(agent_lens_home, lookup):
+                return 409, {"ok": False, "error": "request_changed"}
+        except (OSError, ValueError, RecursionError):
+            return 503, {"ok": False, "error": "recovery_unavailable"}
+        return 200, {"ok": True, "id": key, "recovered": True}
+    menu = menu_projection(build_attention_projection(
+        store, agent_lens_home=agent_lens_home, include_ignored=True,
+    ))
+    if not menu["ok"]:
+        return 503, {"ok": False, "error": "attention_unavailable"}
+    request = next((r for r in menu["requests"] if r["id"] == key and r["sessionId"] == sid
+                    and r["turn"] == turn and _restorable(r)), None)
+    action = "remove" if remove else "ignore" if ignored else "restore"
+    try:
+        if not request or not change_request_choice(agent_lens_home, request, action):
+            return 409, {"ok": False, "error": "request_changed"}
+    except (OSError, ValueError, RecursionError):
+        return 503, {"ok": False, "error": "ignore_save_failed"}
+    if remove:
+        return 200, {"ok": True, "id": key, "removed": True}
+    return 200, {"ok": True, "id": key, "ignored": ignored}

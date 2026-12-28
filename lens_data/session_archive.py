@@ -1321,7 +1321,7 @@ def _save_tail_resume_state(
         )
 
 
-def read_messages(source: Source, *, cache_home: Optional[Path] = None):
+def read_messages(source: Source, *, cache_home: Optional[Path] = None, verify_source: bool = False):
     """Select visible text only. Never ingest system prompts, reasoning or tool payloads."""
     if source.inline:
         inline_id_key = (source.app, bool(source.system), id(source.inline))
@@ -1332,13 +1332,18 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None):
 
     sigs = _source_file_sigs(source)
     cache_key = (source.app, bool(source.system), sigs) if sigs is not None else None
+    # A request link binds to the exact user text and turn. A rewritten file
+    # can have the same last 64 bytes as an earlier append-only snapshot.
+    # Reuse only a full parse of the same file revision for these links.
+    if verify_source and cache_key is not None:
+        cache_key = (*cache_key, "full", source.path.stat().st_ctime_ns)
     if cache_key is not None:
         with _READ_MESSAGES_CACHE_LOCK:
             hit = _READ_MESSAGES_CACHE.get(cache_key)
         if hit is not None:
             return list(hit[0]), hit[1], hit[2]
 
-    eff_cache_home = _resolve_parse_cache_home(source, cache_home) if sigs is not None else None
+    eff_cache_home = _resolve_parse_cache_home(source, cache_home) if sigs is not None and not verify_source else None
     disk_key = (
         f"{source.app}|{int(bool(source.system))}|" + "|".join(s[0] for s in sigs)
         if sigs is not None
@@ -1378,7 +1383,8 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None):
     is_claude_or_pi = app in ("Claude", "Pi")
 
     can_tail_resume = bool(
-        not source.inline
+        not verify_source
+        and not source.inline
         and not source.parts
         and sigs is not None
         and source.path.suffix != ".zst"
@@ -2685,12 +2691,25 @@ def _parse_fingerprint_stat(fp: str) -> Optional[tuple[int, int]]:
     return None
 
 
-def _read_native_thread(home: Path, source: Source, turn: int, *, ready: bool) -> Optional[dict]:
+def _first_turn(turn: Optional[int], total: int) -> int:
+    """Resolve a live link against the same snapshot used to read its messages."""
+    return max(1, total if turn is None else min(turn, total))
+
+
+def native_thread_title(source: Source, messages: list) -> str:
+    """Use the same scrubbed conversation title on every surface."""
+    first = next((m[2] for m in messages if m[1] in ("user", "intent")), "")
+    return " ".join(scrub_sensitive_text(source.title or first).split())[:160]
+
+
+def _read_native_thread(
+    home: Path, source: Source, turn: Optional[int], *, ready: bool, verify_source: bool = False,
+) -> Optional[dict]:
     if source.path.is_symlink() or not source.path.is_file():
         return None
     try:
         stat = source.path.stat()
-        messages, system, bad = read_messages(source)
+        messages, system, bad = read_messages(source, verify_source=verify_source)
     except (OSError, ValueError, UnicodeError, *_subprocess_exc_types()):
         return None
     used_partial = False
@@ -2698,8 +2717,7 @@ def _read_native_thread(home: Path, source: Source, turn: int, *, ready: bool) -
         messages = [(1, "user", scrub_sensitive_text(source.first_question), "")]
         system = source.system
         used_partial = True
-    first_msg = next((m[2] for m in messages if m[1] in ("user", "intent")), "")
-    title = " ".join(scrub_sensitive_text(source.title or first_msg).split())[:160]
+    title = native_thread_title(source, messages)
     if not title and system and messages:
         title = source.app + " · " + datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
     updated = int(
@@ -2710,7 +2728,7 @@ def _read_native_thread(home: Path, source: Source, turn: int, *, ready: bool) -
     if updated > 10**10:
         updated //= 1000
     total_turns = messages[-1][0] if messages else 0
-    first_turn = max(1, min(turn, total_turns)) if total_turns else 1
+    first_turn = _first_turn(turn, total_turns)
     page_messages = [
         {"turn": t_idx, "role": role, "body": body, "stamp": stamp}
         for t_idx, role, body, stamp in messages
@@ -2743,6 +2761,26 @@ def _read_native_thread(home: Path, source: Source, turn: int, *, ready: bool) -
     return result
 
 
+def verified_native_item(home: Path, sid: str, turn: int) -> Optional[dict]:
+    """Read an exact, visible local input for a link when the archive is behind."""
+    try:
+        source = _find_native_source(home, sid)
+        if (not source or source.id != sid or source.system or source.inline or source.path.is_symlink()
+                or not _is_within_dir(source.path, home)):
+            return None
+        thread = _read_native_thread(home, source, turn, ready=False, verify_source=True)
+        if not thread or thread.get("malformed"):
+            return None
+        item = thread["item"]
+        if item["system"] or item["partial"] or item["summaries"]:
+            return None
+        if any(m["turn"] == turn and m["role"] == "user" for m in thread["messages"]):
+            return item
+    except (OSError, sqlite3.Error, ValueError, RecursionError) as exc:
+        _LOG.debug("Cannot verify native turn (%s)", type(exc).__name__)
+    return None
+
+
 def browse(
     home: Path,
     *,
@@ -2751,7 +2789,7 @@ def browse(
     app: str = "",
     offset: int = 0,
     sid: str = "",
-    turn: int = 1,
+    turn: Optional[int] = 1,
 ) -> dict:
     path = archive_path(home)
     if sid:
@@ -2799,7 +2837,7 @@ def browse(
                                     )
                                 ):
                                     return live_thread
-                    first = max(1, min(turn, item["turns"])) if item["turns"] else 1
+                    first = _first_turn(turn, item["turns"] or 0)
                     rows = con.execute(
                         "SELECT turn,role,body,stamp FROM messages WHERE session=? AND turn>=? AND turn<? ORDER BY pos",
                         (sid, first, first + 20),

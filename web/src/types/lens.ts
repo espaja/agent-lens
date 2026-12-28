@@ -10,7 +10,7 @@ export type SkillUpdateStatus = "up_to_date" | "update_available" | "unsupported
 export type DiagnosticCategory = "error" | "timeout" | "permission" | "benign" | "none";
 export type SessionAnomalySeverity = "danger" | "warn";
 export type SessionAnomalyKind = "unresolved_error" | "retry_thrash" | "latency_spike" | "duplicate_skill_mount" | "workspace_misconfig" | string;
-export type SessionOutcomeKind = "running" | "passed" | "ready" | "blocked" | "merged" | "purged" | "reverted" | "timed_out" | "idle" | "error" | "unlinked";
+export type SessionOutcomeKind = "unknown" | "running" | "passed" | "ready" | "blocked" | "merged" | "purged" | "reverted" | "timed_out" | "idle" | "error" | "unlinked";
 export type AuditCategory = "dangling_symlink" | "stale_project" | "stale_permission" | "broken_mcp" | "skill_shadow_conflict" | "symlink_skill_ignored" | "manifest_path_error" | "legacy_config_drift" | "adk_ssh_alias_drift" | "work_repo_adk_drift" | string;
 export type EquipmentKind = "RULE" | "SKILL" | "HOOK" | "MCP" | string;
 export type EquipmentState = "active" | "anomaly" | "idle" | string;
@@ -71,7 +71,26 @@ export interface ModelUsageItem { model: string; steps: number; }
 export interface ReadFileItem { relPath: string; fullPath: string; readCount: number; turnIndices: number[]; isArtifact?: boolean; }
 export interface AwakenedItem { id: string; name: string; scope: string; scopeLabel: string; triggered: boolean; stateText: string; path: string; reason: string; excerpt: string; fileUrl: string; origin?: OriginKind; originLabel?: string; triggerKind?: TriggerKind; triggerLabel?: string; }
 export interface TurnTriggeredSkill { id: string; name: string; origin?: OriginKind; originLabel?: string; step?: number | null; path: string; }
-export interface SessionTurn { id: string; turnIndex: number; timestamp: string; userPrompt: string; fullPrompt: string; slashCommand: string; stepRange: string; models: string[]; triggeredSkills: TurnTriggeredSkill[]; toolCallCount: number; toolUsage?: ToolUsageItem[]; filesRead?: string[]; artifactsTouched: string[]; durationSec?: number; filesModified?: string[]; errorCount?: number; errorSummaries?: string[]; hasAnomaly?: boolean; severity?: "none" | "warn" | "danger" | string; }
+export interface RunUsageRow {
+  kind: "skill" | "rule" | "mcp" | "plugin";
+  name: string;
+  evidence: "call" | "read" | "context" | "linked" | "script" | "resource";
+  count: number;
+  loopCount?: number;
+  byTurn?: { turn: number; count: number; loopCount?: number }[];
+}
+export interface RunReceipts {
+  unverifiedWrappers?: number;
+  unverifiedPolls?: number;
+  conditionalScripts?: number;
+  pollEvidence?: { full?: number; exit?: number; output?: number };
+  nestedToolUsage?: ToolUsageItem[];
+  commandExits?: { code: number; count: number }[];
+}
+export interface SessionTurn extends RunReceipts {
+  inputStamp?: string;
+  durationPartial?: boolean;
+  id: string; turnIndex: number; timestamp: string; userPrompt: string; fullPrompt: string; slashCommand: string; stepRange: string; models: string[]; triggeredSkills: TurnTriggeredSkill[]; toolCallCount: number; toolUsage?: ToolUsageItem[]; filesRead?: string[]; artifactsTouched: string[]; durationSec?: number; filesModified?: string[]; errorCount?: number; errorSummaries?: string[]; hasAnomaly?: boolean; severity?: "none" | "warn" | "danger" | string; }
 export interface RosterMember { id: string; handle: string; role: string; model: string; status: string; stepCount: number; sleeping: boolean; isVerifier: boolean; conversationId: string; brief: string; detail: string; }
 export interface BoardPost { id: string; actor: string; target: string; stepTag: string; timestamp: string; summary: string; detail: string; }
 export interface ArtifactRef { id: string; title: string; subtitle: string; path: string; preview: string; fileUrl: string; }
@@ -97,7 +116,12 @@ export interface EquipmentChip { id: string; name: string; kind: EquipmentKind; 
 export interface EquipmentCounts { active: number; anomaly: number; idle: number; }
 export interface DeliverableWafer { basename: string; relPath: string; fullPath: string; addLines: number; delLines: number; editCount: number; isArtifact: boolean; live: boolean; approx?: boolean; actor?: string; }
 export interface TmpDraftFile { basename: string; relPath: string; fullPath: string; editCount: number; }
-export interface SessionDetailResponse extends SessionSummary { primaryModel: string; modelsUsed: string[]; modelUsage?: ModelUsageItem[]; toolUsage?: ToolUsageItem[]; filesRead?: ReadFileItem[]; tokenStats: TokenStats; awakened: AwakenedItem[]; skillSequence?: SkillSwitchSegment[]; workspaceAccess?: SessionWorkspaceAccess; permissions?: SessionPermissions; roster: RosterMember[]; boardPosts: BoardPost[]; artifacts: ArtifactRef[]; turns?: SessionTurn[]; filesModified?: ModifiedFileItem[]; anomalies?: SessionAnomaly[]; cardiogram?: CardiogramData; oscilloscope?: OscilloscopeData; equipment?: EquipmentChip[]; equipmentCounts?: EquipmentCounts; deliverables?: DeliverableWafer[]; tmpFiles?: TmpDraftFile[]; diagnosticVerdict?: string; tokenBudget?: TokenBudget; }
+export interface SessionDetailResponse extends SessionSummary, RunReceipts {
+  runWindow?: { startMs: number; endMs: number } | null;
+  runUsage?: RunUsageRow[];
+  evidencePartial?: boolean;
+  evidenceLimitMiB?: number;
+  primaryModel: string; modelsUsed: string[]; modelUsage?: ModelUsageItem[]; toolUsage?: ToolUsageItem[]; filesRead?: ReadFileItem[]; tokenStats: TokenStats; awakened: AwakenedItem[]; skillSequence?: SkillSwitchSegment[]; workspaceAccess?: SessionWorkspaceAccess; permissions?: SessionPermissions; roster: RosterMember[]; boardPosts: BoardPost[]; artifacts: ArtifactRef[]; turns?: SessionTurn[]; filesModified?: ModifiedFileItem[]; anomalies?: SessionAnomaly[]; cardiogram?: CardiogramData; oscilloscope?: OscilloscopeData; equipment?: EquipmentChip[]; equipmentCounts?: EquipmentCounts; deliverables?: DeliverableWafer[]; tmpFiles?: TmpDraftFile[]; diagnosticVerdict?: string; tokenBudget?: TokenBudget; }
 export interface PreviewResponse { ok: boolean; path: string; fileUrl: string; totalLines: number; startLine?: number; endLine?: number; truncated: boolean; content: string; error?: string; }
 
 export interface ManagedSkillMount { scope: "global" | "workspace" | "subdir"; workspaceId: string; workspaceLabel: string; relDir: string; agent: ManageAgentId; linkPath: string; sharedViaBridge: boolean; viaManifest?: boolean; viaCopy?: boolean; copyDrifted?: boolean; copyDriftKind?: "" | "store_updated" | "local_modified"; }

@@ -31,7 +31,12 @@ import type {
   SnapshotResponse,
 } from "../types/lens";
 import type { MatterProfileItem } from "../types/matters";
-import { DeliverablesBay } from "./DeliverablesBay";
+import { useRovingTabs } from "./ui/useRovingTabs";
+import { DeliverablesBay, FileWithTurns } from "./DeliverablesBay";
+import { hasGaps, formatElapsed } from "./RunEvidence";
+import { TurnEvidence, type TurnFilter } from "./TurnEvidence";
+import { RunOverview } from "./RunOverview";
+import { TurnSource } from "./TurnSource";
 import { EquipmentLensBay } from "./EquipmentLensBay";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { RunCardiogramModule } from "./RunCardiogramModule";
@@ -39,6 +44,9 @@ import { RunCardiogramModule } from "./RunCardiogramModule";
 export interface SessionsWorkspaceProps {
   mockState: string | null;
   sessionFilter?: string | null;
+  exactSession?: boolean;
+  onSessionContext?: (id: string | null) => void;
+  onReadConversation?: (id:string,turn:number)=>void;
   eventFocus?: string | null;
   turnFilter?: number | null;
   refreshTick?: number;
@@ -61,7 +69,7 @@ const MAX_INLINE_TOOLS = 7;
 
 function formatDurationShort(sec?: number): string {
   const n = typeof sec === "number" && Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 0;
-  if (n <= 0) return "0s";
+  if (n <= 0) return "—";
   if (n < 60) return `${n}s`;
   const m = Math.floor(n / 60);
   const s = n % 60;
@@ -70,7 +78,7 @@ function formatDurationShort(sec?: number): string {
 
 function formatDurationCompact(sec?: number): string {
   const n = typeof sec === "number" && Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 0;
-  if (n <= 0) return "0s";
+  if (n <= 0) return "—";
   if (n < 60) return `${n}s`;
   const m = Math.round(n / 60);
   if (m < 60) return `${m}m`;
@@ -176,6 +184,9 @@ function matchesDrilldownFilter(
 }
 
 export function SessionsWorkspace({
+  exactSession = false,
+  onSessionContext,
+  onReadConversation,
   mockState,
   sessionFilter,
   eventFocus,
@@ -217,7 +228,8 @@ export function SessionsWorkspace({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [activeTab, setActiveTab] = useState<SessionDetailTab>("timeline");
-  const [focusedTurn, setFocusedTurn] = useState<{ sessionId: string; turnIndex: number; seq: number } | null>(null);
+  const [focusedTurn, setFocusedTurn] = useState<{ sessionId: string; turnIndex: number; seq: number; filter?:TurnFilter } | null>(null);
+  const [innerFilter, setInnerFilter] = useState(false);
   const [activeToolFilter, setActiveToolFilter] = useState<string | null>(null);
   const [showAllTools, setShowAllTools] = useState<boolean>(false);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(false);
@@ -249,6 +261,7 @@ export function SessionsWorkspace({
   const mountedRef = useRef<boolean>(true);
   const snapshotSeqRef = useRef<number>(0);
   const detailSeqRef = useRef<number>(0);
+  const workspace = useRef<HTMLElement>(null);
   const appliedTurnKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -293,6 +306,7 @@ export function SessionsWorkspace({
   const visibleSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return nonProbeSessions.filter((s) => {
+      if (exactSession && s.id !== sessionFilter) return false;
       if (hasDrilldown && !matchesDrilldownFilter(s, sessionFilter)) {
         return false;
       }
@@ -306,9 +320,10 @@ export function SessionsWorkspace({
       }
       return true;
     });
-  }, [nonProbeSessions, hasDrilldown, sessionFilter, workspaceFilterId, searchQuery, isZh]);
+  }, [nonProbeSessions, hasDrilldown, exactSession, sessionFilter, workspaceFilterId, searchQuery, isZh]);
 
   const effectiveSelectedId = useMemo(() => {
+    if (exactSession && sessionFilter) return sessionFilter;
     if (sessionFilter) {
       const exact = visibleSessions.find(
         (s) => s.id === sessionFilter || s.id.toLowerCase().includes(sessionFilter.toLowerCase()),
@@ -319,42 +334,56 @@ export function SessionsWorkspace({
       return selectedId;
     }
     return visibleSessions[0]?.id ?? null;
-  }, [visibleSessions, selectedId, sessionFilter]);
+  }, [visibleSessions, selectedId, sessionFilter, exactSession]);
+
+  useEffect(() => {
+    // A default first row is not a user selection.
+    onSessionContext?.(effectiveSelectedId === selectedId ? selectedId : null);
+    return () => onSessionContext?.(null);
+  }, [effectiveSelectedId, selectedId, onSessionContext]);
 
   useEffect(() => {
     setActiveToolFilter(null);
+    setFocusedTurn(null);
+    setInnerFilter(false);
+    setShowDiagnostics(false);
+    setAssetsDrawerOpen(false);
+    setActiveTab("timeline");
+    workspace.current?.querySelector(".sw-canvas")?.scrollTo({ top: 0 });
     setShowAllTools(false);
     setAttachingTurnIndex(null);
     setAttachError(null);
   }, [effectiveSelectedId]);
+
+  const readSelected = useCallback(async () => {
+    if (!effectiveSelectedId) return;
+    const seq = ++detailSeqRef.current;
+    try {
+      const next = await fetchSessionDetail(effectiveSelectedId, undefined, mockState);
+      if (!mountedRef.current || seq !== detailSeqRef.current) return;
+      if (next.id !== effectiveSelectedId) {
+        setDetailFailed(effectiveSelectedId);
+        return;
+      }
+      setDetailFailed("");
+      setDetail(next);
+    } catch {
+      if (mountedRef.current && seq === detailSeqRef.current) setDetailFailed(effectiveSelectedId);
+    }
+  }, [effectiveSelectedId, mockState]);
 
   useEffect(() => {
     if (!effectiveSelectedId) {
       setDetail(null);
       return;
     }
-    setDetailFailed("");
     const cached = getCachedSessionDetail(effectiveSelectedId, mockState);
-    if (cached) setDetail(cached);
-
-    let cancelled = false;
-    const seq = ++detailSeqRef.current;
-    fetchSessionDetail(effectiveSelectedId, undefined, mockState)
-      .then((res) => {
-        if (!cancelled && mountedRef.current && seq === detailSeqRef.current) {
-          setDetail(res);
-        }
-      })
-      .catch(() => {
-        if (!cancelled && mountedRef.current && seq === detailSeqRef.current && !cached) {
-          setDetail(null);
-          setDetailFailed(effectiveSelectedId);
-        }
-      });
+    if (cached?.id === effectiveSelectedId) setDetail(cached);
+    void readSelected();
     return () => {
-      cancelled = true;
+      ++detailSeqRef.current;
     };
-  }, [effectiveSelectedId, mockState, refreshTick, manualRefresh]);
+  }, [effectiveSelectedId, mockState, refreshTick, manualRefresh, readSelected]);
 
   const anyRunning = useMemo(
     () =>
@@ -367,15 +396,10 @@ export function SessionsWorkspace({
     if (mockState || !anyRunning) return;
     const timer = window.setInterval(() => {
       void loadSnapshot(false);
-      if (effectiveSelectedId) {
-        const seq = ++detailSeqRef.current;
-        void fetchSessionDetail(effectiveSelectedId, undefined, mockState).then((res) => {
-          if (mountedRef.current && seq === detailSeqRef.current) setDetail(res);
-        });
-      }
+      void readSelected();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [mockState, anyRunning, effectiveSelectedId, loadSnapshot]);
+  }, [mockState, anyRunning, readSelected, loadSnapshot]);
 
   const workspaceOptions = useMemo(
     () => snapshot?.workspaces ?? [],
@@ -390,12 +414,11 @@ export function SessionsWorkspace({
     );
   }, [workspaceFilterId, workspaceOptions, tx]);
 
-  const selectedSummary = useMemo(
-    () => visibleSessions.find((s) => s.id === effectiveSelectedId) ?? null,
-    [visibleSessions, effectiveSelectedId],
-  );
-
   const activeDetail = detail && detail.id === effectiveSelectedId ? detail : null;
+  const selectedSummary = useMemo(
+    () => visibleSessions.find((s) => s.id === effectiveSelectedId) ?? (exactSession ? activeDetail : null),
+    [visibleSessions, effectiveSelectedId, exactSession, activeDetail],
+  );
 
   useEffect(() => {
     if (!turnFilter || !activeDetail) {
@@ -408,7 +431,7 @@ export function SessionsWorkspace({
     setActiveTab("timeline");
     setFocusedTurn({ sessionId: activeDetail.id, turnIndex: turnFilter, seq: Date.now() });
     window.requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLElement>(`[data-turn-index="${turnFilter}"]`);
+      const el = workspace.current?.querySelector<HTMLElement>(`.sw-turn-row[data-turn-index="${turnFilter}"]`);
       const reduceMotion =
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
@@ -546,8 +569,10 @@ export function SessionsWorkspace({
 
   const inspectSkillOrConfig = useCallback(
     (name: string, explicitPath?: string, scopeLabel?: string, reason?: string) => {
-      const aw = activeDetail?.awakened?.find((a) => a.name === name);
-      const eq = activeDetail?.equipment?.find((e) => e.name === name);
+      const rules = activeDetail?.awakened?.filter(a => a.name === name && (!explicitPath || a.path === explicitPath));
+      const chips = activeDetail?.equipment?.filter(e => e.name === name && (!explicitPath || e.filePath === explicitPath));
+      const aw = rules?.length === 1 ? rules[0] : undefined;
+      const eq = chips?.length === 1 ? chips[0] : undefined;
       const effPath = explicitPath || aw?.path || eq?.filePath || "";
       setInspectorStack([
         {
@@ -557,7 +582,11 @@ export function SessionsWorkspace({
           path: effPath,
           preview: aw?.excerpt || reason || "",
           fileUrl: effPath.startsWith("/") ? `file://${effPath}` : "",
-          actionManageIntent: { search: name },
+          actionManageIntent: {
+            search: name,
+            workspaceId: activeDetail?.workspaceId,
+            targetPath: effPath || undefined,
+          },
         },
       ]);
     },
@@ -618,13 +647,10 @@ export function SessionsWorkspace({
   const rosterCount = activeDetail?.roster?.length ?? (selectedSummary ? selectedSummary.childCount + 1 : 1);
   const matterLinks = bySession.get(effectiveSelectedId ?? "") ?? [];
   const citations = effectiveSelectedId ? replayLinks[effectiveSelectedId] ?? [] : [];
-  const effectiveDurationSec =
-    activeDetail?.oscilloscope?.durationSec ??
-    activeDetail?.durationSec ??
-    selectedSummary?.durationSec ??
-    0;
-
-  const alertVerdict = formatCompactAlertVerdict(activeDetail?.diagnosticVerdict, isZh);
+  const alertVerdict =
+    activeDetail?.diagnosticVerdict === "Activity unverified"
+      ? isZh ? "没有可靠的记录能确认当前运行状态" : "The current run status could not be verified."
+      : formatCompactAlertVerdict(activeDetail?.diagnosticVerdict, isZh);
   const effectiveAnomalyCount =
     activeDetail && selectedSummary && activeDetail.id === selectedSummary.id
       ? activeDetail.anomalyCount ?? selectedSummary.anomalyCount ?? 0
@@ -672,7 +698,7 @@ export function SessionsWorkspace({
   const tabItems = useMemo(() => {
     if (!activeDetail) return [];
     const tabs: Array<[SessionDetailTab, string, number]> = [
-      ["timeline", tx("sessions.tab.timeline"), activeDetail.turns?.length ?? 0],
+      ["timeline", isZh ? "分轮明细" : "By turn", activeDetail.turns?.length ?? 0],
       ["read", tx("sessions.tab.read"), repoReadRows.length || filesReadList.length],
       ["files", tx("sessions.tab.files"), changedFilesCount],
       ["config", tx("sessions.tab.config"), activeConfigCount],
@@ -681,7 +707,52 @@ export function SessionsWorkspace({
       tabs.push(["swarm", tx("sessions.tab.swarm"), activeDetail.roster?.length ?? 0]);
     }
     return tabs;
-  }, [activeDetail, repoReadRows.length, filesReadList.length, changedFilesCount, activeConfigCount, isMultiAgent, tx]);
+  }, [activeDetail, repoReadRows.length, filesReadList.length, changedFilesCount, activeConfigCount, isMultiAgent, isZh, tx]);
+
+  const tabs = useRovingTabs<SessionDetailTab>({
+    tabs: tabItems.map(([key]) => key),
+    activeTab,
+    onSelect: setActiveTab,
+  });
+  const turnIds = useMemo(() => new Set(activeDetail?.turns?.map((turn) => turn.turnIndex)), [activeDetail]);
+  const matchingTurns = useMemo(() => {
+    if (!activeToolFilter) return activeDetail?.turns ?? [];
+    if (innerFilter)
+      return (activeDetail?.turns ?? []).filter((t) =>
+        t.nestedToolUsage?.some((v) => v.name === activeToolFilter),
+      );
+    const steps = activeDetail?.oscilloscope?.steps ?? [];
+    const indices = new Set(
+      steps.filter((step) => step.toolNames?.includes(activeToolFilter)).map((step) => step.turnIndex),
+    );
+    return (activeDetail?.turns ?? []).filter(
+      (t) => t.toolUsage?.some((item) => item.name === activeToolFilter) || indices.has(t.turnIndex),
+    );
+  }, [activeDetail, activeToolFilter, innerFilter]);
+  const longestTurn = matchingTurns.reduce((longest, t) => Math.max(longest, t.durationSec || 0), 0);
+  const filterTool = (name: string, inner: boolean) => {
+    setActiveTab("timeline");
+    setInnerFilter(inner);
+    setActiveToolFilter(name);
+    setFocusedTurn(null);
+    window.requestAnimationFrame(() =>
+      workspace.current?.querySelector(".sw-turn-matches")?.scrollIntoView({ block: "start" }),
+    );
+  };
+  const cursor = matchingTurns.findIndex(
+    (t) => t.turnIndex === focusedTurn?.turnIndex && focusedTurn?.sessionId === activeDetail?.id,
+  );
+  const goToTurn = (index: number, fromFile = false, filter?: TurnFilter) => {
+    if (!activeDetail || !turnIds.has(index)) return;
+    if (fromFile) setActiveToolFilter(null);
+    setActiveTab("timeline");
+    setFocusedTurn({ sessionId: activeDetail.id, turnIndex: index, seq: Date.now(), filter });
+    window.requestAnimationFrame(() => {
+      const row = workspace.current?.querySelector<HTMLElement>(`.sw-turn-row[data-turn-index="${index}"]`);
+      row?.querySelector<HTMLElement>(".sw-run-row")?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: filter ? "start" : "nearest" });
+    });
+  };
 
   const visibleTools = showAllTools
     ? footprint.tools
@@ -690,6 +761,7 @@ export function SessionsWorkspace({
 
   return (
     <section
+      ref={workspace}
       data-slot="sessions-workspace"
       className="sw-shell tp-topology-shell"
       data-focused={Boolean(sessionFilter)}
@@ -828,27 +900,22 @@ export function SessionsWorkspace({
       </aside>
 
       <div className="sw-canvas">
-        <div data-slot="session-board" className="session-board">
-          {pinned?.activity && <div className="br-overview br-diagnose">
-            <h2>{pinned.title}</h2>
-            <TracePanel key={pinned.id + eventFocus} session={pinned} focus={eventFocus}/>
-          </div>}
-
+        <div data-slot="session-board" className="session-board run-board">
           {selectedSummary ? (
             <>
               <header className="sw-head">
+                <h1 className="sw-title">{(activeDetail ?? selectedSummary).title}</h1>
                 <div className="sw-overline-row">
                   <div className="sw-overline">
                     <span>{formatMultiFolderProject(activeDetail ?? selectedSummary, isZh)}</span>
-                    <span className="sw-overline-sep">·</span>
-                    <span>{formatDurationShort(effectiveDurationSec)}</span>
+
                     {isMultiAgent && (
                       <>
                         <span className="sw-overline-sep">·</span>
                         <span>{isZh ? `${rosterCount} 成员` : `${rosterCount} agents`}</span>
                       </>
                     )}
-                    {activeDetail?.tokenBudget && (
+                    {showDiagnostics && activeDetail?.tokenBudget && (
                       <>
                         <span className="sw-overline-sep">·</span>
                         <span>
@@ -859,41 +926,19 @@ export function SessionsWorkspace({
                   </div>
 
                   <div className="sw-head-actions">
-                    {activeDetail && (activeDetail.equipment?.length || activeDetail.awakened?.length) ? (
+                    {onReadConversation && (
                       <button
                         type="button"
-                        data-action="toggle-assets-drawer"
-                        aria-expanded={assetsDrawerOpen}
                         className="bh-keycap-quiet"
-                        onClick={() => setAssetsDrawerOpen((v) => !v)}
+                        data-action="read-run-conversation"
+                        onClick={() =>
+                          onReadConversation(
+                            selectedSummary.id,
+                            focusedTurn?.sessionId === selectedSummary.id ? focusedTurn.turnIndex : 1,
+                          )
+                        }
                       >
-                        <span>
-                          {t(
-                            "attention.assets.pill",
-                            {
-                              active: activeDetail.equipmentCounts?.active ??
-                                (activeDetail.equipment ?? []).filter((e) => e.usedInRun || e.state === "active").length,
-                              total: (activeDetail.equipment?.length ?? activeDetail.awakened?.length ?? 0),
-                            },
-                            locale,
-                          )}
-                        </span>
-                        {activeDetail.tokenBudget && (
-                          <span>
-                            {t("attention.assets.preload", { tokens: formatTokens(activeDetail.tokenBudget.totalTokens) }, locale)}
-                          </span>
-                        )}
-                      </button>
-                    ) : null}
-                    {activeDetail && (
-                      <button
-                        type="button"
-                        data-action="open-session-postmortem"
-                        className="bh-keycap-quiet"
-                        onClick={() => setPmOpen(true)}
-                      >
-                        <FileText size={12} className="icon-shrink" aria-hidden="true" />
-                        <span>{t("attention.evidence.postmortemDraft", undefined, locale)}</span>
+                        {isZh ? "查看对话" : "View conversation"}
                       </button>
                     )}
                     {activeDetail && (
@@ -920,9 +965,55 @@ export function SessionsWorkspace({
                   </div>
                 </div>
 
-                {!pinned?.activity && <h1 className="sw-title">{(activeDetail ?? selectedSummary).title}</h1>}
-
-                {assetsDrawerOpen && activeDetail && (
+                {showDiagnostics && (
+                  <div className="sw-head-actions sw-diagnostic-actions">
+                    {activeDetail && (activeDetail.equipment?.length || activeDetail.awakened?.length) ? (
+                      <button
+                        type="button"
+                        data-action="toggle-assets-drawer"
+                        aria-expanded={assetsDrawerOpen}
+                        className="bh-keycap-quiet"
+                        onClick={() => setAssetsDrawerOpen((v) => !v)}
+                      >
+                        <span>
+                          {t(
+                            "attention.assets.pill",
+                            {
+                              active:
+                                activeDetail.equipmentCounts?.active ??
+                                (activeDetail.equipment ?? []).filter(
+                                  (e) => e.usedInRun || e.state === "active",
+                                ).length,
+                              total: activeDetail.equipment?.length ?? activeDetail.awakened?.length ?? 0,
+                            },
+                            locale,
+                          )}
+                        </span>
+                        {activeDetail.tokenBudget && (
+                          <span>
+                            {t(
+                              "attention.assets.preload",
+                              { tokens: formatTokens(activeDetail.tokenBudget.totalTokens) },
+                              locale,
+                            )}
+                          </span>
+                        )}
+                      </button>
+                    ) : null}
+                    {activeDetail && (
+                      <button
+                        type="button"
+                        data-action="open-session-postmortem"
+                        className="bh-keycap-quiet"
+                        onClick={() => setPmOpen(true)}
+                      >
+                        <FileText size={12} className="icon-shrink" aria-hidden="true" />
+                        <span>{t("attention.evidence.postmortemDraft", undefined, locale)}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+                {showDiagnostics && assetsDrawerOpen && activeDetail && (
                   <div className="sw-assets-drawer" data-slot="session-assets-drawer">
                     <EquipmentLensBay
                       equipment={activeDetail.equipment}
@@ -936,9 +1027,17 @@ export function SessionsWorkspace({
                 )}
 
                 {(matterLinks.length > 0 || citations.length > 0) && (
-                  <nav className="sw-matter-links" aria-label={isZh ? "关联事项与回放引用" : "Linked matters and replay citations"}>
-                    {matterLinks.map(m => (
-                      <button key={m.code} type="button" onClick={() => onJumpToMatter?.(m.code)} title={m.displayTitle}>
+                  <nav
+                    className="sw-matter-links"
+                    aria-label={isZh ? "关联事项与回放引用" : "Linked matters and replay citations"}
+                  >
+                    {matterLinks.map((m) => (
+                      <button
+                        key={m.code}
+                        type="button"
+                        onClick={() => onJumpToMatter?.(m.code)}
+                        title={m.displayTitle}
+                      >
                         {isZh ? "事项" : "Matter"} · {m.displayTitle}
                       </button>
                     ))}
@@ -954,451 +1053,599 @@ export function SessionsWorkspace({
 
               {activeDetail ? (
                 <>
+                  {detailFailed === activeDetail.id && (
+                    <small className="run-partial" role="status">
+                      {isZh
+                        ? "刷新失败，当前显示上次读取的记录。"
+                        : "Refresh failed. Showing the last available records."}
+                    </small>
+                  )}
+                  <RunOverview
+                    key={activeDetail.id}
+                    data={activeDetail}
+                    onTool={filterTool}
+                    onTurn={(index, resource) => goToTurn(index, true, { resource })}
+                  />
+                  {pinned?.activity && (
+                    <details
+                      className="run-recent"
+                      key={pinned.id + eventFocus}
+                      open={!!eventFocus || undefined}
+                    >
+                      <summary>{isZh ? "最近事件（局部记录）" : "Recent events (partial)"}</summary>
+                      <div className="br-overview br-diagnose">
+                        <TracePanel session={pinned} focus={eventFocus} />
+                      </div>
+                    </details>
+                  )}
                   {showDiagnostics && (
                     <>
-                  <section className="sw-footprint" data-slot="session-footprint">
-                    <div className="sw-fp-row">
-                      <span className="sw-fp-label">{tx("sessions.footprint.models")}</span>
-                      <div className="sw-fp-items">
-                        {footprint.models.map((m) => (
-                          <span key={m.model} className="sw-tag-static">
-                            <span>{m.model}</span>
-                            {m.steps > 0 && <span className="sw-tag-cnt">{m.steps}</span>}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
+                      <section className="sw-footprint" data-slot="session-footprint">
+                        <div className="sw-fp-row">
+                          <span className="sw-fp-label">{tx("sessions.footprint.models")}</span>
+                          <div className="sw-fp-items">
+                            {footprint.models.map((m) => (
+                              <span key={m.model} className="sw-tag-static">
+                                <span>{m.model}</span>
+                                {m.steps > 0 && <span className="sw-tag-cnt">{m.steps}</span>}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
 
-                    <div className="sw-fp-row">
-                      <span className="sw-fp-label">{tx("sessions.footprint.rules")}</span>
-                      <div className="sw-fp-items">
-                        {footprint.rules.length > 0 ? (
-                          footprint.rules.map((r) => (
-                            <button
-                              key={r.id}
-                              type="button"
-                              title={r.path}
-                              className="sw-pill"
-                              onClick={() =>
-                                inspectSkillOrConfig(r.name, r.path, r.scopeLabel, r.reason)
-                              }
-                            >
-                              {r.displayName}
-                            </button>
-                          ))
-                        ) : (
-                          <span className="sw-fp-none">—</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="sw-fp-row">
-                      <span className="sw-fp-label">{tx("sessions.footprint.skills")}</span>
-                      <div className="sw-fp-items">
-                        {footprint.skills.length > 0 ? (
-                          footprint.skills.map((sk) => (
-                            <button
-                              key={sk.id}
-                              type="button"
-                              title={sk.path}
-                              className="sw-pill is-skill"
-                              onClick={() =>
-                                inspectSkillOrConfig(sk.name, sk.path, sk.scopeLabel, sk.reason)
-                              }
-                            >
-                              {`◆ ${sk.name}`}
-                            </button>
-                          ))
-                        ) : (
-                          <span className="sw-fp-none">—</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="sw-fp-row">
-                      <span className="sw-fp-label">{tx("sessions.footprint.tools")}</span>
-                      <div className="sw-fp-items">
-                        {visibleTools.length > 0 ? (
+                        {!!activeDetail.awakened?.length && (
                           <>
-                            {visibleTools.map((tl) => {
-                              const isAct = activeToolFilter === tl.name;
-                              return (
-                                <button
-                                  key={tl.name}
-                                  type="button"
-                                  aria-pressed={isAct}
-                                  className={`sw-pill${isAct ? " is-active" : ""}`}
-                                  onClick={() =>
-                                    setActiveToolFilter((cur) => (cur === tl.name ? null : tl.name))
-                                  }
-                                >
-                                  <span>{tl.name}</span>
-                                  <span className="sw-tag-cnt">{tl.count}</span>
-                                </button>
-                              );
-                            })}
-                            {hiddenToolCount > 0 && (
-                              <button
-                                type="button"
-                                className="sw-pill is-quiet"
-                                onClick={() => setShowAllTools((v) => !v)}
-                              >
-                                {showAllTools
-                                  ? tx("sessions.footprint.collapse")
-                                  : tx("sessions.footprint.more", { count: hiddenToolCount })}
-                              </button>
-                            )}
-                          </>
-                        ) : (
-                          <span className="sw-fp-none">—</span>
-                        )}
-                      </div>
-                    </div>
-                  </section>
+                            <div className="sw-fp-row">
+                              <span className="sw-fp-label">{tx("sessions.footprint.rules")}</span>
+                              <div className="sw-fp-items">
+                                {footprint.rules.length > 0 ? (
+                                  footprint.rules.map((r) => (
+                                    <button
+                                      key={r.id}
+                                      type="button"
+                                      title={r.path}
+                                      className="sw-pill"
+                                      onClick={() =>
+                                        inspectSkillOrConfig(r.name, r.path, r.scopeLabel, r.reason)
+                                      }
+                                    >
+                                      {r.displayName}
+                                    </button>
+                                  ))
+                                ) : (
+                                  <span className="sw-fp-none">—</span>
+                                )}
+                              </div>
+                            </div>
 
-                  <RunCardiogramModule
-                    detail={activeDetail}
-                    focusedTurn={focusedTurn}
-                    activeToolFilter={activeToolFilter}
-                    onClearToolFilter={() => setActiveToolFilter(null)}
-                    onInspectFile={inspectFile}
-                    onInspectSkill={(sk) => inspectSkillOrConfig(sk)}
-                  />
+                            <div className="sw-fp-row">
+                              <span className="sw-fp-label">{tx("sessions.footprint.skills")}</span>
+                              <div className="sw-fp-items">
+                                {footprint.skills.length > 0 ? (
+                                  footprint.skills.map((sk) => (
+                                    <button
+                                      key={sk.id}
+                                      type="button"
+                                      title={sk.path}
+                                      className="sw-pill is-skill"
+                                      onClick={() =>
+                                        inspectSkillOrConfig(sk.name, sk.path, sk.scopeLabel, sk.reason)
+                                      }
+                                    >
+                                      {`◆ ${sk.name}`}
+                                    </button>
+                                  ))
+                                ) : (
+                                  <span className="sw-fp-none">—</span>
+                                )}
+                              </div>
+                            </div>
+                          </>
+                        )}
+                        <div className="sw-fp-row">
+                          <span className="sw-fp-label">{tx("sessions.footprint.tools")}</span>
+                          <div className="sw-fp-items">
+                            {visibleTools.length > 0 ? (
+                              <>
+                                {visibleTools.map((tl) => {
+                                  const isAct = !innerFilter && activeToolFilter === tl.name;
+                                  return (
+                                    <button
+                                      key={tl.name}
+                                      type="button"
+                                      aria-pressed={isAct}
+                                      className={`sw-pill${isAct ? " is-active" : ""}`}
+                                      onClick={() => {
+                                        setActiveTab("timeline");
+                                        setInnerFilter(false);
+                                        setActiveToolFilter(isAct ? null : tl.name);
+                                      }}
+                                    >
+                                      <span>{tl.name}</span>
+                                      <span className="sw-tag-cnt">{tl.count}</span>
+                                    </button>
+                                  );
+                                })}
+                                {hiddenToolCount > 0 && (
+                                  <button
+                                    type="button"
+                                    className="sw-pill is-quiet"
+                                    onClick={() => setShowAllTools((v) => !v)}
+                                  >
+                                    {showAllTools
+                                      ? tx("sessions.footprint.collapse")
+                                      : tx("sessions.footprint.more", { count: hiddenToolCount })}
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span className="sw-fp-none">—</span>
+                            )}
+                          </div>
+                        </div>
+                      </section>
+
+                      <RunCardiogramModule
+                        detail={activeDetail}
+                        focusedTurn={focusedTurn}
+                        activeToolFilter={innerFilter ? null : activeToolFilter}
+                        onClearToolFilter={() => setActiveToolFilter(null)}
+                        onInspectFile={inspectFile}
+                        onInspectSkill={(sk) => inspectSkillOrConfig(sk)}
+                      />
                     </>
                   )}
 
-                  <nav className="sw-tabs-nav" role="tablist">
+                  <nav
+                    className="sw-tabs-nav"
+                    role="tablist"
+                    aria-label={isZh ? "诊断详情" : "Diagnostic details"}
+                  >
                     {tabItems.map(([tabId, label, count]) => (
                       <button
                         key={tabId}
                         type="button"
-                        role="tab"
+                        {...tabs.getTabProps(tabId)}
                         data-session-tab={tabId}
-                        aria-selected={activeTab === tabId}
                         className={`sw-tab-trigger${activeTab === tabId ? " is-active" : ""}`}
                         onClick={() => setActiveTab(tabId)}
                       >
                         <span>{label}</span>
-                        <span className="sw-tab-count">{count}</span>
+                        <span className="sw-tab-count">
+                          {!count &&
+                          activeDetail.sourceApp === "codex" &&
+                          (tabId === "read" || tabId === "files")
+                            ? "—"
+                            : count}
+                        </span>
                       </button>
                     ))}
                   </nav>
 
-                  {activeTab === "timeline" && (
-                    <div className="sw-section-list" data-slot="session-turns-list">
-                      {(activeDetail.turns ?? []).map((turn) => {
-                        const isFocused =
-                          focusedTurn?.sessionId === activeDetail.id &&
-                          focusedTurn?.turnIndex === turn.turnIndex;
-                        const turnTools = turn.toolUsage ?? [];
-                        const matchesTool =
-                          !activeToolFilter ||
-                          turnTools.some((tu) => tu.name === activeToolFilter);
-                        const turnReads = turn.filesRead?.length ?? 0;
-                        const turnWrites = turn.filesModified?.length ?? 0;
-                        const showTurnModel =
-                          (footprint.models.length > 1) && (turn.models?.length ?? 0) > 0;
-                        const isAttaching = attachingTurnIndex === turn.turnIndex;
-                        const badgeKey = `${activeDetail.id}:${turn.turnIndex}`;
-                        const savedBadge = attachedBadges[badgeKey];
+                  <div {...tabs.getPanelProps(activeTab)}>
+                    {activeTab === "timeline" && (
+                      <div className="sw-section-list" data-slot="session-turns-list">
+                        {activeToolFilter && (
+                          <div className="sw-turn-matches">
+                            <strong>{activeToolFilter}</strong>
+                            <span role="status">
+                              {matchingTurns.length
+                                ? isZh
+                                  ? matchingTurns.length + " 轮有记录"
+                                  : "Turns with evidence · " + matchingTurns.length
+                                : isZh
+                                  ? "没有对应轮次"
+                                  : "No turn-level evidence"}
+                            </span>
+                            <button
+                              className="mt-btn"
+                              disabled={cursor <= 0}
+                              onClick={() => goToTurn(matchingTurns[cursor - 1].turnIndex)}
+                            >
+                              {isZh ? "上一轮" : "Previous"}
+                            </button>
+                            <button
+                              className="mt-btn"
+                              disabled={cursor >= matchingTurns.length - 1}
+                              onClick={() => goToTurn(matchingTurns[cursor + 1].turnIndex)}
+                            >
+                              {isZh ? "下一轮" : "Next"}
+                            </button>
+                            <button className="mt-btn mt-btn-quiet" onClick={() => setActiveToolFilter(null)}>
+                              {isZh ? "全部轮次" : "All turns"}
+                            </button>
+                          </div>
+                        )}
+                        {matchingTurns.length > 0 && (
+                          <div className="sw-run-row sw-run-columns" aria-hidden="true">
+                            <span>{isZh ? "轮次" : "Turn"}</span>
+                            <span>{isZh ? "开始" : "Start"}</span>
+                            <span>{isZh ? "用时" : "Time"}</span>
+                            <span>{isZh ? "调用" : "Calls"}</span>
+                            <span>{isZh ? "封装内" : "Inner"}</span>
+                            <span>{isZh ? "整轮异常" : "Turn issues"}</span>
+                            <span />
+                          </div>
+                        )}
+                        {matchingTurns.map((turn) => {
+                          const isFocused =
+                            focusedTurn?.sessionId === activeDetail.id &&
+                            focusedTurn?.turnIndex === turn.turnIndex;
+                          const isAttaching = attachingTurnIndex === turn.turnIndex;
+                          const badgeKey = `${activeDetail.id}:${turn.turnIndex}`;
+                          const savedBadge = attachedBadges[badgeKey];
 
-                        return (
-                          <div
-                            key={turn.id}
-                            role="button"
-                            tabIndex={0}
-                            data-turn-index={turn.turnIndex}
-                            className={`sw-turn-row is-interactive${isFocused ? " is-focused" : ""}${!matchesTool ? " is-dimmed" : ""}`}
-                            onClick={() =>
-                              setFocusedTurn({
-                                sessionId: activeDetail.id,
-                                turnIndex: turn.turnIndex,
-                                seq: Date.now(),
-                              })
-                            }
-                            onKeyDown={(e) => {
-                              if (e.target !== e.currentTarget) return;
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                setFocusedTurn({
-                                  sessionId: activeDetail.id,
-                                  turnIndex: turn.turnIndex,
-                                  seq: Date.now(),
-                                });
-                              }
-                            }}
-                          >
-                            <div className="sw-turn-head">
-                              <span className="sw-turn-title">
-                                <span className="sw-turn-idx">{`#${turn.turnIndex}`}</span>
-                                <span>{turn.userPrompt || activeDetail.title}</span>
-                              </span>
-                              <span className="sw-turn-head-right">
-                                {savedBadge && onJumpToMatter && (
-                                  <button
-                                    type="button"
-                                    className="sw-pill"
-                                    data-action="jump-attached-matter"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onJumpToMatter(savedBadge.code);
-                                    }}
-                                  >
-                                    <span>{savedBadge.label}</span>
-                                    <ExternalLink size={10} aria-hidden="true" />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  data-action="attach-turn-matter"
-                                  className={`sw-turn-matter-trigger${isAttaching ? " is-open" : ""}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openTurnAttach(
-                                      turn.turnIndex,
-                                      turn.userPrompt || activeDetail.title,
-                                      (turn.errorSummaries?.length ?? 0) > 0,
-                                    );
-                                  }}
-                                >
-                                  {isZh ? "+ 事项" : "+ Matter"}
-                                </button>
-                                <span className="sw-turn-meta">
-                                  {formatDurationShort(turn.durationSec)}
-                                </span>
-                              </span>
-                            </div>
-
-                            {(showTurnModel ||
-                              turn.triggeredSkills.length > 0 ||
-                              turnTools.length > 0 ||
-                              turnReads > 0 ||
-                              turnWrites > 0) && (
-                              <div className="sw-turn-chips">
-                                {showTurnModel &&
-                                  turn.models.map((m) => (
-                                    <span key={m} className="sw-mini-tag">
-                                      {m}
-                                    </span>
-                                  ))}
-                                {turn.triggeredSkills.map((sk) => (
-                                  <span key={sk.id} className="sw-mini-tag is-strong">
-                                    {`◆ ${sk.name}`}
-                                  </span>
-                                ))}
-                                {turnTools.slice(0, 4).map((tu) => (
-                                  <span
-                                    key={tu.name}
-                                    className={`sw-mini-tag${activeToolFilter === tu.name ? " is-strong" : ""}`}
-                                  >
-                                    {tu.count > 1 ? `${tu.name} ×${tu.count}` : tu.name}
-                                  </span>
-                                ))}
-                                {turnTools.length > 4 && (
-                                  <span className="sw-mini-tag">{`+${turnTools.length - 4}`}</span>
-                                )}
-                                {turnReads > 0 && (
-                                  <span className="sw-mini-tag">
-                                    {`${tx("sessions.osc.readTag")} ${turnReads}`}
-                                  </span>
-                                )}
-                                {turnWrites > 0 && (
-                                  <span className="sw-mini-tag">
-                                    {`${tx("sessions.osc.editTag")} ${turnWrites}`}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-
-                            {Boolean(turn.errorSummaries?.length) && <details className="sw-errors" onClick={e => e.stopPropagation()}>
-                              <summary>{isZh ? `查看 ${turn.errorSummaries?.length} 条报错` : `Error details (${turn.errorSummaries?.length})`}</summary>
-                            {(turn.errorSummaries ?? []).map((es, idx) => (
-                              <div key={`${turn.id}:err:${idx}`} className="sw-turn-err">
-                                {`⊗ ${es}`}
-                              </div>
-                            ))}
-
-                            </details>}
-                            {isAttaching && (
-                              <form
-                                className="sw-turn-attach-bar"
-                                data-slot="turn-matter-attach-bar"
-                                onClick={(e) => e.stopPropagation()}
-                                onSubmit={(e) =>
-                                  void submitTurnAttach(e, activeDetail.id, turn.turnIndex)
+                          const matched = (innerFilter ? turn.nestedToolUsage : turn.toolUsage)?.find(
+                            (t) => t.name === activeToolFilter,
+                          )?.count;
+                          const inner = turn.nestedToolUsage?.reduce((n, v) => n + v.count, 0) ?? 0;
+                          const nonzero =
+                            turn.commandExits?.reduce((n, v) => n + (v.code ? v.count : 0), 0) ?? 0;
+                          const issue = turn.errorCount
+                            ? isZh
+                              ? `${turn.errorCount} 次报错`
+                              : `${turn.errorCount} ${turn.errorCount === 1 ? "error" : "errors"}`
+                            : nonzero
+                              ? isZh
+                                ? `${nonzero} 次非零退出`
+                                : `${nonzero} nonzero`
+                              : hasGaps(turn)
+                                ? isZh
+                                  ? "待核实"
+                                  : "Unverified"
+                                : "—";
+                          const elapsed = formatElapsed(turn, isZh);
+                          return (
+                            <div
+                              key={turn.id}
+                              data-turn-index={turn.turnIndex}
+                              className={`sw-turn-row${isFocused ? " is-focused" : ""}`}
+                            >
+                              <button
+                                type="button"
+                                className="sw-run-row"
+                                aria-expanded={isFocused}
+                                aria-label={
+                                  isZh
+                                    ? `第 ${turn.turnIndex} 轮，${turn.timestamp}，用时 ${elapsed}，${turn.toolCallCount} 次调用，封装内 ${inner || "—"}，${issue}`
+                                    : `Turn ${turn.turnIndex}, ${turn.timestamp}, ${elapsed}, ${turn.toolCallCount} calls, inner ${inner || "—"}, ${issue}`
+                                }
+                                onClick={() =>
+                                  setFocusedTurn(
+                                    isFocused
+                                      ? null
+                                      : {
+                                          sessionId: activeDetail.id,
+                                          turnIndex: turn.turnIndex,
+                                          seq: Date.now(),
+                                        },
+                                  )
                                 }
                               >
-                                <select
-                                  className="sw-turn-attach-select"
-                                  aria-label={tx("matters.unassigned.selectTarget")}
-                                  value={attachTargetCode}
-                                  onChange={(e) => setAttachTargetCode(e.target.value)}
-                                >
-                                  {matterChoices.map((m) => (
-                                    <option key={m.id} value={m.code}>
-                                      {localized(m, locale).displayTitle.slice(0, 24)}
-                                    </option>
-                                  ))}
-                                  <option value="__inbox__">
-                                    {tx("matters.filter.unassigned")}
-                                  </option>
-                                </select>
-                                <select
-                                  className="sw-turn-attach-select"
-                                  aria-label={isZh ? "记录类型" : "Record kind"}
-                                  value={attachKind}
-                                  onChange={(e) =>
-                                    setAttachKind(e.target.value as TurnAttachKind)
-                                  }
-                                >
-                                  {TURN_ATTACH_KINDS.map((k) => (
-                                    <option key={k} value={k}>
-                                      {tx(`matters.mode.${k}`)}
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  type="text"
-                                  className="sw-turn-attach-input"
-                                  value={attachSummary}
-                                  onChange={(e) => setAttachSummary(e.target.value)}
-                                  placeholder={tx("matters.drawer.composerProgress")}
-                                />
-                                {attachKind === "blocker" && attachTargetCode !== "__inbox__" && <input
-                                  className="sw-turn-attach-input" required value={attachStep}
-                                  onChange={e => setAttachStep(e.target.value)} placeholder={tx("matters.drawer.nextActionStepPrefix")} />}
-                                <button
-                                  type="submit"
-                                  className="mt-btn mt-btn-primary"
-                                  disabled={attachBusy || !attachSummary.trim()}
-                                >
-                                  {isZh ? "记入" : "Save"}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="mt-btn"
-                                  onClick={() => {
-                                    setAttachingTurnIndex(null);
-                                    setAttachError(null);
-                                  }}
-                                >
-                                  {tx("common.action.cancel")}
-                                </button>
-                                {attachError && (
-                                  <span className="sw-turn-err">{attachError}</span>
-                                )}
-                              </form>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                                <span>#{turn.turnIndex}</span>
+                                <time>{turn.timestamp || "—"}</time>
+                                <span className="sw-row-time" title={elapsed}>
+                                  <span>{elapsed}</span>
+                                  <span className="sw-time-compact">{elapsed.replaceAll(" ", "")}</span>
+                                  {longestTurn > 0 && (turn.durationSec ?? 0) > 0 && (
+                                    <meter aria-hidden="true" value={turn.durationSec} max={longestTurn} />
+                                  )}
+                                </span>
+                                <span>
+                                  {activeToolFilter
+                                    ? !innerFilter
+                                      ? (matched ?? "—")
+                                      : "—"
+                                    : turn.toolCallCount}
+                                </span>
+                                <span>
+                                  {activeToolFilter ? (innerFilter ? (matched ?? "—") : "—") : inner || "—"}
+                                </span>
+                                <span className={turn.errorCount ? "is-error" : nonzero ? "is-warn" : ""}>
+                                  {issue}
+                                </span>
+                                <ChevronDown size={13} />
+                              </button>
+                              {(isFocused || isAttaching) && (
+                                <div className="sw-run-detail" hidden={!isFocused}>
+                                  <div className="sw-turn-head">
+                                    <strong>
+                                      {isZh ? `第 ${turn.turnIndex} 轮` : `Turn ${turn.turnIndex}`}
+                                    </strong>
+                                    <span className="sw-turn-head-right">
+                                      {savedBadge && onJumpToMatter && (
+                                        <button
+                                          type="button"
+                                          className="sw-pill"
+                                          data-action="jump-attached-matter"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onJumpToMatter(savedBadge.code);
+                                          }}
+                                        >
+                                          <span>{savedBadge.label}</span>
+                                          <ExternalLink size={10} aria-hidden="true" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        data-action="attach-turn-matter"
+                                        className={`sw-turn-matter-trigger${isAttaching ? " is-open" : ""}`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openTurnAttach(
+                                            turn.turnIndex,
+                                            turn.userPrompt || activeDetail.title,
+                                            (turn.errorSummaries?.length ?? 0) > 0,
+                                          );
+                                        }}
+                                      >
+                                        {isZh ? "+ 事项" : "+ Matter"}
+                                      </button>
+                                    </span>
+                                  </div>
 
-                  {activeTab === "read" && (
-                    <div className="dlv-list" data-slot="read-files-list">
-                      {repoReadRows.length === 0 && artReadRows.length === 0 ? (
-                        <div className="sw-empty">—</div>
-                      ) : (
-                        <>
-                          {repoReadRows.map((row) => (
-                            <button
-                              key={row.fullPath || row.relPath}
-                              type="button"
-                              className="dlv-row"
-                              onClick={() => inspectFile(row.relPath, row.fullPath)}
-                            >
-                              <span className="dlv-main">
-                                <span className="dlv-path">{row.relPath}</span>
-                              </span>
-                              <span className="dlv-stats">
-                                {row.turnIndices.length > 0 && (
-                                  <span className="dlv-actor">
-                                    {row.turnIndices
-                                      .slice(0, 3)
-                                      .map((ti) => `T${ti}`)
-                                      .join(", ") +
-                                      (row.turnIndices.length > 3
-                                        ? ` +${row.turnIndices.length - 3}`
-                                        : "")}
-                                  </span>
-                                )}
-                                <span>{`×${row.readCount}`}</span>
-                              </span>
-                            </button>
-                          ))}
+                                  <TurnEvidence
+                                    key={turn.id + ":" + focusedTurn?.seq}
+                                    data={activeDetail}
+                                    turn={turn}
+                                    selection={
+                                      isFocused
+                                        ? (focusedTurn?.filter ??
+                                          (activeToolFilter
+                                            ? { tool: activeToolFilter, inner: innerFilter }
+                                            : undefined))
+                                        : undefined
+                                    }
+                                  />
+                                  {!!(
+                                    turn.filesRead?.length ||
+                                    turn.filesModified?.length ||
+                                    turn.models?.length > 1
+                                  ) && (
+                                    <div className="sw-turn-chips">
+                                      {turn.models?.length > 1 &&
+                                        turn.models.map((m) => <span key={m}>{m}</span>)}
+                                      {!!turn.filesRead?.length && (
+                                        <span>
+                                          {tx("sessions.osc.readTag")} {turn.filesRead.length}
+                                        </span>
+                                      )}
+                                      {!!turn.filesModified?.length && (
+                                        <span>
+                                          {tx("sessions.osc.editTag")} {turn.filesModified.length}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                  {!focusedTurn?.filter &&
+                                    !activeToolFilter &&
+                                    Boolean(turn.errorSummaries?.length) && (
+                                      <details className="sw-errors" onClick={(e) => e.stopPropagation()}>
+                                        <summary>
+                                          {isZh
+                                            ? `查看 ${turn.errorSummaries?.length} 条报错`
+                                            : `Error details (${turn.errorSummaries?.length})`}
+                                        </summary>
+                                        {(turn.errorSummaries ?? []).map((es, idx) => (
+                                          <div key={`${turn.id}:err:${idx}`} className="sw-turn-err">
+                                            {`⊗ ${es}`}
+                                          </div>
+                                        ))}
+                                      </details>
+                                    )}
+                                  <TurnSource
+                                    key={activeDetail.id + turn.id}
+                                    sid={activeDetail.id}
+                                    turn={turn}
+                                  />
+                                  {isAttaching && (
+                                    <form
+                                      className="sw-turn-attach-bar"
+                                      data-slot="turn-matter-attach-bar"
+                                      onClick={(e) => e.stopPropagation()}
+                                      onSubmit={(e) =>
+                                        void submitTurnAttach(e, activeDetail.id, turn.turnIndex)
+                                      }
+                                    >
+                                      <select
+                                        className="sw-turn-attach-select"
+                                        aria-label={tx("matters.unassigned.selectTarget")}
+                                        value={attachTargetCode}
+                                        onChange={(e) => setAttachTargetCode(e.target.value)}
+                                      >
+                                        {matterChoices.map((m) => (
+                                          <option key={m.id} value={m.code}>
+                                            {localized(m, locale).displayTitle.slice(0, 24)}
+                                          </option>
+                                        ))}
+                                        <option value="__inbox__">{tx("matters.filter.unassigned")}</option>
+                                      </select>
+                                      <select
+                                        className="sw-turn-attach-select"
+                                        aria-label={isZh ? "记录类型" : "Record kind"}
+                                        value={attachKind}
+                                        onChange={(e) => setAttachKind(e.target.value as TurnAttachKind)}
+                                      >
+                                        {TURN_ATTACH_KINDS.map((k) => (
+                                          <option key={k} value={k}>
+                                            {tx(`matters.mode.${k}`)}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <input
+                                        type="text"
+                                        className="sw-turn-attach-input"
+                                        value={attachSummary}
+                                        onChange={(e) => setAttachSummary(e.target.value)}
+                                        placeholder={tx("matters.drawer.composerProgress")}
+                                      />
+                                      {attachKind === "blocker" && attachTargetCode !== "__inbox__" && (
+                                        <input
+                                          className="sw-turn-attach-input"
+                                          required
+                                          value={attachStep}
+                                          onChange={(e) => setAttachStep(e.target.value)}
+                                          placeholder={tx("matters.drawer.nextActionStepPrefix")}
+                                        />
+                                      )}
+                                      <button
+                                        type="submit"
+                                        className="mt-btn mt-btn-primary"
+                                        disabled={attachBusy || !attachSummary.trim()}
+                                      >
+                                        {isZh ? "记入" : "Save"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="mt-btn"
+                                        onClick={() => {
+                                          setAttachingTurnIndex(null);
+                                          setAttachError(null);
+                                        }}
+                                      >
+                                        {tx("common.action.cancel")}
+                                      </button>
+                                      {attachError && <span className="sw-turn-err">{attachError}</span>}
+                                    </form>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
-                          {artReadRows.length > 0 && (
-                            <div className="dlv-artifact-group">
-                              <div className="tp-inspector-label dlv-artifact-kicker">
-                                {tx("sessions.artifactsHeading", { count: artReadRows.length })}
-                              </div>
-                              {artReadRows.map((row) => (
+                    {activeTab === "read" && (
+                      <div className="dlv-list" data-slot="read-files-list">
+                        {repoReadRows.length === 0 && artReadRows.length === 0 ? (
+                          <div className="sw-empty">—</div>
+                        ) : (
+                          <>
+                            {repoReadRows.map((row) => (
+                              <FileWithTurns
+                                key={row.fullPath || row.relPath}
+                                path={row.relPath}
+                                indices={row.turnIndices}
+                                turnIds={turnIds}
+                                onTurn={(index) => goToTurn(index, true)}
+                              >
                                 <button
-                                  key={row.fullPath || row.relPath}
                                   type="button"
                                   className="dlv-row"
                                   onClick={() => inspectFile(row.relPath, row.fullPath)}
                                 >
                                   <span className="dlv-main">
                                     <span className="dlv-path">{row.relPath}</span>
-                                    <span className="dlv-actor">{tx("sessions.artifactTag")}</span>
                                   </span>
-                                  <span className="dlv-stats">
-                                    <span>{`×${row.readCount}`}</span>
-                                  </span>
+                                  <span className="dlv-stats">×{row.readCount}</span>
                                 </button>
-                              ))}
+                              </FileWithTurns>
+                            ))}
+                            {artReadRows.length > 0 && (
+                              <div className="dlv-artifact-group">
+                                <div className="tp-inspector-label dlv-artifact-kicker">
+                                  {tx("sessions.artifactsHeading", { count: artReadRows.length })}
+                                </div>
+                                {artReadRows.map((row) => (
+                                  <FileWithTurns
+                                    key={row.fullPath || row.relPath}
+                                    path={row.relPath}
+                                    indices={row.turnIndices}
+                                    turnIds={turnIds}
+                                    onTurn={(index) => goToTurn(index, true)}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="dlv-row"
+                                      onClick={() => inspectFile(row.relPath, row.fullPath)}
+                                    >
+                                      <span className="dlv-main">
+                                        <span className="dlv-path">{row.relPath}</span>
+                                        <span className="dlv-actor">{tx("sessions.artifactTag")}</span>
+                                      </span>
+                                      <span className="dlv-stats">
+                                        <span>{`×${row.readCount}`}</span>
+                                      </span>
+                                    </button>
+                                  </FileWithTurns>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {activeTab === "swarm" && isMultiAgent && (
+                      <div className="sw-section-list" data-slot="swarm-members-list">
+                        {(activeDetail.roster ?? []).map((rm) => (
+                          <div key={rm.id} className="sw-member-row">
+                            <div className="sw-member-head">
+                              <span className="sw-member-handle">
+                                {`${rm.handle} · ${localizeRosterRole(rm.role, isZh)}`}
+                              </span>
+                              <span className="sw-member-meta">
+                                {`${localizeRosterStatus(rm.status, isZh)} · ${rm.stepCount} · ${rm.model}`}
+                              </span>
                             </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {activeTab === "swarm" && isMultiAgent && (
-                    <div className="sw-section-list" data-slot="swarm-members-list">
-                      {(activeDetail.roster ?? []).map((rm) => (
-                        <div key={rm.id} className="sw-member-row">
-                          <div className="sw-member-head">
-                            <span className="sw-member-handle">
-                              {`${rm.handle} · ${localizeRosterRole(rm.role, isZh)}`}
-                            </span>
-                            <span className="sw-member-meta">
-                              {`${localizeRosterStatus(rm.status, isZh)} · ${rm.stepCount} · ${rm.model}`}
-                            </span>
+                            {rm.brief && <div className="sw-member-brief">{rm.brief}</div>}
                           </div>
-                          {rm.brief && <div className="sw-member-brief">{rm.brief}</div>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        ))}
+                      </div>
+                    )}
 
-                  {activeTab === "files" && (
-                    <DeliverablesBay
-                      deliverables={activeDetail.deliverables}
-                      filesModified={activeDetail.filesModified}
-                      onInspectFile={inspectFile}
-                    />
-                  )}
+                    {activeTab === "files" && (
+                      <DeliverablesBay
+                        deliverables={activeDetail.deliverables}
+                        filesModified={activeDetail.filesModified}
+                        onInspectFile={inspectFile}
+                        turnIds={turnIds}
+                        onTurn={(index) => goToTurn(index, true)}
+                      />
+                    )}
 
-                  {activeTab === "config" && (
-                    <EquipmentLensBay
-                      equipment={activeDetail.equipment}
-                      awakened={activeDetail.awakened}
-                      tokenBudget={activeDetail.tokenBudget}
-                      onInspectConfig={(cfg) =>
-                        inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
-                      }
-                    />
-                  )}
+                    {activeTab === "config" && (
+                      <EquipmentLensBay
+                        equipment={activeDetail.equipment}
+                        awakened={activeDetail.awakened}
+                        tokenBudget={activeDetail.tokenBudget}
+                        onInspectConfig={(cfg) =>
+                          inspectSkillOrConfig(cfg.name, cfg.path, cfg.scopeLabel, cfg.reason)
+                        }
+                      />
+                    )}
+                  </div>
                 </>
               ) : (
-                <div className="sw-empty">{detailFailed === effectiveSelectedId ? (isZh ? "未能读取详情，请刷新重试。" : "Could not load details. Refresh to retry.") : tx("sessions.loadingDetail")}</div>
+                <div className="sw-empty">
+                  {detailFailed === effectiveSelectedId ? (
+                    <button type="button" className="mt-btn" onClick={() => void readSelected()}>
+                      {isZh ? "详情读取失败，重试" : "Could not read details. Retry"}
+                    </button>
+                  ) : (
+                    tx("sessions.loadingDetail")
+                  )}
+                </div>
               )}
             </>
           ) : (
-            <div className="sw-empty">{snapshotFailed ? <button className="mt-btn" onClick={() => void loadSnapshot(true)}>{isZh ? "读取失败，重试" : "Scan failed. Retry"}</button> : snapshot ? (isZh ? "此会话暂无诊断记录" : "No diagnostics available") : tx("common.status.loading")}</div>
+            <div className="sw-empty">
+              {snapshotFailed || (effectiveSelectedId && detailFailed === effectiveSelectedId) ? (
+                <button type="button" className="mt-btn" onClick={() => void loadSnapshot(true)}>
+                  {isZh ? "读取失败，重试" : "Could not load the session. Retry"}
+                </button>
+              ) : snapshot && !(exactSession && effectiveSelectedId) ? (
+                isZh ? (
+                  "此会话暂无诊断记录"
+                ) : (
+                  "No diagnostics available"
+                )
+              ) : (
+                tx("common.status.loading")
+              )}
+            </div>
           )}
         </div>
       </div>

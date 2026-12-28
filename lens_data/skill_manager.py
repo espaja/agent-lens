@@ -3284,7 +3284,11 @@ class SkillManager:
             if (val := val_canon_cache[cp_str]) is None:
                 return False, ""
             cr = os.path.realpath(str(val))
-            csha = canon_sha_cache.setdefault(cr, compute_dir_sha256(pathlib.Path(cr)))
+            csha = canon_sha_cache.get(cr)
+            if csha is None:
+                csha = compute_dir_sha256(pathlib.Path(cr))
+                if csha:
+                    canon_sha_cache[cr] = csha
             if not csha or (copy_sha := compute_dir_sha256(copy_dir)) == csha:
                 return False, ""
             return (True, "local_modified") if (msha := str(marker.get("contentSha256") or "")) and copy_sha != msha else (True, "store_updated")

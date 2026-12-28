@@ -250,7 +250,7 @@ function Work({
   return (
     <section className="story-work" data-item={item.id}>
       <header>
-        <h3>{item.title[locale]}</h3>
+        <h3 tabIndex={-1}>{item.title[locale]}</h3>
         {open && (
           <div className="story-actions">
             <button
@@ -328,6 +328,19 @@ export default function ReadingStory({ data, jump }: Reader) {
     prior?.revision === data.revision && Array.isArray(prior?.timeOrder) ? prior.timeOrder : [],
   );
   const items = useMemo(() => data.projects.flatMap((g) => g.items), [data.projects]);
+  const pending = data.projects.flatMap((group) => group.items
+    .filter(item => item.boundary[locale].trim())
+    .map(item => ({ group, item })));
+  const [project, setProject] = useState("");
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState<number>(() => prior?.later && prior.revision === data.revision && Number.isSafeInteger(prior.limit) ? Math.max(6,prior.limit) : 6);
+  const groupFilter = data.projects.some(g => g.id === project) ? project : "";
+  const later = useMemo(() => {
+    const word = query.trim().toLowerCase();
+    return !word ? data.later : data.later.filter(s =>
+      [s.app, s.title, s.reply, ...s.previous.flatMap(p => [p.en, p["zh-CN"]])]
+        .some(value => value?.toLowerCase().includes(word)));
+  }, [data.later, query]);
   const layouts = useMemo(() => validatedLayouts(data.layouts ?? [], items), [items, data.layouts]);
   const restored = useRef(false);
   function focusChapter(id: string) {
@@ -353,6 +366,20 @@ export default function ReadingStory({ data, jump }: Reader) {
       }
       if (!hasPosition) {
         focusChapter(fragment);
+        restored.current = true;
+        observer.disconnect();
+        return;
+      }
+      if (prior.later) {
+        const trigger = [...container.querySelectorAll<HTMLElement>("[data-later-turn]")].find(
+          el => el.dataset.laterTurn === prior.later,
+        );
+        if (trigger) {
+          trigger.closest("details")!.open = true;
+          container.scrollTop = prior.scroll;
+          trigger.focus({ preventScroll: true });
+          trigger.scrollIntoView({ block: "nearest" });
+        }
         restored.current = true;
         observer.disconnect();
         return;
@@ -449,6 +476,27 @@ export default function ReadingStory({ data, jump }: Reader) {
             : "Later activity is separate from this earlier summary."}
         </p>
       )}
+      {pending.length > 0 && <details className="story-review">
+        <summary>{zh ? "还有哪些事待确认？" : "What still needs checking?"} <span>{pending.length}</span></summary>
+        {data.projects.length > 1 && <div role="group" aria-label={zh ? "按项目查看" : "Filter by project"}>
+          <button aria-pressed={!groupFilter} onClick={() => setProject("")}>{zh ? "全部" : "All"}</button>
+          {data.projects.filter(g => pending.some(row => row.group === g)).map(g => (
+            <button key={g.id} aria-pressed={groupFilter === g.id} onClick={() => setProject(g.id)}>{g.title[locale]}</button>
+          ))}
+        </div>}
+        {pending.filter(row => !groupFilter || row.group.id === groupFilter).map(({group, item}) => (
+          <button key={item.id} className="story-check" onClick={() => {
+            const work = [...(root.current?.querySelectorAll<HTMLElement>("[data-item]") ?? [])]
+              .find(el => el.dataset.item === item.id);
+            work?.querySelector("h3")?.focus({preventScroll:true});
+            work?.scrollIntoView({block:"start"});
+          }}>
+            <span><small>{group.title[locale]}</small> {item.title[locale]}</span>
+            <span>{item.boundary[locale]}</span>
+            <ArrowUpRight size={14} aria-hidden="true"/>
+          </button>
+        ))}
+      </details>}
       {data.later.length > 0 && (
         <details className="story-later" open={!items.length || undefined}>
           <summary>
@@ -460,9 +508,28 @@ export default function ReadingStory({ data, jump }: Reader) {
                 ? "整理后新增 " + data.later.length + " 个会话，尚未归入事项"
                 : data.later.length + " later sessions, not yet grouped"}
           </summary>
-          {data.later.map((s) => (
+          {data.later.length > 6 && <label className="story-search">
+            <input type="search" placeholder={zh ? "筛选标题、回复或之前的工作" : "Filter by title, reply or earlier work"}
+              aria-label={zh ? "筛选新会话" : "Filter later sessions"} value={query}
+              onChange={e => { setQuery(e.target.value); setLimit(6); }}/>
+            <span role="status">{later.length} / {data.later.length}</span>
+          </label>}
+          {later.slice(0,limit).map((s) => (
             <section key={s.sid}>
-              <strong>{s.title}</strong> · {s.app} · {date(s.at, locale, true)}
+              <header>
+                <strong>{s.title || s.app}</strong>
+                {jump && s.sid && s.turn > 0 && <button data-later-turn={s.sid+"#"+s.turn} onClick={event => {
+                  if (data.revision) {
+                    const readingPosition = { revision:data.revision, timeOrder, later:event.currentTarget.dataset.laterTurn,
+                      limit:Math.max(6, data.later.indexOf(s)+1), scroll:event.currentTarget.closest(".bh-stage")?.scrollTop ?? 0 };
+                    window.history.replaceState({ ...window.history.state, readingPosition }, "");
+                  }
+                  jump(s.sid, s.turn);
+                }}>
+                  {zh ? "打开第 "+s.turn+" 轮" : "Open turn "+s.turn} <ArrowUpRight size={12} aria-hidden="true"/>
+                </button>}
+              </header>
+              <small>{s.app} · {date(s.at, locale, true)}</small>
               <p>{s.reply || (zh ? "暂无可显示的回复" : "No visible reply yet")}</p>
               {s.previous.length > 0 && (
                 <small>
@@ -472,6 +539,10 @@ export default function ReadingStory({ data, jump }: Reader) {
               )}
             </section>
           ))}
+          {later.length > limit && <button className="wb-btn-ghost" onClick={() => setLimit(value => value+12)}>
+            {zh ? "继续查看 · 还有 "+(later.length-limit)+" 个" : "Show more · "+(later.length-limit)+" left"}
+          </button>}
+          {!later.length && <p role="status">{zh ? "新会话的摘要中没有匹配内容。" : "No match in the later session excerpts."}</p>}
         </details>
       )}
       {items.length > 0 && (

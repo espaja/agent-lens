@@ -609,7 +609,10 @@ def _check_local_file_candidate(raw: str, base_dir: str) -> Optional[str]:
     return None
 
 
-def verify_session_ref(ref: str, *, environ: Optional[Mapping[str, str]] = None, require_turn: bool = False) -> None:
+def verify_session_ref(
+    ref: str, *, environ: Optional[Mapping[str, str]] = None,
+    require_turn: bool = False, allow_native: bool = False,
+) -> None:
     """Validate the reference shape and, when available, the imported turn."""
     import re
     import sqlite3
@@ -628,6 +631,12 @@ def verify_session_ref(ref: str, *, environ: Optional[Mapping[str, str]] = None,
             row = db.execute("SELECT turns FROM conversations WHERE id=?", (match[1],)).fetchone()
         if row and row[0] >= int(match[2] or 1):
             return
+    if allow_native and match[2]:
+        from lens_data.session_archive import verified_native_item
+
+        home = Path((environ or os.environ).get("HOME") or Path.home())
+        if verified_native_item(home, match[1], int(match[2])):
+            return
     raise RefVerificationError("Import the conversation and choose an existing turn")
 
 
@@ -636,6 +645,7 @@ def verify_raw_ref(
     *,
     cwd: Optional[os.PathLike[str] | str] = None,
     environ: Optional[Mapping[str, str]] = None,
+    allow_native: bool = False,
 ) -> Optional[str]:
     """Statically verify local file paths and in-repo Git object SHAs before trace insertion."""
     if raw_ref is None:
@@ -645,7 +655,7 @@ def verify_raw_ref(
         return None
 
     if ref.lower().startswith(("session://", "conversation://")):
-        verify_session_ref(ref, environ=environ)
+        verify_session_ref(ref, environ=environ, allow_native=allow_native)
     if _is_external_uri(ref):
         return ref
 

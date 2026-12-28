@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Radio, RefreshCw, Terminal } from "lucide-react";
 import {
   consumeLiveInbox,
@@ -15,6 +15,8 @@ import type {
   ObserverInstallResponse,
   ObserverStatusResponse,
 } from "../../types/attention";
+
+const observerOrder = { codex: 0, claude: 1, pi: 2 };
 
 export interface ObserverInitialData {
   status: ObserverStatusResponse | null;
@@ -51,6 +53,7 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
   const [confirmUninstall, setConfirmUninstall] = useState<ObserverAgentStatus | null>(null);
   const [notice, setNotice] = useState<ObserverNoticeState>(null);
   const [localError, setLocalError] = useState<ObserverErrorState>(null);
+  const readSeq = useRef(0);
 
   const status = externalData ? externalData.status : localStatus;
   const bridge = externalData ? externalData.bridge : localBridge;
@@ -62,15 +65,18 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
       await externalData.onReload();
       return;
     }
+    const seq = ++readSeq.current;
+    void fetchBridgeCapabilities(effectiveMock).catch(() => null).then((br) => {
+      if (seq === readSeq.current) setLocalBridge(br);
+    });
     try {
-      const [obs, br] = await Promise.all([
-        fetchObserverStatus(effectiveMock),
-        fetchBridgeCapabilities(effectiveMock),
-      ]);
+      const obs = await fetchObserverStatus(effectiveMock);
+      if (seq !== readSeq.current) return;
       setLocalStatus(obs);
-      setLocalBridge(br);
       setLocalError(null);
     } catch (err: unknown) {
+      if (seq !== readSeq.current) return;
+      setLocalStatus(null);
       setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "loadFailed" });
     }
   }, [effectiveMock, externalData]);
@@ -78,6 +84,7 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
   useEffect(() => {
     if (externalData) return;
     void load();
+    return () => { readSeq.current += 1; };
   }, [load, externalData]);
 
   const handlePreviewInstall = async (ag: ObserverAgentStatus) => {
@@ -258,7 +265,7 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
           </div>
 
           <div className="br-observer-grid">
-            {status.agents.map((ag) => (
+            {[...status.agents].sort((a, b) => observerOrder[a.agent] - observerOrder[b.agent]).map((ag) => (
               <article key={ag.agent} className="br-observer-card">
                 <div className="br-observer-card-top">
                   <strong>{ag.label}</strong>
@@ -271,7 +278,7 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
                   </span>
                 </div>
                 <code className="br-observer-path">{ag.displayPath}</code>
-                <p className="br-observer-note">{ag.notes}</p>
+                <p className="br-observer-note">{t("attention.observer.note." + ag.agent, undefined, locale)}</p>
                 <div className="br-observer-actions">
                   {!ag.installed ? (
                     <button

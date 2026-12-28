@@ -1,5 +1,5 @@
 import type { MouseEvent } from "react";
-import { CircleHelp, Moon, Sun } from "lucide-react";
+import { CircleHelp, MessageSquareText, Moon, Sun } from "lucide-react";
 import { t, type Locale } from "../i18n/locale";
 import type { TpTheme } from "../types/lens";
 import { BilingualLabel } from "./BilingualLabel";
@@ -8,6 +8,7 @@ export type TopNavRoute = "overview" | "matters" | "sessions" | "manage" | "guid
 
 export interface BountyTopBarProps {
   activeRoute: TopNavRoute;
+  onAsk?: () => void;
   onNavigate: (route: TopNavRoute) => void;
   theme: TpTheme;
   onChangeTheme: (next: TpTheme) => void;
@@ -24,6 +25,7 @@ const PRIMARY_NAV_ITEMS: ReadonlyArray<{ route: TopNavRoute; labelKey: string; h
 
 export function BountyTopBar({
   activeRoute,
+  onAsk,
   onNavigate,
   theme,
   onChangeTheme,
@@ -72,6 +74,11 @@ export function BountyTopBar({
       </nav>
 
       <div data-slot="topbar-controls" className="bh-topbar-right">
+        {onAsk && <button type="button" data-action="ask" className="bh-theme-toggle ask-trigger"
+           onClick={onAsk} title={locale==="zh-CN" ? "问 Backread  /" : "Ask Backread  /"}
+           aria-label={locale==="zh-CN" ? "问 Backread" : "Ask Backread"}>
+           <MessageSquareText size={15}/><span>{locale==="zh-CN"?"提问":"Ask"}</span>
+        </button>}
         <div className="bh-locale-switch" role="group" aria-label={t("common.locale.aria", undefined, locale)}>
           {(["en", "zh-CN"] as const).map((loc) => (
             <button

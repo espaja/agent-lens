@@ -13,18 +13,23 @@ npm --prefix web ci
 
 | 页面 | 可以做什么 |
 | --- | --- |
-| 概览 `/` | 默认打开「近期工作」，查看进展并点击会话数核对原文；切换到「活动记录」（`/?view=activity`）可每 15 秒轮询并查看注意力分诊与工具调用；切换到「用量统计」（`/?view=usage`）查看本机 Token、成本、热力图与配额进度。 |
-| 事项 `/matters` | 核对下一步、历史决定和来源，可选绑定目标契约（`goals/<matter_code>.md`）并查看四维被动副作用证据，打开「吸收裁决」（`/matters?view=intake`）对照目标仓库实时 `.backread.yaml` 对外部文章或代码仓执行默认拒收评估，并复制给外部 Agent 的交接提示。回放引用、吸收账本与副作用归因均与正式事项分开。 |
-| 会话 `/sessions` | 同步、搜索本机对话，把某一轮关联到事项，或查看诊断。 |
-| 配置 `/manage` | 找到规则、技能、Hook、插件和 MCP 服务，核对作用范围后再修改。 |
+| 概览 `/` | 直接问“这次会话做了什么？”在时间轴上点一轮，展开调用，或追问“哪些命令失败了？”下方保留「近期工作」（`/?view=recent`）、「活动记录」和「用量统计」。 |
+| 事项 `/matters` | 选择下一步，核对决定的出处，在「学习计划」（`/matters?view=learning`）复测一个问题。可绑定目标契约（`goals/<matter_code>.md`）查看副作用。「借鉴评估」（`/matters?view=intake`）对照已注册项目的实时 `.backread.yaml`，交接前核对要采纳、排除和验证的内容。 |
+| 会话 `/sessions` | 先看用时、轮次、工具调用和关联资源。点开 Skill、规则、MCP 或插件核对记录。需要原话时再展开对话，也可搜索或把某一轮关联到事项。 |
+| 配置 `/manage` | 核对资源配置在哪里、日志证明了什么。在体检（`/manage?view=checkup`）按问题筛选，或把历史回归防护方案带到借鉴评估中核对。 |
+| 指南 `/guide` | 按功能或函数名找到已有实现，查看源码、复核改动或了解本地服务在处理什么。 |
+
+其他页面可点「提问」或按 `/` 原地提问。已选会话会直接带入，没有选中时会请你指定。提问按需组合内置视图，只读本机记录，不会启动 Agent、重新体检或改配置。[示例与边界](human/zh/quickstart.md#直接问会话)
 
 [近期工作](human/zh/recent-work.md)在打开或手动刷新时读取本地会话，支持本机整理和离线 HTML 导出。概览中的「活动记录」在页面可见时每 15 秒读取最近事件。可搜索的对话归档在点击同步时更新。浏览和同步都不会调用模型。点击顶部 `?` 可打开内置使用指南（`/guide`）。[数据来源与回放](human/zh/architecture.md)
 
 项目原名 Agent Lens。保留已有的配置、数据库、`AGENT_LENS_*` 环境变量、`scripts/lens` 和安装版 `agent-lens` 命令，无需迁移数据。
 
-## 让 Agent 自行判断何时拆分任务
+## 按需找回决定与安排审查
 
 用 `./scripts/backread workflow status` 检查 Codex、Antigravity、Pi 和 Claude Code 的默认全局规则。用 `./scripts/backread workflow enable` 预览，加上 `--apply` 后写入。也可只选部分 Agent，例如 `enable codex pi --apply`。用 `disable --apply` 移除托管指引，保留其他编辑和备份。客户端重新加载规则后生效。状态检查只核对文件。
+
+对功能类工作，启用后的规则会要求主助手先找出相关决定、踩过的坑和源码位置。可以在可信仓库运行 `./scripts/backread workflow auto --host codex --topic "学习 复测"` 查看，只用简短、非敏感的关键词。自动查询只读项目记录和符合条件的本地事项。新会话通常不用手动跑 brief，需要用户原话和提交时可[另查](human/zh/architecture.md#改动前查什么)。
 
 日常任务直接处理。遇到大范围审查、多种故障假设、可独立验收的交付或高影响改动时，主 Agent 可以通过宿主原生工具委派只读子任务，沿用已有提供方和权限。主 Agent 负责分工、独立复核关键结论和统一写入。宿主模型用量可能增加。Backread 自身不启动 Agent、不调度后台任务、不扩大权限。用户明确要求单独完成时，按用户要求执行。
 
@@ -36,4 +41,4 @@ Codex 根据本机日志核对直属子会话 ID 或路径及非空完成事件�
 
 - [配置](human/zh/config-guide.md) · [清理与恢复](human/zh/health-guide.md) · [常见问题](human/zh/faq.md)
 - [界面设计](DESIGN.md) · [仓库规则](AGENTS.md)
-- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread checkup --help` 运行确定性每周环境与 AI 治理体检，用 `./scripts/backread intake --help` 运行外部方案吸收裁决，用 `./scripts/backread goal <m-xxxx>` 生成目标交接提示，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（需 macOS 14+ 与 Xcode 命令行工具；源码目录也可双击 `Backread Menu Bar.command`）启动原生 macOS 顶部菜单栏监控。
+- [安装 Git 钩子](human/zh/quickstart.md#git-检查)启用快速提交检查。用 `./.harness/merge_gate.sh` 执行完整验收。用 `./scripts/backread --help` 查看命令，用 `./scripts/backread checkup --help` 运行确定性每周环境与 AI 治理体检，用 `./scripts/backread intake --help` 运行外部方案借鉴评估，用 `./scripts/backread goal <m-xxxx>` 生成目标交接提示，用 `./scripts/backread usage` 查看终端用量，用 `./scripts/backread menubar`（需 macOS 14+ 与 Xcode 命令行工具；源码目录也可双击 `Backread Menu Bar.command`）单独启动菜单栏。macOS 本机服务默认会自动拉起菜单栏，仅需网页时可加 `--no-menubar`。

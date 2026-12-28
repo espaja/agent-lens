@@ -20,3 +20,11 @@ export function cleanMarkdownLinks(text: string): string {
         s ? (e ? `${base}:${s}-${e}` : `${base}:${s}`) : base,
     );
 }
+
+export function formatUtcMinute(iso?: string): string {
+  const value = iso?.trim();
+  if (!value) return "—";
+  const time = new Date(value);
+  if (!value.includes("T") || !Number.isFinite(+time)) return value;
+  return time.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+}
