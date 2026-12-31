@@ -1,7 +1,7 @@
 import type { UsageMetricKey, UsageRangeKey } from "../../types/usage";
 import type { RunUsageRow } from "../../types/lens";
 
-export type Subject = "session" | "checkup" | "latency" | "usage" | "project" | "matters" | "live";
+export type Subject = "session" | "checkup" | "latency" | "usage" | "project" | "matters" | "decisions" | "live";
 export type Focus = "overview" | "failures" | "tools" | "resources" | "files" | "slow" | "reply";
 export type CheckFilter = "priority" | "all" | "missing" | "high" | "protected" | "history";
 export type Resource = RunUsageRow["kind"];
@@ -15,6 +15,7 @@ export type Question = {
   resources: Resource[];
   checks: CheckFilter;
   range: UsageRangeKey;
+  dates?: { start: string; end: string };
   metric: UsageMetricKey;
   group: "model" | "workspace";
   topic: string;
@@ -67,6 +68,42 @@ const defaults: Question = {
   wrappers: false,
   writeRequest: false,
 };
+
+type Period = Pick<Question, "range" | "dates">;
+
+// An explicit but unsupported period needs a choice, never a silent 7-day fallback.
+function usagePeriod(q: string): Period | undefined {
+  const unknown: Period = { range: "custom" };
+  const periods = [
+    ...q.matchAll(
+      /昨天|昨日|前天|今天|今日|最近一周|过去一周|近一个月|两周|全部时间|所有时间|上周|本周|上个月|本月|(?:\d+|[一二两三四五六七八九十]+)\s*(?:天|小时|周|个月|days?\b|hours?\b|weeks?\b|[hd]\b)|\b(?:today|yesterday|(?:this|past|last) (?:week|month)|two weeks|all time)\b|\d{4}-\d{2}-\d{2}/g,
+    ),
+  ];
+  if (!periods.length) return;
+  if (periods.length > 1) return unknown;
+  const value = periods[0][0]
+    .replace(/\s+/g, "")
+    .replace(/^[一二两三四五六七八九](?=天)/, (n) =>
+      n === "两" ? "2" : String("零一二三四五六七八九".indexOf(n)),
+    );
+  if (/\d+\.\d+\s*(?:天|小时|days?|hours?)/.test(q)) return unknown;
+  if (/今天|今日|today/.test(value)) return { range: "today" };
+  if (/^24(?:小时|hours?|h)$/.test(value)) return { range: "24h" };
+  if (/最近一周|过去一周|pastweek|lastweek/.test(value)) return { range: "7d" };
+  if (/两周|twoweeks/.test(value)) return { range: "14d" };
+  if (/近一个月|pastmonth|lastmonth/.test(value)) return { range: "30d" };
+  if (/全部时间|所有时间|alltime/.test(value)) return { range: "all" };
+  const ago = /昨天|昨日|yesterday/.test(value) ? 1 : value === "前天" ? 2 : 0;
+  const days = ago ? 1 : Number(value.match(/^(\d+)(?:天|days?|d)$/)?.[1]);
+  if (!days || days > 366) return unknown;
+  if (days === 7 || days === 14 || days === 30) return { range: `${days}d` };
+  const today = new Date();
+  const localDay = (offset: number) =>
+    new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate() - offset))
+      .toISOString()
+      .slice(0, 10);
+  return { range: "custom", dates: { start: localDay(ago + days - 1), end: localDay(ago) } };
+}
 
 export function parseQuestion(raw: string, last?: Question): Question {
   const digits = "零一二三四五六七八九";
@@ -145,16 +182,14 @@ export function parseQuestion(raw: string, last?: Question): Question {
     /改了|改过|改动|修改|变更|动了|写入|编辑|改哪些|files? (?:(?:were|have been|did (?:you|we|it)) )?(?:change|edit|modif)|(?:changed|edited|modified) (?:the )?files?|patches/,
   );
   const scan = has(
-    /体检|清理|高风险|受保护|漏扫|没查到|扫描|回测|历史故障|check.?up|checks? (?:were |are )?(?:incomplete|failed|missing)|incomplete checks?|high.risk|unscanned|protected|scan(ned|ning)?\b/,
+    /体检|还没检查|未检查|清理|高风险|受保护|漏扫|没查到|扫描|回测|历史故障|check.?up|checks? (?:were |are )?(?:incomplete|failed|missing)|incomplete checks?|high.risk|unscanned|protected|scan(ned|ning)?\b/,
   );
   const usage =
     (!durationQuestion || has(/用量|费[用钱]|成本|钱|tokens?|cost|expenses/)) &&
     has(
       /用量|花了|花费|花销|花钱|用钱|费用|成本|费钱|最贵|烧钱|开销|多少钱|请求量|请求数|[用消]耗|多少次请求|tokens?|cost|spen[dt]|expenses|most expensive|\busage\b|how many requests/,
     );
-  const budget = has(
-    /今天|今日|近\s*\d+\s*天|最近一周|过去一周|24\s*小时|最近一个月|today|past (week|month)|last (week|month)|\d+\s*(days?|hours?)/,
-  );
+  const budget = usagePeriod(q);
   const workflow = has(
     /新(?:开|建)?(?:会话|对话).{0,18}(?:brief|工作流|找回|手动)|动态工作流|之前的坑|重复实现|踩过的坑|\b(?:workflow|decision recall|duplicate work)\b|new session.{0,24}\bbrief\b/,
   );
@@ -184,7 +219,7 @@ export function parseQuestion(raw: string, last?: Question): Question {
     plan.checks = has(/回测|历史故障|回归|regression|historical fixes/)
       ? "history"
       : has(
-            /没查到|漏扫|没扫|不完整|没查完|失败|原因|哪里|哪些没|缺口|incomplete|failed|why|missed|unscanned/,
+            /没查到|还没检查|未检查|漏扫|没扫|不完整|没查完|失败|原因|哪里|哪些没|缺口|incomplete|failed|why|missed|unscanned/,
           )
         ? "missing"
         : has(/受保护|不能删|保留|protected|locked/)
@@ -209,21 +244,8 @@ export function parseQuestion(raw: string, last?: Question): Question {
   if (plan.sessionUsage) add("session");
   if (modelUsage && !plan.sessionUsage) {
     add("usage");
-    plan.range = has(/今天|今日|today/)
-      ? "today"
-      : has(/24\s*(?:h|小时)/)
-        ? "24h"
-        : has(/30\s*(?:天|d)|近一个月|past month|last month/)
-          ? "30d"
-          : has(/14\s*(?:天|d)|两周|two weeks/)
-            ? "14d"
-            : has(/所有时间|全部时间|all time/)
-              ? "all"
-              : budget
-                ? "7d"
-                : prior === "usage"
-                  ? last!.range
-                  : "7d";
+    plan.range = budget?.range ?? (prior === "usage" ? last!.range : "7d");
+    if (plan.range === "custom") plan.dates = budget ? budget.dates : last?.dates;
     plan.group = has(/工作区|各项目|按项目|workspace|by project/)
       ? "workspace"
       : has(/模型|model/)
@@ -243,15 +265,12 @@ export function parseQuestion(raw: string, last?: Question): Question {
     !scan
   )
     add("project");
-  if (
-    !explicitScope &&
-    !workflow &&
-    !architecture &&
-    has(
-      /事项|待办|下一步|之前.{0,6}决定|待决定|待处理的工作|接下来|复习|待学|\bmatters?\b|next step|what (?:should|can) (?:we|i) do next|to.do|decisions?|practice|review due/,
-    )
-  )
-    add("matters");
+  if (!explicitScope && !workflow && !architecture) {
+    if (has(/(?:之前|项目).{0,6}决定|\bdecisions?\b/) && !has(/待决定|待办|pending decisions?/))
+      add("decisions");
+    else if (has(/事项|待办|下一步|待决定|待处理的工作|接下来|复习|待学|\bmatters?\b|next step|what (?:should|can) (?:we|i) do next|to.do|pending decisions?|practice|review due/))
+      add("matters");
+  }
   const step = has(/哪一?步|步骤|step|operation/) && slow;
   const sessionFollowup =
     prior === "session" && (slow || durationQuestion || has(/原话|结论|答复|回复|回答|最终|answer|reply/));

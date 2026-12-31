@@ -213,7 +213,7 @@ function Answer({
             <button type="button" className="inspect-open" onClick={onReview}>
               {zh
                 ? "复核当前 " + data.changeCount + " 个文件的改动"
-                : "Review " + data.changeCount + " changed files"}{" "}
+                : "Review " + data.changeCount + (data.changeCount === 1 ? " changed file" : " changed files")}{" "}
               <ArrowRight size={14} />
             </button>
           )}
@@ -256,7 +256,7 @@ function Answer({
             home &&
             (
               {
-                Overview: [zh ? "概览" : "Overview", "/"],
+                Overview: [zh ? "工作台" : "Overview", "/"],
                 ConversationArchive: [zh ? "会话" : "Sessions", "/sessions"],
                 MattersView: [zh ? "事项" : "Matters", "/matters"],
                 ManageView: [zh ? "配置" : "Config", "/manage"],
@@ -314,7 +314,7 @@ function Answer({
       )}
       {home && <p className="inspect-home-note">{topic.pitfall}</p>}
       <div className="inspect-actions">
-        <span>{topic.source}</span>
+        <span>{zh ? "文档出处" : "Documentation"} · <code>{topic.source}</code></span>
         {!home && (
           <button
             type="button"

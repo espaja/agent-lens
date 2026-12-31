@@ -1,9 +1,11 @@
+import { useReadEffect } from "../api/useReadEffect";
 import "../i18n/registerMatters";
 import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
 import { loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
 import { consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
+import { useRovingTabs } from "./ui/useRovingTabs";
 import { MatterLearning } from "./MatterLearning";
-import { MatterBrief, HistoryFilter } from "./MatterBrief";
+import { MatterBrief, MatterFindings, HistoryFilter } from "./MatterBrief";
 
 registerDictionary(
   "matters-cross-route",
@@ -41,17 +43,15 @@ import {
   FolderGit2,
   GitBranch,
   History,
-  Link2,
   PanelLeft,
   Pin,
   PinOff,
   Plus,
-  RotateCcw,
   Scale,
   X,
 } from "lucide-react";
 import { localized, matterError as formatErrorMessage } from "../utils/matterCopy";
-import { formatEpochDotTimeFast } from "../utils/timeLabels";
+import { formatEpochDotTimeFast, formatMonthDayYear } from "../utils/timeLabels";
 import { fetchFilePreview } from "../api/client";
 import {
   appendExternalChat,
@@ -91,7 +91,6 @@ import type {
   MattersListResponse,
   MatterSourceItem,
   MattersSummary,
-  MatterTraceItem,
 } from "../types/matters";
 
 export interface MattersViewProps {
@@ -100,12 +99,42 @@ export interface MattersViewProps {
   onClearInitialMatter?: () => void;
   onSelectMatter?: (code: string) => void;
   onOpenIntake?: () => void;
-  onJumpToSessionTurn?: (sessionId: string, turnIndex?: number | null) => void;
+  restorePlace?: MatterPlace;
+  onJumpToSessionTurn?: (sessionId: string, turnIndex: number | null | undefined, place: MatterPlace) => void;
 }
 
 type MattersRailTab = "active" | "unassigned" | "resolved";
 type MattersWorkspaceMode = "briefing" | "map" | "learning" | "matter";
-type InlineContextDrawer = "files" | "sessions" | "links" | "customize" | null;
+type MatterPanel = "evidence" | "activity" | "checks" | "files" | "sessions" | "links" | "customize";
+
+type DraftKey = "currentBrief" | "nextAction" | "doneWhen" | "resumePoint" | "category" | "projectGroup";
+type MatterDraft = {
+  edits: Partial<Record<DraftKey, string>>;
+  noteInput: string;
+  chat: { source: string; title: string; url: string; date: string };
+  external: boolean;
+  reviewNote: string;
+};
+
+type BriefingFilter = "all" | "review" | "focus" | "decision" | "handoff";
+export type MatterPlace = {
+  selectedCode: string | null;
+  activeTab: MattersRailTab;
+  viewMode: MattersWorkspaceMode;
+  selectedCategory: string;
+  composerText: string;
+  panelChoice: MatterPanel | null;
+  railCollapsed: boolean;
+  mobileDetailOpen: boolean;
+  includeArchived: boolean;
+  historyKind: string;
+  briefingFilter: BriefingFilter;
+  drafts: Map<string, Partial<MatterDraft>>;
+  railTop: number;
+  detailTop: number;
+  anchor?: string;
+  anchorTop?: number;
+};
 
 type ParsedReferenceAction =
   | { kind: "session"; sessionId: string; turnIndex: number | null }
@@ -204,16 +233,6 @@ function parseReferenceAction(rawRef: string | null | undefined): ParsedReferenc
   return null;
 }
 
-function isKeyTimelineTrace(tr: MatterTraceItem, latestProgressId: string | null): boolean {
-  if (tr.kind === "intent" || tr.kind === "grounding" || tr.kind === "dead_end" || tr.kind === "blocker") {
-    return true;
-  }
-  if (tr.kind === "progress" && latestProgressId && tr.id === latestProgressId) {
-    return true;
-  }
-  return false;
-}
-
 function buildSourceKey(src: MatterSourceItem): string {
   return `${src.kind}|${src.path || ""}|${src.branch || ""}|${src.label}`;
 }
@@ -287,15 +306,22 @@ function deriveStatusDescriptor(
   };
 }
 
+function wakeLabel(value: string, locale: Locale) {
+  const date = /^after:(\d{4}-\d{2}-\d{2})$/.exec(value)?.[1];
+  if (!date) return value;
+  const parsed = new Date(date + "T00:00:00");
+  return Number.isFinite(parsed.getTime()) ? formatMonthDayYear(parsed, locale === "zh-CN") : value;
+}
+
 function deriveRowSummaryBody(m: MatterProfileItem, locale: Locale): string {
   if (m.statusGate !== "resolved" && m.nextAction && (!m.wakeCondition || m.isWakeDue)) return m.nextAction;
   if (m.needsMeReason === "blocker" && m.latestBlockerSummary) {
     return m.latestBlockerSummary;
   }
   if (m.needsMeReason === "wake_due" && m.wakeCondition) {
-    return `${t("matters.why.wakeDue", undefined, locale)}${m.wakeCondition}`;
+    return `${t("matters.why.wakeDue", undefined, locale)}${wakeLabel(m.wakeCondition, locale)}`;
   }
-  if (m.wakeCondition) return m.wakeCondition;
+  if (m.wakeCondition) return wakeLabel(m.wakeCondition, locale);
   if (m.currentBrief) return m.currentBrief;
   if (m.doneWhen) return m.doneWhen;
   const lastDeadEnd = m.recentDeadEnds.length > 0 ? m.recentDeadEnds[m.recentDeadEnds.length - 1] : null;
@@ -324,7 +350,8 @@ export const MattersView = memo(function MattersView({
   onClearInitialMatter,
   onSelectMatter,
   onOpenIntake,
-  onJumpToSessionTurn,
+  restorePlace,
+  onJumpToSessionTurn: visitSession,
 }: MattersViewProps) {
   const locale = useLocale();
   const mountNavTokenRef = useRef<number>(getNavToken());
@@ -348,18 +375,22 @@ export const MattersView = memo(function MattersView({
   );
   const cached = bootSnapshot ?? getCachedMatters(mockState, true);
   const initialCodeTrimmed = (initialMatterCode || "").trim();
+  const pendingVisit = useRef(restorePlace);
+  const pendingScroll = useRef(restorePlace);
+  const detailScroll = useRef<HTMLDivElement>(null);
+  const railScroll = useRef<HTMLDivElement>(null);
 
   const [snapshot, setSnapshot] = useState<MattersListResponse | null>(cached);
   const [loading, setLoading] = useState<boolean>(!cached);
   const [busy, setBusy] = useState<boolean>(false);
   const [notice, setNotice] = useState<{ isError?: boolean; text: string } | null>(null);
 
-  const [activeTab, setActiveTab] = useState<MattersRailTab>("active");
+  const [activeTab, setActiveTab] = useState<MattersRailTab>(restorePlace?.activeTab ?? "active");
   const initialLearning = !initialCodeTrimmed && new URLSearchParams(window.location.search).get("view") === "learning";
   const [practiceCode, setPracticeCode] = useState<string | null>(null);
   const composerRef = useRef<HTMLInputElement>(null);
   const [viewMode, setViewMode] = useState<MattersWorkspaceMode>(
-    initialCodeTrimmed ? "matter" : initialLearning ? "learning" : "briefing",
+    restorePlace?.viewMode ?? (initialCodeTrimmed ? "matter" : initialLearning ? "learning" : "briefing"),
   );
   const {
     Component: LazyMatterRelationsMap,
@@ -371,14 +402,13 @@ export const MattersView = memo(function MattersView({
     error: goalChunkError,
     retry: retryGoalChunk,
   } = useRouteChunkState(viewMode === "matter" ? "matter-goal-panel" : null);
-  const [selectedCategory, setSelectedCategory] = useState<string>(ALL_CATEGORIES);
+  const [selectedCategory, setSelectedCategory] = useState<string>(restorePlace?.selectedCategory ?? ALL_CATEGORIES);
 
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(Boolean(initialCodeTrimmed) || initialLearning);
-  const [inlineDrawer, setInlineDrawer] = useState<InlineContextDrawer>(null);
-
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(restorePlace?.railCollapsed ?? false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(restorePlace?.mobileDetailOpen ?? (Boolean(initialCodeTrimmed) || initialLearning));
+  const [panelChoice, setPanelChoice] = useState<MatterPanel | null>(restorePlace?.panelChoice ?? null);
   // Unified Search / Create capsule state
-  const [composerText, setComposerText] = useState<string>("");
+  const [composerText, setComposerText] = useState<string>(restorePlace?.composerText ?? "");
   const [creatingNew, setCreatingNew] = useState<boolean>(false);
   const [newStep, setNewStep] = useState<string>("");
   const [createAsLearning, setCreateAsLearning] = useState<boolean>(false);
@@ -401,14 +431,13 @@ export const MattersView = memo(function MattersView({
   );
   const [linkRelation, setLinkRelation] = useState<MatterLinkRelation>("prereq");
   const [linkTargetCode, setLinkTargetCode] = useState<string>("");
-  const [reviewNote, setReviewNote] = useState<string>("");
 
   const [attachTargets, setAttachTargets] = useState<Record<string, string>>({});
 
-  const [selectedCode, setSelectedCode] = useState<string | null>(initialCodeTrimmed || null);
+  const [selectedCode, setSelectedCode] = useState<string | null>(restorePlace?.selectedCode ?? (initialCodeTrimmed || null));
   const [detail, setDetail] = useState<MatterDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
-  const [keyOnly, setKeyOnly] = useState<boolean>(true);
+  const [historyKind, setHistoryKind] = useState(restorePlace?.historyKind ?? "");
 
   const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>(readStoredChecks);
   const [openPreviews, setOpenPreviews] = useState<Record<string, string>>({});
@@ -421,14 +450,34 @@ export const MattersView = memo(function MattersView({
   const [pickedSources, setPickedSources] = useState<Record<string, boolean>>({});
   const [pickedSessions, setPickedSessions] = useState<Record<string, boolean>>({});
 
-  type DraftKey = "currentBrief" | "nextAction" | "doneWhen" | "resumePoint" | "category" | "projectGroup";
-  const [edits, setEdits] = useState<Partial<Record<DraftKey, string>>>({});
-  const edit = (key: DraftKey, value: string) => setEdits((previous) => ({ ...previous, [key]: value }));
-  const [external, setExternal] = useState<boolean>(false);
-  const [chat, setChat] = useState({ source: "", title: "", url: "", date: "" });
-
-  // Single conversational bottom input
-  const [noteInput, setNoteInput] = useState<string>("");
+  const hasInput = (draft?: Partial<MatterDraft>) =>
+    !!draft &&
+    Boolean(
+      draft.noteInput ||
+      draft.reviewNote ||
+      Object.keys(draft.edits ?? {}).length ||
+      Object.values(draft.chat ?? {}).some(Boolean),
+    );
+  // Unsaved input is scoped to the matter, never to the currently visible panel.
+  const [drafts, setDrafts] = useState(() => restorePlace?.drafts ?? new Map<string, Partial<MatterDraft>>());
+  const {
+    edits = {},
+    noteInput = "",
+    chat = { source: "", title: "", url: "", date: "" },
+    external = false,
+    reviewNote = "",
+  } = drafts.get(selectedCode ?? "") ?? {};
+  const updateDraft = (change: Partial<MatterDraft>) => {
+    if (!selectedCode) return;
+    setDrafts((previous) => {
+      const next = new Map(previous);
+      const draft = { ...previous.get(selectedCode), ...change };
+      if (draft.external || hasInput(draft)) next.set(selectedCode, draft);
+      else next.delete(selectedCode);
+      return next;
+    });
+  };
+  const edit = (key: DraftKey, value: string) => updateDraft({ edits: { ...edits, [key]: value } });
 
   const mountedRef = useRef(true);
   const listReqSeqRef = useRef(0);
@@ -436,6 +485,7 @@ export const MattersView = memo(function MattersView({
   const skipInitialListFetchRef = useRef(Boolean(bootSnapshot));
   const skipInitialPlaybooksFetchRef = useRef(Boolean(bootPlaybooks?.ok));
   const appliedInitialCodeRef = useRef<string | null>(null);
+  const previousRouteCode = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -477,7 +527,7 @@ export const MattersView = memo(function MattersView({
     }
   }, [mockState, locale, snapshot]);
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     if (skipInitialListFetchRef.current) {
       skipInitialListFetchRef.current = false;
       notifyRouteSettled();
@@ -502,7 +552,7 @@ export const MattersView = memo(function MattersView({
     }
   }, [mockState]);
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     if (skipInitialPlaybooksFetchRef.current) {
       skipInitialPlaybooksFetchRef.current = false;
       return;
@@ -511,16 +561,13 @@ export const MattersView = memo(function MattersView({
   }, [loadPlaybooks]);
 
   const openDetail = useCallback(
-    async (code: string, opts?: { fromUserClick?: boolean }) => {
+    async (code: string, opts?: { fromUserClick?: boolean; restoring?: boolean }) => {
       const cleaned = code.trim();
       if (!cleaned) return;
       setSelectedCode(cleaned);
       setViewMode("matter");
       void loadRouteChunk("matter-goal-panel").catch(() => undefined);
-      setEdits({});
       setDetail((previous) => (previous?.matter.code === cleaned ? previous : null));
-      setExternal(false);
-      setChat({ source: "", title: "", url: "", date: "" });
       setNotice(null);
       if (opts?.fromUserClick) {
         setMobileDetailOpen(true);
@@ -528,18 +575,19 @@ export const MattersView = memo(function MattersView({
         onSelectMatter?.(cleaned);
       }
       setDetailLoading(true);
-      setInlineDrawer(null);
-      setKeyOnly(true);
+      if (!opts?.restoring) {
+        setPanelChoice(null);
+        setHistoryKind("");
+        pendingScroll.current = undefined;
+      }
       setOpenPreviews({});
       setDiscoverOpen(false);
       setDiscoverData(null);
-      setNoteInput("");
       const seq = ++detailReqSeqRef.current;
       try {
         const res = await fetchMatterDetail(cleaned, mockState);
         if (mountedRef.current && seq === detailReqSeqRef.current) {
           setDetail(res);
-          setEdits({});
           setDetailLoading(false);
         }
       } catch (err) {
@@ -554,8 +602,20 @@ export const MattersView = memo(function MattersView({
 
   useEffect(() => {
     const target = (initialMatterCode || "").trim();
+    // A click opens the matter before its URL transition finishes. A render
+    // of the old URL must not close the new selection or repeat its request.
+    if (previousRouteCode.current === target) return;
+    previousRouteCode.current = target;
+    const visit = pendingVisit.current;
+    if (visit) {
+      pendingVisit.current = undefined;
+      appliedInitialCodeRef.current = target || null;
+      if (visit.viewMode === "matter" && visit.selectedCode)
+        void openDetail(visit.selectedCode, { restoring: true });
+      return;
+    }
     if (!target) {
-      if (appliedInitialCodeRef.current) setMobileDetailOpen(false);
+      if (appliedInitialCodeRef.current && viewMode === "matter") setMobileDetailOpen(false);
       appliedInitialCodeRef.current = null;
       return;
     }
@@ -564,7 +624,7 @@ export const MattersView = memo(function MattersView({
     setViewMode("matter");
     setMobileDetailOpen(true);
     void openDetail(target);
-  }, [initialMatterCode, openDetail]);
+  }, [initialMatterCode, openDetail, viewMode]);
 
   const applyMutationResult = useCallback(
     (res: { snapshot?: MattersListResponse; detail?: MatterDetailResponse }) => {
@@ -573,7 +633,6 @@ export const MattersView = memo(function MattersView({
       if (res.detail && res.detail.matter.code === selectedCode) {
         detailReqSeqRef.current += 1;
         setDetail(res.detail);
-        setEdits({});
       }
     },
     [selectedCode],
@@ -868,7 +927,7 @@ export const MattersView = memo(function MattersView({
           snapshot: res.snapshot,
           detail: selectedCode === code ? res.detail : undefined,
         });
-        if (selectedCode === code && note) setReviewNote("");
+        if (selectedCode === code && note) updateDraft({ reviewNote: "" });
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -985,7 +1044,7 @@ export const MattersView = memo(function MattersView({
       return;
     }
     if (!Object.keys(edits).length) {
-      setInlineDrawer(null);
+      setPanelChoice(null);
       return;
     }
     setBusy(true);
@@ -999,7 +1058,8 @@ export const MattersView = memo(function MattersView({
       });
       if (mountedRef.current) {
         applyMutationResult(res);
-        setInlineDrawer(null);
+        updateDraft({ edits: {} });
+        setPanelChoice(null);
         setNotice({ text: t("matters.notice.saved", undefined, locale) });
       }
     } catch (err) {
@@ -1154,7 +1214,7 @@ export const MattersView = memo(function MattersView({
       const res = await submitMatterNote(selectedCode, { text: trimmed });
       if (mountedRef.current) {
         applyMutationResult(res);
-        setNoteInput("");
+        updateDraft({ noteInput: "" });
       }
     } catch (err) {
       if (mountedRef.current) setNotice({ isError: true, text: formatErrorMessage(err, locale) });
@@ -1203,8 +1263,10 @@ export const MattersView = memo(function MattersView({
     });
   }, [allMatters, needle]);
 
+  const [includeArchived, setIncludeArchived] = useState(restorePlace?.includeArchived ?? true);
   const categoryChips = useMemo(() => {
-    const items = matches.filter((m) => sectionFor(m) === activeTab);
+    const items = viewMode === "map" ? matches.filter((m) => includeArchived || m.statusGate !== "resolved")
+      : matches.filter((m) => sectionFor(m) === activeTab);
     const counts = new Map<string, number>();
     for (const m of items) {
       const key = categoryKey(m);
@@ -1227,13 +1289,13 @@ export const MattersView = memo(function MattersView({
       chips.push({ key, count, label: label || t("matters.category.uncategorized", undefined, locale) });
     }
     return chips;
-  }, [matches, activeTab, selectedCategory, allMatters, locale]);
+  }, [matches, activeTab, selectedCategory, allMatters, locale, viewMode, includeArchived]);
 
   useEffect(() => {
-    if (selectedCategory !== ALL_CATEGORIES && !allMatters.some((m) => categoryKey(m) === selectedCategory)) {
+    if (snapshot && selectedCategory !== ALL_CATEGORIES && !allMatters.some((m) => categoryKey(m) === selectedCategory)) {
       setSelectedCategory(ALL_CATEGORIES);
     }
-  }, [allMatters, selectedCategory]);
+  }, [snapshot, allMatters, selectedCategory]);
 
   const filteredMatters = useMemo(
     () => matches.filter((m) => selectedCategory === ALL_CATEGORIES || categoryKey(m) === selectedCategory),
@@ -1282,11 +1344,11 @@ export const MattersView = memo(function MattersView({
 
   // Assign each open matter one next action before limiting any list. A pinned
   // item due for review should not also displace another item in the briefing.
-  const [briefingFilter, setBriefingFilter] = useState<"all" | "review" | "focus" | "decision" | "handoff">("all");
+  const [briefingFilter, setBriefingFilter] = useState<BriefingFilter>(restorePlace?.briefingFilter ?? "focus");
   const briefingGroups = useMemo(() => {
     const groups: Record<Exclude<typeof briefingFilter, "all">, MatterProfileItem[]> =
       { review: [], focus: [], decision: [], handoff: [] };
-    for (const m of allMatters) {
+    for (const m of filteredMatters) {
       if (m.isReviewDue) groups.review.push(m);
       else if (m.statusGate === "resolved") continue;
       else if (m.needsMeReason) groups.focus.push(m);
@@ -1296,7 +1358,7 @@ export const MattersView = memo(function MattersView({
     }
     groups.focus.sort((a,b) => Number(!!b.needsMeReason) - Number(!!a.needsMeReason));
     return groups;
-  }, [allMatters]);
+  }, [filteredMatters]);
 
   const firstInView =
     activeTab === "resolved"
@@ -1305,9 +1367,7 @@ export const MattersView = memo(function MattersView({
         ? (needsMeList[0] ?? pinnedList[0] ?? activeList[0] ?? waitingList[0] ?? proposedList[0])
         : undefined;
 
-  const hasDraft = Boolean(
-    noteInput || Object.keys(edits).length || Object.values(chat).some(Boolean),
-  );
+  const hasDraft = hasInput(drafts.get(selectedCode ?? ""));
   const selectionVisible = filteredMatters.some(
     (m) => m.code === selectedCode && sectionFor(m) === activeTab,
   );
@@ -1353,11 +1413,50 @@ export const MattersView = memo(function MattersView({
     !isTabularComposer &&
     (creatingNew || matches.length === 0);
 
-  const mapMatters = useMemo(() => {
-    const base = showNewStepInput ? allMatters : matches;
-    if (selectedCategory === ALL_CATEGORIES) return base;
-    return base.filter((m) => categoryKey(m) === selectedCategory);
-  }, [allMatters, matches, showNewStepInput, selectedCategory]);
+  type RailMode = MattersRailTab | "briefing";
+  const railModes: RailMode[] = ["briefing", "active"];
+  if (summary.unassignedTraceCount > 0) railModes.push("unassigned");
+  railModes.push("resolved");
+  const railMode = viewMode === "matter" ? activeTab : viewMode === "briefing" ? "briefing" : null;
+  const selectRailMode = (mode: RailMode) => {
+    if (busy) return;
+    if (mode === "briefing") {
+      setViewMode("briefing");
+      setActiveTab("active");
+      setMobileDetailOpen(true);
+      if (initialMatterCode) onClearInitialMatter?.();
+      return;
+    }
+    if (mode === railMode && selectionVisible) return;
+    setActiveTab(mode);
+    setViewMode("matter");
+    const first =
+      mode === "active"
+        ? (needsMeList[0] ?? pinnedList[0] ?? activeList[0] ?? waitingList[0] ?? proposedList[0])
+        : mode === "resolved"
+          ? resolvedList[0]
+          : undefined;
+    if (initialMatterCode) onClearInitialMatter?.();
+    if (first) void openDetail(first.code);
+    else {
+      detailReqSeqRef.current += 1;
+      setSelectedCode(null);
+      setDetail(null);
+      setDetailLoading(false);
+    }
+  };
+  const rail = useRovingTabs({
+    tabs: railModes,
+    activeTab: railMode,
+    onSelect: selectRailMode,
+    hasPanel: false,
+  });
+  const openMap = () => {
+    setViewMode("map");
+    setActiveTab("active");
+    setMobileDetailOpen(true);
+    if (initialMatterCode) onClearInitialMatter?.();
+  };
 
   const renderDotRow = (m: MatterProfileItem) => {
     const statusDesc = deriveStatusDescriptor(m, locale);
@@ -1390,6 +1489,7 @@ export const MattersView = memo(function MattersView({
               <span className="mt-attention-dot" aria-hidden="true" />
             )}
             <span className="mt-dot-row-title">{m.displayTitle}</span>
+            {hasInput(drafts.get(m.code)) && <span className="mt-draft">{locale === "zh-CN" ? "草稿" : "Draft"}</span>}
           </span>
           {bodyText && <span className="mt-dot-row-preview">{bodyText}</span>}
           {m.isReviewDue && (
@@ -1406,7 +1506,7 @@ export const MattersView = memo(function MattersView({
           {m.needsMeReason === "wake_due" && m.nextAction && (
             <span className="mt-row-why">
               {t("matters.why.wakeDue", undefined, locale)}
-              {m.wakeCondition}
+              {m.wakeCondition && wakeLabel(m.wakeCondition, locale)}
             </span>
           )}
           {statusDesc.isAttention &&
@@ -1441,40 +1541,61 @@ export const MattersView = memo(function MattersView({
     tr => tr.id === activeMatter?.foldedTraceId && tr.actorSource === "reviewed-summary",
   );
 
-  const [historyKind, setHistoryKind] = useState("");
-  useEffect(() => setHistoryKind(""), [activeMatter?.id]);
-  const { visibleTraces, hasRoutineTraces } = useMemo(() => {
-    if (detailTraces.length === 0) {
-      return { visibleTraces: [] as MatterTraceItem[], hasRoutineTraces: false };
+  // Give each entry one home. Older reviews stay in history, so revisions remain traceable.
+  const evidence = detailTraces.filter(tr => tr.kind === "grounding" && tr !== review);
+  const history = detailTraces.filter(tr => tr.kind !== "grounding" && tr !== review);
+  const checks = activeMatter?.adaptiveBlock?.kind === "checklist" ? activeMatter.adaptiveBlock.items : [];
+  const isDone = (entry: MatterChecklistEntry) =>
+    Boolean(checkedItems[entry.id]) || entry.status === "merged" || entry.status === "done";
+  const panels: MatterPanel[] = [];
+  if (review || evidence.length) panels.push("evidence");
+  if (checks.length) panels.push("checks");
+  panels.push("activity", "sessions", "files", "links", "customize");
+  const currentPanel = panelChoice && panels.includes(panelChoice) ? panelChoice : panels[0];
+  const panelBar = useRef<HTMLDivElement>(null);
+  const selectPanel = (panel: MatterPanel) => {
+    setPanelChoice(panel);
+    const bar = panelBar.current;
+    const scroller = detailScroll.current;
+    if (bar && scroller && bar.getBoundingClientRect().bottom > scroller.getBoundingClientRect().bottom - 220)
+      bar.scrollIntoView({ block: "start" });
+  };
+  const detailTabs = useRovingTabs({ tabs: panels, activeTab: currentPanel, onSelect: selectPanel });
+  const onJumpToSessionTurn = visitSession && ((id: string, turn?: number | null) => {
+    const button = document.activeElement;
+    const row = button?.closest<HTMLElement>("[data-trace-id], [data-linked-session]");
+    const anchor = row?.dataset.traceId
+      ? '[data-trace-id="' + CSS.escape(row.dataset.traceId) + '"] [data-action="jump-session-turn"]'
+      : row?.dataset.linkedSession
+        ? '[data-linked-session="' + CSS.escape(row.dataset.linkedSession) + '"] button'
+        : button?.closest(".mt-review") ? '.mt-review [data-action="jump-session-turn"]' : undefined;
+    visitSession(id, turn, {
+      selectedCode, viewMode, activeTab, selectedCategory, composerText, panelChoice,
+      railCollapsed, mobileDetailOpen, includeArchived, historyKind,
+      briefingFilter, drafts,
+      railTop: railScroll.current?.scrollTop ?? 0,
+      detailTop: detailScroll.current?.scrollTop ?? 0,
+      anchor, anchorTop: button?.getBoundingClientRect().top,
+    });
+  });
+
+  useLayoutEffect(() => {
+    const visit = pendingScroll.current;
+    if (!visit || !snapshot || loading || (visit.viewMode === "matter" && visit.selectedCode && !activeMatter)) return;
+    pendingScroll.current = undefined;
+    if (railScroll.current) railScroll.current.scrollTop = visit.railTop;
+    if (detailScroll.current) detailScroll.current.scrollTop = visit.detailTop;
+    const target = visit.anchor && document.querySelector<HTMLElement>(visit.anchor);
+    if (target) {
+      target.focus({ preventScroll: true });
+      const pane = target.closest<HTMLElement>(".mt-rail-scroll, .mt-detail-scroll");
+      if (pane && visit.anchorTop !== undefined)
+        pane.scrollTop += target.getBoundingClientRect().top - visit.anchorTop;
     }
-    let latestProgressId: string | null = null;
-    for (let i = detailTraces.length - 1; i >= 0; i -= 1) {
-      if (detailTraces[i].kind === "progress") {
-        latestProgressId = detailTraces[i].id;
-        break;
-      }
-    }
-    let keyList = detailTraces.filter(
-      (tr) =>
-        isKeyTimelineTrace(tr, latestProgressId) &&
-        tr.actorSource !== "git" &&
-        tr.actorSource !== "hook" &&
-        !tr.idempotencyKey?.startsWith("claim-session:") &&
-        !(
-          tr.kind === "blocker" &&
-          tr.summary === activeMatter?.latestBlockerSummary &&
-          activeMatter.needsMeReason === "blocker"
-        ),
-    );
-    if (keyList.length === 0) {
-      keyList = [detailTraces[detailTraces.length - 1]];
-    }
-    const collapsible = keyList.length < detailTraces.length;
-    return {
-      visibleTraces: collapsible && keyOnly ? keyList : detailTraces,
-      hasRoutineTraces: collapsible,
-    };
-  }, [detailTraces, keyOnly, activeMatter]);
+  }, [snapshot, loading, activeMatter]);
+
+  const visibleTraces = currentPanel === "evidence" ? evidence
+    : historyKind ? history.filter(tr => tr.kind === historyKind) : history;
 
   const chatHeadlines = useMemo(() => {
     const titles = new Map<string, string>();
@@ -1532,8 +1653,7 @@ export const MattersView = memo(function MattersView({
         localOnly: true,
       });
       applyMutationResult(res);
-      setChat({ source: "", title: "", url: "", date: "" });
-      setExternal(false);
+      updateDraft({ chat: { source: "", title: "", url: "", date: "" }, external: false });
       setNotice({ text: t("matters.notice.saved", undefined, locale) });
     } catch (error) {
       setNotice({ isError: true, text: formatErrorMessage(error, locale) });
@@ -1542,13 +1662,8 @@ export const MattersView = memo(function MattersView({
     }
   };
 
-  const breadcrumbText = useMemo(() => {
-    if (viewMode === "briefing") return t("matters.briefing.title", undefined, locale);
-    if (viewMode === "map") return t("matters.map.title", undefined, locale);
-    if (viewMode === "learning") return locale === "zh-CN" ? "学习计划" : "Learning plan";
-    if (!activeMatter) return "";
-    return [activeMatter.category, activeMatter.projectGroup].filter(Boolean).join(" · ");
-  }, [viewMode, activeMatter, locale]);
+  const breadcrumbText = activeMatter
+    ? [activeMatter.category, activeMatter.projectGroup].filter(Boolean).join(" · ") : "";
 
   const renderRefJumpLink = (rawRef: string | null | undefined, checkMatter?: MatterProfileItem | null) => {
     if (!rawRef) return null;
@@ -1566,7 +1681,7 @@ export const MattersView = memo(function MattersView({
           data-action="jump-session-turn"
           onClick={() => onJumpToSessionTurn(act.sessionId, act.turnIndex)}
         >
-          <CornerUpLeft size={12} aria-hidden="true" />
+          <ExternalLink size={13} aria-hidden="true" />
           <span>
             {act.turnIndex
               ? t(
@@ -1592,14 +1707,13 @@ export const MattersView = memo(function MattersView({
     return null;
   };
 
-  const renderChecklistEntry = (entry: MatterChecklistEntry, compact = false) => {
-    const isChecked = Boolean(checkedItems[entry.id]) || entry.status === "merged" || entry.status === "done";
+  const renderChecklistEntry = (entry: MatterChecklistEntry) => {
+    const isChecked = isDone(entry);
     const labelText = pickPair(entry.label, locale);
     const subText = pickPair(entry.sub, locale);
     const pKey = `chk:${entry.id}`;
     const isPreviewOpen = pKey in openPreviews;
     const badgeStatus: "merged" | "unmerged" | "cleaned" | "missing" | null =
-      !compact &&
       (entry.status === "merged" ||
         entry.status === "unmerged" ||
         entry.status === "cleaned" ||
@@ -1622,7 +1736,7 @@ export const MattersView = memo(function MattersView({
           </button>
           <div className="mt-ui-check-text">
             <span className="mt-ui-check-label">{labelText}</span>
-            {!compact && subText && subText !== labelText && (
+            {subText && subText !== labelText && (
               <span className="mt-ui-check-sub">{subText}</span>
             )}
           </div>
@@ -1632,7 +1746,7 @@ export const MattersView = memo(function MattersView({
                 {t(`matters.source.${badgeStatus}`, undefined, locale)}
               </span>
             )}
-            {!compact && entry.path && (
+            {entry.path && (
               <button
                 type="button"
                 className="mt-btn mt-btn-quiet"
@@ -1644,7 +1758,7 @@ export const MattersView = memo(function MattersView({
                   : t("matters.drawer.sourcePreview", undefined, locale)}
               </button>
             )}
-            {!compact && renderRefJumpLink(entry.rawRef)}
+            {renderRefJumpLink(entry.rawRef)}
           </div>
         </div>
         {isPreviewOpen && <pre className="mt-source-preview">{openPreviews[pKey]}</pre>}
@@ -1702,45 +1816,22 @@ export const MattersView = memo(function MattersView({
     }
 
     if (block.kind === "checklist") {
-      const doneCnt = block.items.filter(
-        (it) => Boolean(checkedItems[it.id]) || it.status === "merged" || it.status === "done",
-      ).length;
+      if (m.statusGate === "resolved" || !block.items.length) return null;
+      const next = block.items.find(item => !isDone(item));
+      const nextLabel = next ? pickPair(next.label, locale, fallbackAction) : "";
       return (
         <section className="mt-ui-block" data-slot="matter-next-step" data-adaptive-kind="checklist">
-          <div className="mt-section-head">
-            <span className="mt-ui-eyebrow">{t("matters.adaptive.checklistLabel", undefined, locale)}</span>
-            <span className="mt-ui-progress">
-              {t("matters.adaptive.checklistProgress", { done: doneCnt, total: block.items.length }, locale)}
-            </span>
-          </div>
-          {blockerNote && <p className="mt-ui-context">{blockerNote}</p>}
-          <div className="mt-ui-checklist">
-            {block.items.map((entry) => renderChecklistEntry(entry, false))}
-          </div>
-          {m.statusGate !== "resolved" && (
-            <div className="chat-tools">
-              <button
-                type="button"
-                className="mt-btn mt-btn-primary"
-                data-action="quick-complete-matter"
-                disabled={busy}
-                onClick={() => void handleQuickResolve(m.code, "achieved")}
-              >
-                {t("matters.outcome.achieved", undefined, locale)}
-              </button>
-              {latestSessionTarget && onJumpToSessionTurn && (
-                <button
-                  type="button"
-                  className="mt-step-jump"
-                  onClick={() =>
-                    onJumpToSessionTurn(latestSessionTarget.sessionId, latestSessionTarget.turnIndex)
-                  }
-                >
-                  <span>{t("matters.drawer.openEvidence", undefined, locale)}</span>
-                  <ExternalLink size={13} aria-hidden="true" />
-                </button>
-              )}
+          {nextLabel && (
+            <div className="mt-next-line">
+              <span className="mt-ui-eyebrow">{t("matters.drawer.fieldNextAction", undefined, locale)}</span>
+              <p className="mt-ui-headline">{nextLabel}</p>
             </div>
+          )}
+          {blockerNote && <p className="mt-ui-context">{blockerNote}</p>}
+          {!next && (
+            <p className="mt-ui-headline">
+              {locale === "zh-CN" ? "清单已全部核对" : "All items checked"}
+            </p>
           )}
         </section>
       );
@@ -1781,18 +1872,6 @@ export const MattersView = memo(function MattersView({
                   onClick={() => void handleQuickResolve(m.code, "achieved")}
                 >
                   {t("matters.outcome.achieved", undefined, locale)}
-                </button>
-              )}
-              {latestSessionTarget && onJumpToSessionTurn && (
-                <button
-                  type="button"
-                  className="mt-step-jump"
-                  onClick={() =>
-                    onJumpToSessionTurn(latestSessionTarget.sessionId, latestSessionTarget.turnIndex)
-                  }
-                >
-                  <span>{t("matters.drawer.openEvidence", undefined, locale)}</span>
-                  <ExternalLink size={13} aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -1848,18 +1927,6 @@ export const MattersView = memo(function MattersView({
             >
               {t("matters.outcome.achieved", undefined, locale)}
             </button>
-            {latestSessionTarget && onJumpToSessionTurn && (
-              <button
-                type="button"
-                className="mt-step-jump"
-                onClick={() =>
-                  onJumpToSessionTurn(latestSessionTarget.sessionId, latestSessionTarget.turnIndex)
-                }
-              >
-                <span>{t("matters.drawer.openEvidence", undefined, locale)}</span>
-                <ExternalLink size={13} aria-hidden="true" />
-              </button>
-            )}
           </div>
         )}
       </section>
@@ -1873,34 +1940,32 @@ export const MattersView = memo(function MattersView({
       focus: zh ? "优先处理" : "Priorities", review: zh ? "复习" : "Review",
       decision: zh ? "待确认" : "Decide", handoff: zh ? "可继续" : "Resume",
     };
-    const current = briefingFilter !== "all" && briefingGroups[briefingFilter].length ? briefingFilter : "all";
+    const current = briefingFilter === "all" || briefingGroups[briefingFilter].length
+      ? briefingFilter : categories.find(key => briefingGroups[key].length) ?? "all";
     const total = categories.reduce((sum, key) => sum + briefingGroups[key].length, 0);
-    const visible = (key: typeof categories[number], limit: number) => current === key
-      ? briefingGroups[key] : current === "all" ? briefingGroups[key].slice(0,limit) : [];
-    const reviewDueItems = visible("review", 4);
-    const focusItems = visible("focus", 4);
-    const decisionItems = visible("decision", 4);
-    const handoffItems = visible("handoff", 3);
-    const more = (key: typeof categories[number], count: number) => {
-      const remaining = briefingGroups[key].length - count;
-      return remaining > 0 && <button type="button" className="mt-step-jump mt-briefing-more"
-        onClick={() => setBriefingFilter(key)}>{zh ? "再看 "+remaining+" 件" : "Show "+remaining+" more"}</button>;
-    };
+    const visible = (key: typeof categories[number]) =>
+      current === key || current === "all" ? briefingGroups[key] : [];
+    const reviewDueItems = visible("review");
+    const focusItems = visible("focus");
+    const decisionItems = visible("decision");
+    const handoffItems = visible("handoff");
 
     return (
-      <div className="mt-detail-canvas" data-slot="matters-briefing">
+      <div className="mt-detail-canvas" data-slot="matters-briefing" data-filter={current}>
         <header className="mt-hero">
           <h1 className="mt-hero-title">{t("matters.briefing.title", undefined, locale)}</h1>
           {total ? <div className="mt-briefing-filters" role="group" aria-label={zh ? "按下一步筛选" : "Filter by next step"}>
-            <button type="button" aria-pressed={current === "all"} onClick={() => setBriefingFilter("all")}>
-              {zh ? "全部" : "All"} <span>{total}</span>
-            </button>
             {categories.map(key => briefingGroups[key].length > 0 && (
               <button key={key} type="button" aria-pressed={current === key} onClick={() => setBriefingFilter(key)}>
                 {labels[key]} <span>{briefingGroups[key].length}</span>
               </button>
             ))}
-          </div> : <p className="mt-lead-prose">{t("matters.briefing.leadMinimal", undefined, locale)}</p>}
+            <button type="button" aria-pressed={current === "all"} onClick={() => setBriefingFilter("all")}>
+              {zh ? "全部" : "All"} <span>{total}</span>
+            </button>
+          </div> : <p className="mt-lead-prose">{needle || selectedCategory !== ALL_CATEGORIES
+            ? (zh ? "当前筛选下没有需处理的事项。" : "Nothing needs attention with these filters.")
+            : t("matters.briefing.leadMinimal", undefined, locale)}</p>}
         </header>
 
         {focusItems.length > 0 && (
@@ -1913,36 +1978,29 @@ export const MattersView = memo(function MattersView({
                 const crumb = [m.category, m.projectGroup].filter(Boolean).join(" · ");
                 return (
                   <article key={m.id} className="mt-briefing-card" data-briefing-code={m.code}>
-                    <div className="mt-section-head">
+                    <div className="mt-briefing-kicker">
                       {crumb && <span className="mt-ui-eyebrow">{crumb}</span>}
-                      <button
-                        type="button"
-                        className="mt-step-jump"
-                        onClick={() => void openDetail(m.code, { fromUserClick: true })}
-                      >
-                        <span>{t("matters.action.openMatter", undefined, locale)}</span>
-                        <ArrowRight size={12} aria-hidden="true" />
-                      </button>
+                      {block?.kind === "checklist" && block.items.length > 0 && (
+                        <span className="mt-ui-progress">
+                          {t("matters.adaptive.checklistProgress", {
+                            done: block.items.filter(isDone).length, total: block.items.length,
+                          }, locale)}
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
                       className="mt-briefing-title-btn"
                       onClick={() => void openDetail(m.code, { fromUserClick: true })}
                     >
-                      {m.displayTitle}
+                      {m.displayTitle}<ArrowRight size={15} aria-hidden="true" />
                     </button>
-                    {m.currentBrief && <p className="mt-ui-context">{m.currentBrief}</p>}
-                    {block?.kind === "checklist" ? (
-                      <div className="mt-ui-checklist">
-                        {block.items.slice(0, 3).map((entry) => renderChecklistEntry(entry, true))}
-                      </div>
-                    ) : (
-                      m.nextAction && <p className="mt-ui-headline">{m.nextAction}</p>
-                    )}
+                    {m.nextAction && <p className="mt-ui-headline">{m.nextAction}</p>}
+                    {m.currentBrief && !m.nextAction && <p className="mt-ui-context">{m.currentBrief}</p>}
                     <div className="chat-tools">
                       <button
                         type="button"
-                        className="mt-btn mt-btn-primary"
+                        className="mt-btn"
                         disabled={busy}
                         onClick={() => void handleQuickResolve(m.code, "achieved")}
                       >
@@ -1963,7 +2021,6 @@ export const MattersView = memo(function MattersView({
                 );
               })}
             </div>
-            {more("focus", focusItems.length)}
           </section>
         )}
 
@@ -2018,18 +2075,10 @@ export const MattersView = memo(function MattersView({
                     >
                       {t("matters.review.miss", undefined, locale)}
                     </button>
-                    <button
-                      type="button"
-                      className="mt-btn mt-btn-quiet"
-                      onClick={() => void openDetail(m.code, { fromUserClick: true })}
-                    >
-                      {t("matters.action.openMatter", undefined, locale)}
-                    </button>
                   </div>
                 </div>
               ))}
             </div>
-            {more("review", reviewDueItems.length)}
           </section>
         )}
 
@@ -2084,7 +2133,6 @@ export const MattersView = memo(function MattersView({
                 </div>
               ))}
             </div>
-            {more("decision", decisionItems.length)}
           </section>
         )}
 
@@ -2103,24 +2151,14 @@ export const MattersView = memo(function MattersView({
                         className="mt-briefing-title-btn"
                         onClick={() => void openDetail(m.code, { fromUserClick: true })}
                       >
-                        {m.displayTitle}
+                        {m.displayTitle}<ArrowRight size={14} aria-hidden="true" />
                       </button>
                       {m.nextAction && <p className="mt-flat-sub">{m.nextAction}</p>}
-                    </div>
-                    <div className="mt-flat-right">
-                      <button
-                        type="button"
-                        className="mt-btn"
-                        onClick={() => void openDetail(m.code, { fromUserClick: true })}
-                      >
-                        {t("matters.action.openMatter", undefined, locale)}
-                      </button>
                     </div>
                   </div>
                 </div>
               ))}
             </div>
-            {more("handoff", handoffItems.length)}
           </section>
         )}
       </div>
@@ -2131,6 +2169,7 @@ export const MattersView = memo(function MattersView({
     <section
       className={`mt-shell${railCollapsed ? " is-rail-collapsed" : ""}`}
       data-slot="matters-view"
+      data-mode={viewMode}
       data-mobile-detail={mobileDetailOpen ? "true" : "false"}
       aria-label={t("matters.aria", undefined, locale)}
     >
@@ -2226,38 +2265,7 @@ export const MattersView = memo(function MattersView({
             </div>
           )}
 
-          <div className="mt-rail-sublinks">
-            <button type="button" className="replay-link" data-action="open-learning"
-              aria-pressed={viewMode==="learning"} onClick={()=>{
-                setPracticeCode(null);
-                setViewMode("learning");
-                setMobileDetailOpen(true);
-              }}>
-              <BookOpen size={15} aria-hidden="true"/>
-              {locale === "zh-CN" ? "学习计划" : "Learning plan"}
-            </button>
-            <a
-              className="replay-link"
-              data-action="open-intake"
-              href={`/matters?view=intake${mockState ? `&mockState=${encodeURIComponent(mockState)}` : ""}&lang=${locale}`}
-              onClick={(e) => {
-                if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-                if (onOpenIntake) {
-                  e.preventDefault();
-                  onOpenIntake();
-                }
-              }}
-            >
-              <Scale size={15} aria-hidden="true" />
-              <span>{t("intake.nav.openIntake", undefined, locale)}</span>
-            </a>
-            {!mockState && (
-              <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
-                <History size={15} aria-hidden="true" />
-                <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
-              </a>
-            )}
-          </div>
+
           {showNewStepInput && (
             <div className="mt-create-extra" data-slot="matters-create-extra">
               <div className="mt-create-toggle-row">
@@ -2357,94 +2365,15 @@ export const MattersView = memo(function MattersView({
 
           {hasAnyRecords && (
             <div className="mt-rail-filters">
-              <div className="mt-pills" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  data-matters-tab="briefing"
-                  aria-selected={viewMode === "briefing"}
-                  className={`mt-pill${viewMode === "briefing" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewMode("briefing");
-                    setActiveTab("active");
-                    setMobileDetailOpen(true);
-                    if (initialMatterCode) onClearInitialMatter?.();
-                  }}
-                >
-                  <span>{t("matters.filter.briefing", undefined, locale)}</span>
-                  {(summary.reviewDueCount ?? 0) > 0 && (
-                    <span className="mt-pill-num">{summary.reviewDueCount}</span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  data-matters-tab="map"
-                  aria-selected={viewMode === "map"}
-                  className={`mt-pill${viewMode === "map" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setViewMode("map");
-                    setMobileDetailOpen(true);
-                    if (initialMatterCode) onClearInitialMatter?.();
-                  }}
-                >
-                  <span>{t("matters.filter.map", undefined, locale)}</span>
-                </button>
-
-                <button
-                  type="button"
-                  role="tab"
-                  data-matters-tab="active"
-                  aria-selected={viewMode === "matter" && activeTab === "active"}
-                  className={`mt-pill${viewMode === "matter" && activeTab === "active" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setActiveTab("active");
-                    const first =
-                      needsMeList[0] ?? pinnedList[0] ?? activeList[0] ?? waitingList[0] ?? proposedList[0];
-                    if (first) {
-                      if (initialMatterCode) onClearInitialMatter?.();
-                      void openDetail(first.code);
-                    }
-                  }}
-                >
-                  <span>{t("matters.filter.active", undefined, locale)}</span>
-                </button>
-
-                {summary.unassignedTraceCount > 0 && (
-                  <button
-                    type="button"
-                    role="tab"
-                    data-matters-tab="unassigned"
-                    aria-selected={activeTab === "unassigned"}
-                    className={`mt-pill${activeTab === "unassigned" ? " is-active" : ""}`}
-                    onClick={() => {
-                      setActiveTab("unassigned");
-                      setViewMode("matter");
-                    }}
-                  >
-                    <span>{t("matters.filter.unassigned", undefined, locale)}</span>
-                    <span className="mt-pill-num">{summary.unassignedTraceCount}</span>
+              <div className="mt-pills" role="tablist" aria-label={t("matters.aria", undefined, locale)}>
+                {railModes.map((mode) => (
+                  <button type="button" key={mode} {...rail.getTabProps(mode)}
+                    data-matters-tab={mode} className={`mt-pill${railMode === mode ? " is-active" : ""}`}
+                    onClick={() => selectRailMode(mode)}>
+                    <span>{t(`matters.filter.${mode}`, undefined, locale)}</span>
+                    {mode === "unassigned" && <span className="mt-pill-num">{summary.unassignedTraceCount}</span>}
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  role="tab"
-                  data-matters-tab="resolved"
-                  aria-selected={activeTab === "resolved"}
-                  className={`mt-pill${activeTab === "resolved" ? " is-active" : ""}`}
-                  onClick={() => {
-                    setActiveTab("resolved");
-                    setViewMode("matter");
-                    if (resolvedList[0] && resolvedList[0].code !== selectedCode) {
-                      if (initialMatterCode) onClearInitialMatter?.();
-                      void openDetail(resolvedList[0].code);
-                    }
-                  }}
-                >
-                  <span>{t("matters.filter.resolved", undefined, locale)}</span>
-                </button>
+                ))}
               </div>
 
               {categoryChips.length > 0 && activeTab !== "unassigned" && (
@@ -2459,7 +2388,7 @@ export const MattersView = memo(function MattersView({
                         className={`mt-cat-chip${selectedCategory === chip.key ? " is-active" : ""}`}
                         onClick={() => {
                           setSelectedCategory(chip.key);
-                          if (chip.key !== ALL_CATEGORIES) {
+                          if (viewMode !== "map" && chip.key !== ALL_CATEGORIES) {
                             const nextFirst = matches.find(
                               (m) => sectionFor(m) === activeTab && categoryKey(m) === chip.key,
                             );
@@ -2539,7 +2468,7 @@ export const MattersView = memo(function MattersView({
           </div>
         )}
 
-        <div className="mt-rail-scroll">
+        <div ref={railScroll} className="mt-rail-scroll">
           {loading && !snapshot ? (
             <div className="mt-calm-empty">
               <p className="mt-calm-hint">{t("common.status.loading", undefined, locale)}</p>
@@ -2605,7 +2534,7 @@ export const MattersView = memo(function MattersView({
                     pinnedList.length === 0 &&
                     activeList.length === 0 &&
                     waitingList.length === 0 &&
-                    proposedList.length === 0 && (
+                    proposedList.length === 0 && !(viewMode === "map" && includeArchived && resolvedList.length) && (
                       <div className="mt-calm-empty">
                         <p className="mt-calm-hint">{t("matters.empty.filtered", undefined, locale)}</p>
                       </div>
@@ -2666,19 +2595,57 @@ export const MattersView = memo(function MattersView({
                   </div>
                 ))}
 
-              {activeTab === "resolved" &&
+              {(activeTab === "resolved" || (viewMode === "map" && includeArchived && resolvedList.length > 0)) &&
                 (resolvedList.length === 0 ? (
                   <div className="mt-calm-empty">
                     <p className="mt-calm-hint">{t("matters.empty.filtered", undefined, locale)}</p>
                   </div>
                 ) : (
                   <div className="mt-group" data-slot="matters-resolved">
+                    {viewMode === "map" && <span className="mt-group-label">{t("matters.filter.resolved", undefined, locale)}</span>}
                     {resolvedList.map(renderDotRow)}
                   </div>
                 ))}
             </>
           )}
         </div>
+          <nav className="mt-rail-sublinks" aria-label={locale === "zh-CN" ? "事项工具" : "Matter tools"}>
+            {hasAnyRecords && <button type="button" className="replay-link" data-matters-tab="map"
+              aria-pressed={viewMode === "map"} onClick={openMap}>
+              <GitBranch size={15} aria-hidden="true" />
+              {t("matters.filter.map", undefined, locale)}
+            </button>}
+            <button type="button" className="replay-link" data-action="open-learning"
+              aria-pressed={viewMode==="learning"} onClick={()=>{
+                setPracticeCode(null);
+                setViewMode("learning");
+                setMobileDetailOpen(true);
+              }}>
+              <BookOpen size={15} aria-hidden="true"/>
+              {locale === "zh-CN" ? "学习计划" : "Learning plan"}
+            </button>
+            <a
+              className="replay-link"
+              data-action="open-intake"
+              href={`/matters?view=intake${mockState ? `&mockState=${encodeURIComponent(mockState)}` : ""}&lang=${locale}`}
+              onClick={(e) => {
+                if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                if (onOpenIntake) {
+                  e.preventDefault();
+                  onOpenIntake();
+                }
+              }}
+            >
+              <Scale size={15} aria-hidden="true" />
+              <span>{t("intake.nav.openIntake", undefined, locale)}</span>
+            </a>
+            {!mockState && (
+              <a className="replay-link" href={`/matters?replay=1&lang=${locale}`}>
+                <History size={15} aria-hidden="true" />
+                <span>{locale === "zh-CN" ? "自动回放" : "Session replay"}</span>
+              </a>
+            )}
+          </nav>
       </aside>
 
       {/* Right Intelligent UI Workspace */}
@@ -2712,24 +2679,11 @@ export const MattersView = memo(function MattersView({
                 <BookOpen size={14}/>{locale === "zh-CN" ? "练习" : "Practice"}
               </button>
             )}
-            {(viewMode === "matter" || viewMode === "learning") && (
-              <button
-                type="button"
-                className="mt-btn mt-btn-quiet"
-                onClick={() => {
-                  setViewMode("briefing");
-                  setActiveTab("active");
-                  if (initialMatterCode) onClearInitialMatter?.();
-                }}
-              >
-                {t("matters.filter.briefing", undefined, locale)}
-              </button>
-            )}
-
             {viewMode === "matter" &&
               activeMatter &&
               activeMatter.statusGate === "active" &&
-              activeMatter.wakeCondition && (
+              activeMatter.wakeCondition &&
+              !(activeMatter.adaptiveBlock?.kind === "handoff" && activeMatter.adaptiveBlock.isWaiting) && (
                 <button
                   type="button"
                   className="mt-btn mt-btn-quiet"
@@ -2814,15 +2768,11 @@ export const MattersView = memo(function MattersView({
           </div>
         )}
 
-        <div className="mt-detail-scroll" key={viewMode === "matter" ? selectedCode || "none" : viewMode}>
+        <div ref={detailScroll} className="mt-detail-scroll" key={viewMode === "matter" ? selectedCode || "none" : viewMode}>
           {viewMode === "learning" ? (
             <MatterLearning key={practiceCode ?? "list"} initialCode={practiceCode} matters={allMatters}
               playbooks={playbooks} readOnly={Boolean(mockState)} onUpdate={applyMutationResult}
-              onMap={()=>{
-                setViewMode("map");
-                setMobileDetailOpen(true);
-                if (initialMatterCode) onClearInitialMatter?.();
-              }}
+              onMap={openMap}
               onOpen={code=>{
                 setSelectedCategory(ALL_CATEGORIES);
                 if (!creatingNew) setComposerText("");
@@ -2856,7 +2806,9 @@ export const MattersView = memo(function MattersView({
               </div>
             ) : LazyMatterRelationsMap ? (
               <LazyMatterRelationsMap
-                matters={mapMatters}
+                matters={filteredMatters}
+                includeResolved={includeArchived}
+                setIncludeResolved={setIncludeArchived}
                 onSelectMatter={(code: string) => void openDetail(code, { fromUserClick: true })}
               />
             ) : mapChunkError ? (
@@ -2895,25 +2847,26 @@ export const MattersView = memo(function MattersView({
               <div className="mt-detail-canvas">
                 <header className="mt-hero">
                   <h1 className="mt-hero-title">{activeMatter.displayTitle}</h1>
-                  <div className="mt-hero-meta-row">
-                    <span className={`mt-hero-status${heroStatus.isAttention ? " is-attention" : ""}`}>
-                      {heroStatus.label}
-                    </span>
-                    {activeMatter.visibility === "local_only" && (
-                      <span className="mt-live-badge">
-                        {t("matters.badge.localOnly", undefined, locale)}
-                      </span>
-                    )}
-                  </div>
-
-                  {activeMatter.currentBrief && (
-                    <p className="mt-lead-prose">{activeMatter.currentBrief}</p>
-                  )}
                   <MatterBrief
                     key={activeMatter.id}
+                    status={<>
+                      <span className={`mt-hero-status${heroStatus.isAttention ? " is-attention" : ""}`}>
+                      {heroStatus.label}
+                    </span>
+                      {activeMatter.visibility === "local_only" && (
+                        <span className="mt-live-badge">
+                          {t("matters.badge.localOnly", undefined, locale)}
+                        </span>
+                      )}
+                      {activeMatter.reviewDueDate && (
+                        <span className={activeMatter.isReviewDue ? "mt-hero-status is-attention" : "mt-hero-status"}>
+                          {t(activeMatter.isReviewDue ? "matters.review.dueToday" : "matters.review.scheduled",
+                            { date: activeMatter.reviewDueDate, n: activeMatter.reviewIntervalDays || 1 }, locale)}
+                        </span>
+                      )}
+                    </>}
                     matter={activeMatter}
                     review={review}
-                    source={review && renderRefJumpLink(review.rawRef)}
                     date={review ? formatEpochDotTime(review.occurredAt ?? review.createdAt, locale) : ""}
                     playbooks={playbooks}
                     playbooksDir={playbooksDir}
@@ -2923,63 +2876,11 @@ export const MattersView = memo(function MattersView({
                     onSaveCustomPlaybook={handleSaveCustomPlaybook}
                     onDeleteCustomPlaybook={handleDeleteCustomPlaybook}
                   />
-                  {activeMatter.doneWhen && (
-                    <p className="mt-done-line">
-                      <strong>{t("matters.drawer.doneWhenPrefix", undefined, locale)}</strong>
-                      {" · "}
-                      {activeMatter.doneWhen}
-                    </p>
-                  )}
-                  {((activeMatter.links && activeMatter.links.length > 0) || activeMatter.reviewDueDate) && (
-                    <div className="mt-hero-links-strip" data-slot="matter-hero-links">
-                      {(activeMatter.links || []).slice(0, 4).map((lnk) => (
-                        <button
-                          key={`${lnk.relation}:${lnk.direction}:${lnk.targetCode}`}
-                          type="button"
-                          className="mt-link-chip"
-                          onClick={() => void openDetail(lnk.targetCode, { fromUserClick: true })}
-                        >
-                          <Link2 size={11} aria-hidden="true" />
-                          <span className="mt-link-chip-kind">
-                            {lnk.relation === "prereq"
-                              ? lnk.direction === "outgoing"
-                                ? t("matters.links.group.prereqOut", undefined, locale)
-                                : t("matters.links.group.prereqIn", undefined, locale)
-                              : lnk.relation === "supports"
-                                ? lnk.direction === "outgoing"
-                                  ? t("matters.links.group.supportsOut", undefined, locale)
-                                  : t("matters.links.group.supportsIn", undefined, locale)
-                                : t("matters.links.group.related", undefined, locale)}
-                          </span>
-                          <span className="mt-link-chip-title">{lnk.targetTitle}</span>
-                        </button>
-                      ))}
-                      {activeMatter.reviewDueDate && (
-                        <button
-                          type="button"
-                          className={`mt-link-chip${activeMatter.isReviewDue ? " is-due" : ""}`}
-                          onClick={() => setInlineDrawer("links")}
-                        >
-                          <RotateCcw size={11} aria-hidden="true" />
-                          <span>
-                            {activeMatter.isReviewDue
-                              ? t(
-                                  "matters.review.dueToday",
-                                  { n: activeMatter.reviewIntervalDays || 1 },
-                                  locale,
-                                )
-                              : t(
-                                  "matters.review.scheduled",
-                                  {
-                                    date: activeMatter.reviewDueDate,
-                                    n: activeMatter.reviewIntervalDays || 1,
-                                  },
-                                  locale,
-                                )}
-                          </span>
-                        </button>
-                      )}
-                    </div>
+                  {activeMatter.currentBrief && activeMatter.currentBrief !== review?.summary &&
+                    activeMatter.currentBrief !== activeMatter.nextAction &&
+                    !(activeMatter.adaptiveBlock?.kind === "handoff" &&
+                      pickPair(activeMatter.adaptiveBlock.context, locale) === activeMatter.currentBrief) && (
+                      <p className="mt-lead-prose">{activeMatter.currentBrief}</p>
                   )}
                 </header>
 
@@ -2998,105 +2899,60 @@ export const MattersView = memo(function MattersView({
 
                 {review && activeMatter.adaptiveBlock?.kind === "takeaways" ? (
                   activeMatter.nextAction && (
-                    <p className="mt-lead-prose">
-                      <strong>{t("matters.drawer.fieldNextAction", undefined, locale)}</strong>
-                      {" · "}{activeMatter.nextAction}
-                    </p>
+                    <section className="mt-ui-block mt-next-line" data-slot="matter-next-step">
+                      <span className="mt-ui-eyebrow">{t("matters.drawer.fieldNextAction", undefined, locale)}</span>
+                      <p className="mt-ui-headline">{activeMatter.nextAction}</p>
+                      {activeMatter.needsMeReason === "blocker" && activeMatter.latestBlockerSummary && (
+                        <p className="mt-ui-context">{activeMatter.latestBlockerSummary}</p>
+                      )}
+                    </section>
                   )
                 ) : renderAdaptiveBlock(activeMatter, activeMatter.adaptiveBlock)}
 
-                {LazyMatterGoalPanel ? (
-                  <LazyMatterGoalPanel
-                    key={activeMatter.code}
-                    matter={activeMatter}
-                    mockState={mockState}
-                    onJumpToSessionTurn={onJumpToSessionTurn}
-                  />
-                ) : goalChunkError ? (
-                  <div className="state-panel" role="alert">
-                    <p>
-                      {locale === "zh-CN"
-                        ? "目标面板加载失败，请重试。"
-                        : "Could not load the goal panel. Please retry."}
-                    </p>
-                    <button type="button" className="mt-btn" onClick={retryGoalChunk}>
-                      {t("common.action.retry", undefined, locale)}
-                    </button>
+                {activeMatter.doneWhen && activeMatter.doneWhen !== activeMatter.nextAction && (
+                  <p className="mt-done-line">
+                    <strong>{t("matters.drawer.doneWhenPrefix", undefined, locale)}</strong>
+                    {" · "}{activeMatter.doneWhen}
+                  </p>
+                )}
+
+                <div className="mt-dot-tabs" ref={panelBar}>
+                  <div className="mt-tab-strip" role="tablist" aria-label={activeMatter.displayTitle}>
+                  {panels.map(panel => {
+                    const count = panel === "evidence" ? (review ? 0 : evidence.length)
+                      : panel === "checks" ? checks.filter(isDone).length + "/" + checks.length
+                      : panel === "files" ? activeMatter.sources.length
+                      : panel === "sessions" ? activeMatter.linkedSessions.length
+                      : panel === "links" ? activeMatter.links?.length || (activeMatter.isReviewDue ? "!" : 0)
+                      : 0;
+                    return (
+                      <button type="button" key={panel} {...detailTabs.getTabProps(panel)}
+                        data-detail-tab={panel} className={`mt-dot-tab${currentPanel === panel ? " is-active" : ""}`}
+                        onClick={() => selectPanel(panel)}>
+                        <span>{panel === "evidence" && review
+                          ? (locale === "zh-CN" ? "结论" : "Findings")
+                          : t(`matters.tab.${panel}`, undefined, locale)}</span>
+                        {!!count && <span className="mt-dot-tab-num">{count}</span>}
+                      </button>
+                    );
+                  })}
                   </div>
-                ) : null}
-
-                <div className="mt-dot-tabs" role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    data-detail-tab="files"
-                    aria-selected={inlineDrawer === "files"}
-                    className={`mt-dot-tab${inlineDrawer === "files" ? " is-active" : ""}`}
-                    onClick={() => setInlineDrawer((prev) => (prev === "files" ? null : "files"))}
-                  >
-                    <span>{t("matters.tab.files", undefined, locale)}</span>
-                    {activeMatter.sources.length > 0 && (
-                      <span className="mt-dot-tab-num">{activeMatter.sources.length}</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    data-detail-tab="sessions"
-                    aria-selected={inlineDrawer === "sessions"}
-                    className={`mt-dot-tab${inlineDrawer === "sessions" ? " is-active" : ""}`}
-                    onClick={() => setInlineDrawer((prev) => (prev === "sessions" ? null : "sessions"))}
-                  >
-                    <span>{t("matters.tab.sessions", undefined, locale)}</span>
-                    {activeMatter.linkedSessions.length > 0 && (
-                      <span className="mt-dot-tab-num">{activeMatter.linkedSessions.length}</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    data-detail-tab="links"
-                    aria-selected={inlineDrawer === "links"}
-                    className={`mt-dot-tab${inlineDrawer === "links" ? " is-active" : ""}`}
-                    onClick={() => setInlineDrawer((prev) => (prev === "links" ? null : "links"))}
-                  >
-                    <span>{t("matters.tab.links", undefined, locale)}</span>
-                    {((activeMatter.links?.length ?? 0) > 0 || activeMatter.isReviewDue) && (
-                      <span className="mt-dot-tab-num">
-                        {activeMatter.links?.length || "!"}
-                      </span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    role="tab"
-                    data-detail-tab="customize"
-                    aria-selected={inlineDrawer === "customize"}
-                    className={`mt-dot-tab${inlineDrawer === "customize" ? " is-active" : ""}`}
-                    onClick={() => setInlineDrawer((prev) => (prev === "customize" ? null : "customize"))}
-                  >
-                    <span>{t("matters.tab.customize", undefined, locale)}</span>
-                  </button>
-
-                  {inlineDrawer !== null && (
-                    <button
-                      type="button"
-                      role="tab"
-                      data-detail-tab="activity"
-                      aria-selected={false}
-                      className="mt-dot-tab"
-                      onClick={() => setInlineDrawer(null)}
-                    >
-                      <span>{t("matters.tab.activity", undefined, locale)}</span>
-                    </button>
-                  )}
                 </div>
-
-                {/* Inline Drawer: Files & Local Branch Scan */}
-                {inlineDrawer === "files" && (
+                <div {...detailTabs.getPanelProps(currentPanel)} className="mt-tab-content">
+                {currentPanel === "checks" && (
+                  <div className="mt-ui-checklist" data-slot="matter-checklist">
+                    {checks.map(renderChecklistEntry)}
+                    {activeMatter.statusGate !== "resolved" && (
+                      <button type="button" className="mt-btn mt-btn-primary"
+                        data-action="quick-complete-matter" disabled={busy}
+                        onClick={() => void handleQuickResolve(activeMatter.code, "achieved")}>
+                        {t("matters.outcome.achieved", undefined, locale)}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {/* Files and local branch scan */}
+                {currentPanel === "files" && (
                   <section className="mt-inline-drawer" data-slot="matter-sources-section">
                     <div className="mt-section-head">
                       <h2 className="mt-section-heading">
@@ -3324,8 +3180,8 @@ export const MattersView = memo(function MattersView({
                   </section>
                 )}
 
-                {/* Inline Drawer: Linked Conversations & External Web Chats */}
-                {inlineDrawer === "sessions" && (
+                {/* Linked Conversations & External Web Chats */}
+                {currentPanel === "sessions" && (
                   <section className="mt-inline-drawer" data-slot="matter-linked-sessions-section">
                     <div className="mt-section-head">
                       <h2 className="mt-section-heading">
@@ -3336,7 +3192,7 @@ export const MattersView = memo(function MattersView({
                         className="mt-btn"
                         aria-expanded={external}
                         data-action="add-external-chat"
-                        onClick={() => setExternal(!external)}
+                        onClick={() => updateDraft({ external: !external })}
                       >
                         {t(
                           external ? "matters.drawer.hideExternalBtn" : "matters.drawer.addExternalBtn",
@@ -3366,7 +3222,7 @@ export const MattersView = memo(function MattersView({
                                 type={key === "url" || key === "date" ? key : "text"}
                                 required={key === "title"}
                                 value={chat[key]}
-                                onChange={(e) => setChat({ ...chat, [key]: e.target.value })}
+                                onChange={(e) => updateDraft({ chat: { ...chat, [key]: e.target.value } })}
                               />
                             </label>
                           );
@@ -3474,15 +3330,15 @@ export const MattersView = memo(function MattersView({
                   </section>
                 )}
 
-                {/* Inline Drawer: Links & Spaced Recall */}
-                {inlineDrawer === "links" && (
+                {/* Links & Spaced Recall */}
+                {currentPanel === "links" && (
                   <section className="mt-inline-drawer" data-slot="matter-links-section">
                     <div className="mt-section-head">
                       <h2 className="mt-section-heading">{t("matters.links.title", undefined, locale)}</h2>
                       <button
                         type="button"
                         className="mt-btn mt-btn-quiet"
-                        onClick={() => setViewMode("map")}
+                        onClick={openMap}
                       >
                         {t("matters.filter.map", undefined, locale)}
                       </button>
@@ -3662,7 +3518,7 @@ export const MattersView = memo(function MattersView({
                           type="text"
                           className="mt-field-input"
                           value={reviewNote}
-                          onChange={(e) => setReviewNote(e.target.value)}
+                          onChange={(e) => updateDraft({ reviewNote: e.target.value })}
                           placeholder={t("matters.review.notePlaceholder", undefined, locale)}
                           aria-label={t("matters.review.notePlaceholder", undefined, locale)}
                         />
@@ -3714,8 +3570,8 @@ export const MattersView = memo(function MattersView({
                   </section>
                 )}
 
-                {/* Inline Drawer: Edit Fields */}
-                {inlineDrawer === "customize" && (
+                {/* Edit Fields */}
+                {currentPanel === "customize" && (
                   <form
                     className="mt-inline-drawer mt-customize-form"
                     data-slot="matter-status-card"
@@ -3813,28 +3669,20 @@ export const MattersView = memo(function MattersView({
                 )}
 
                 {/* Compact Chronological Context History */}
-                <section className="mt-progress-section" data-slot="matter-progress-stepper">
-                  <div className="mt-section-head">
-                    <h2 className="mt-section-heading">
-                      {t("matters.drawer.timelineTitle", undefined, locale)}
-                    </h2>
-                    {hasRoutineTraces && !historyKind && (
-                      <button
-                        type="button"
-                        className="mt-mode-pill is-active"
-                        data-action="toggle-timeline-filter"
-                        onClick={() => setKeyOnly((prev) => !prev)}
-                      >
-                        {keyOnly
-                          ? t("matters.drawer.filterAll", { n: detailTraces.length }, locale)
-                          : t("matters.drawer.filterKey", undefined, locale)}
-                      </button>
-                    )}
-                  </div>
-
-                  <HistoryFilter value={historyKind} onSelect={setHistoryKind} traces={detailTraces} />
+                {(currentPanel === "activity" || currentPanel === "evidence") && (
+                <section className="mt-progress-section" data-slot="matter-progress-stepper"
+                  aria-label={t(currentPanel === "evidence" ? "matters.tab.evidence" : "matters.drawer.timelineTitle", undefined, locale)}>
+                  {currentPanel === "evidence" && review && (
+                    <MatterFindings review={review} source={renderRefJumpLink(review.rawRef)}
+                      date={formatEpochDotTime(review.occurredAt ?? review.createdAt, locale)} />
+                  )}
+                  {currentPanel === "evidence" && review && !!evidence.length &&
+                    <h2 className="mt-section-heading">{t("matters.tab.evidence", undefined, locale)}</h2>}
+                  {currentPanel === "activity" && (history.length > 1 || historyKind) && (
+                    <HistoryFilter value={historyKind} onSelect={setHistoryKind} traces={history} />
+                  )}
                   <div className="mt-stepper">
-                    {(historyKind ? detailTraces.filter(tr => tr.kind === historyKind) : [...visibleTraces]).reverse().map((tr) => {
+                    {[...visibleTraces].reverse().map((tr) => {
                       const isAttentionStep = tr.kind === "blocker";
                       const isDangerStep = tr.kind === "dead_end";
                       const nodeTone = isAttentionStep
@@ -3875,6 +3723,7 @@ export const MattersView = memo(function MattersView({
                       );
                     })}
 
+                    {currentPanel === "activity" && !historyKind &&
                     <div className="mt-step" data-slot="step-task-started">
                       <span className="mt-step-node" aria-hidden="true">
                         <Check size={12} strokeWidth={2.5} />
@@ -3887,9 +3736,32 @@ export const MattersView = memo(function MattersView({
                           <span>{formatEpochDotTime(activeMatter.createdAt, locale)}</span>
                         </div>
                       </div>
-                    </div>
+                    </div>}
                   </div>
-                </section>
+                </section>)}
+                </div>
+
+                {LazyMatterGoalPanel ? (
+                  <LazyMatterGoalPanel
+                    key={activeMatter.code}
+                    showSetup={currentPanel === "customize"}
+                    matter={activeMatter}
+                    mockState={mockState}
+                    onJumpToSessionTurn={onJumpToSessionTurn}
+                  />
+                ) : goalChunkError ? (
+                  <div className="state-panel" role="alert">
+                    <p>
+                      {locale === "zh-CN"
+                        ? "目标面板加载失败，请重试。"
+                        : "Could not load the goal panel. Please retry."}
+                    </p>
+                    <button type="button" className="mt-btn" onClick={retryGoalChunk}>
+                      {t("common.action.retry", undefined, locale)}
+                    </button>
+                  </div>
+                ) : null}
+
               </div>
             )
           )}
@@ -3918,7 +3790,7 @@ export const MattersView = memo(function MattersView({
                     type="text"
                     className="mt-composer-input"
                     value={noteInput}
-                    onChange={(e) => setNoteInput(e.target.value)}
+                    onChange={(e) => updateDraft({ noteInput: e.target.value })}
                     placeholder={t("matters.note.placeholder", undefined, locale)}
                     aria-label={t("matters.note.placeholder", undefined, locale)}
                   />

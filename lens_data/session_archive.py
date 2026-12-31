@@ -1321,7 +1321,8 @@ def _save_tail_resume_state(
         )
 
 
-def read_messages(source: Source, *, cache_home: Optional[Path] = None, verify_source: bool = False):
+def read_messages(source: Source, *, cache_home: Optional[Path] = None, verify_source: bool = False,
+                  records: Optional[Iterator[bytes]] = None):
     """Select visible text only. Never ingest system prompts, reasoning or tool payloads."""
     if source.inline:
         inline_id_key = (source.app, bool(source.system), id(source.inline))
@@ -1330,7 +1331,9 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None, verify_s
         if in_hit is not None and (in_hit[0] is source.inline or in_hit[0] == source.inline):
             return list(in_hit[1]), in_hit[2], in_hit[3]
 
-    sigs = _source_file_sigs(source)
+    # A caller observing a bounded stream must see the very same records as
+    # the visible transcript. Never serve or populate a file cache in this mode.
+    sigs = _source_file_sigs(source) if records is None else None
     cache_key = (source.app, bool(source.system), sigs) if sigs is not None else None
     # A request link binds to the exact user text and turn. A rewritten file
     # can have the same last 64 bytes as an earlier append-only snapshot.
@@ -1603,7 +1606,7 @@ def read_messages(source: Source, *, cache_home: Optional[Path] = None, verify_s
                 final_sigs = None
                 final_cache_key = None
     elif not source.inline:
-        _consume_stream(lines(source.path))
+        _consume_stream(records if records is not None else lines(source.path))
 
     # Snapshot raw pre-finalization parser state BEFORE fallback/posts mutation.
     raw_messages_snap = tuple(messages) if (can_tail_resume and tail_mem_key is not None and malformed == 0 and len(tail_end_bytes) == 64) else None
@@ -2696,14 +2699,26 @@ def _first_turn(turn: Optional[int], total: int) -> int:
     return max(1, total if turn is None else min(turn, total))
 
 
+def _turn_count(view: str) -> int:
+    return {"turn": 1, "pair": 2}.get(view, 20)
+
+
 def native_thread_title(source: Source, messages: list) -> str:
     """Use the same scrubbed conversation title on every surface."""
     first = next((m[2] for m in messages if m[1] in ("user", "intent")), "")
     return " ".join(scrub_sensitive_text(source.title or first).split())[:160]
 
 
+def _thread_links(home: Path, sid: str) -> dict:
+    try:
+        return {"links": linked_matters(home, sid)}
+    except (OSError, ValueError, sqlite3.Error):
+        return {"links": [], "linksUnavailable": True}
+
+
 def _read_native_thread(
     home: Path, source: Source, turn: Optional[int], *, ready: bool, verify_source: bool = False,
+    view: str = "",
 ) -> Optional[dict]:
     if source.path.is_symlink() or not source.path.is_file():
         return None
@@ -2729,15 +2744,13 @@ def _read_native_thread(
         updated //= 1000
     total_turns = messages[-1][0] if messages else 0
     first_turn = _first_turn(turn, total_turns)
-    page_messages = [
+    reviewing = view == "review" and not system and source.app != "Trae CN"
+    stop = first_turn + _turn_count(view)
+    page_messages = [] if reviewing else [
         {"turn": t_idx, "role": role, "body": body, "stamp": stamp}
         for t_idx, role, body, stamp in messages
-        if first_turn <= t_idx < first_turn + 20
+        if first_turn <= t_idx < stop
     ]
-    try:
-        links = linked_matters(home, source.id)
-    except (OSError, ValueError, sqlite3.Error):
-        links = []
     item = {
         "id": source.id,
         "app": source.app,
@@ -2754,8 +2767,11 @@ def _read_native_thread(
         "item": item,
         "first": first_turn,
         "messages": page_messages,
-        "links": links,
+        **({} if view == "pair" else _thread_links(home, source.id)),
     }
+    if reviewing:
+        from .session_review import review_turns
+        result["reviewTurns"] = review_turns(messages)
     if bad:
         result["malformed"] = bad
     return result
@@ -2790,12 +2806,16 @@ def browse(
     offset: int = 0,
     sid: str = "",
     turn: Optional[int] = 1,
+    view: str = "",
 ) -> dict:
     path = archive_path(home)
     if sid:
         if path.exists():
             with closing(read_native(path)) as con:
                 con.row_factory = sqlite3.Row
+                if view == "review":
+                    # Conversation metadata and review rows must share a snapshot.
+                    con.execute("BEGIN")
                 row = con.execute(
                     "SELECT id,app,title,updated,turns,system,fingerprint,malformed,"
                     "(app!='T3 Code' AND (fingerprint LIKE 'inline:%' OR fingerprint LIKE 'partial:%')) AS partial, "
@@ -2827,7 +2847,7 @@ def browse(
                                 or int(st.st_mtime_ns) != fp_stat[0]
                                 or int(st.st_size) != fp_stat[1]
                             ):
-                                live_thread = _read_native_thread(home, live_src, turn, ready=True)
+                                live_thread = _read_native_thread(home, live_src, turn, ready=True, view=view)
                                 if (
                                     live_thread is not None
                                     and (live_thread["item"]["turns"] > 0 or item["turns"] == 0)
@@ -2838,23 +2858,29 @@ def browse(
                                 ):
                                     return live_thread
                     first = _first_turn(turn, item["turns"] or 0)
-                    rows = con.execute(
+                    reviewing = view == "review" and not item["system"] and not item["summaries"]
+                    rows = () if reviewing else con.execute(
                         "SELECT turn,role,body,stamp FROM messages WHERE session=? AND turn>=? AND turn<? ORDER BY pos",
-                        (sid, first, first + 20),
+                        (sid, first, first + _turn_count(view)),
                     )
                     res = {
                         "ready": True,
                         "item": item,
                         "first": first,
                         "messages": [dict(r) for r in rows],
-                        "links": linked_matters(home, sid),
+                        **({} if view == "pair" else _thread_links(home, sid)),
                     }
+                    if reviewing:
+                        from .session_review import review_turns
+                        res["reviewTurns"] = review_turns(con.execute(
+                            "SELECT turn,role,body,stamp FROM messages WHERE session=? ORDER BY pos", (sid,),
+                        ))
                     if row_malformed:
                         res["malformed"] = row_malformed
                     return res
         live_src = _find_native_source(home, sid)
         if live_src is not None:
-            live_thread = _read_native_thread(home, live_src, turn, ready=path.exists())
+            live_thread = _read_native_thread(home, live_src, turn, ready=path.exists(), view=view)
             if live_thread is not None:
                 return live_thread
         return {"ready": path.exists(), "item": None}

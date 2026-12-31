@@ -15,11 +15,12 @@ export function useHeadlessTable<T, K extends string>(opts: {
   columns: readonly ColumnAccessor<T, K>[];
   initialSortKey: K;
   initialSortDir?: SortDir;
+  initialSearch?: string;
   searchFilter?: (row: T, query: string) => boolean;
 }) {
   const [sortKey, setSortKey] = useState<K>(opts.initialSortKey);
   const [sortDir, setSortDir] = useState<SortDir>(opts.initialSortDir ?? "desc");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchQuery, setSearchQuery] = useState(opts.initialSearch ?? "");
 
   const toggleSort = (key: K) => {
     if (sortKey === key) {

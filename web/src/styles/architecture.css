@@ -195,3 +195,254 @@
   .inspect-entry .inspect-source > button { top: var(--space-2); }
   .inspect-context { gap: 0 var(--space-5); }
 }
+
+/* Diagnostics & Observability block inside Guide -> Live activity */
+.arch-obs {
+  margin-block: var(--space-5) var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-hairline);
+  display: grid;
+  gap: var(--space-4);
+}
+.arch-obs-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.arch-obs-head button { flex: none; }
+.arch-obs-sub {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.arch-obs-status {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--status-ready-ink);
+}
+.arch-obs-status.is-error {
+  color: var(--status-danger-ink);
+}
+.arch-obs-metrics {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+.arch-obs-stat {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  font-variant-numeric: tabular-nums;
+}
+.arch-obs-stat span {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.arch-obs-stat strong {
+  font-size: var(--text-title);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.arch-obs-stat[data-tone="danger"] strong {
+  color: var(--status-danger-ink);
+}
+.arch-obs-stat[data-tone="warn"] strong {
+  color: var(--status-blocked-ink);
+}
+.arch-obs-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-6);
+}
+.arch-obs-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+}
+.arch-obs-control select {
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: var(--text-caption);
+}
+.arch-obs-control small {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.arch-obs-toggle {
+  display: inline-flex;
+  padding: var(--space-1);
+  gap: var(--space-1);
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md);
+}
+.arch-obs-toggle button {
+  min-width: 56px;
+  min-height: 28px;
+  padding-inline: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-caption);
+}
+.arch-obs-toggle button[aria-pressed="true"] {
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-elevated);
+}
+.arch-obs-storage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.arch-obs-storage code {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.arch-obs-storage strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.arch-obs-vitals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+}
+.arch-obs-vitals-label {
+  color: var(--text-muted);
+}
+.arch-obs-vital {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+.arch-obs-vital[data-rating="good"] strong {
+  color: var(--status-ready-ink);
+}
+.arch-obs-vital[data-rating="needs-improvement"] strong {
+  color: var(--status-blocked-ink);
+}
+.arch-obs-vital[data-rating="poor"] strong {
+  color: var(--status-danger-ink);
+}
+.arch-obs-traces {
+  display: grid;
+  gap: var(--space-2);
+}
+.arch-obs-traces-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.arch-obs-empty {
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+}
+.arch-trace-list {
+  display: grid;
+  border-top: 1px solid var(--border-hairline);
+}
+.arch-trace-item {
+  border-bottom: 1px solid var(--border-hairline);
+}
+.arch-trace-item summary {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) 72px 76px auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 40px;
+  padding: var(--space-2) var(--space-1);
+  cursor: pointer;
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  list-style: none;
+}
+.arch-trace-item summary::-webkit-details-marker { display: none; }
+.arch-trace-item summary:hover {
+  background: var(--surface-hover);
+}
+.arch-trace-route {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.arch-trace-item summary [data-error="true"] {
+  color: var(--status-danger-ink);
+}
+.arch-trace-req {
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+}
+.arch-trace-body {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  background: var(--surface-code);
+  border-radius: var(--radius-sm);
+  margin-bottom: var(--space-2);
+  display: grid;
+  gap: var(--space-2);
+}
+.arch-trace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  font-size: var(--text-caption);
+  color: var(--text-muted);
+  max-width: none;
+}
+.arch-trace-spans {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-1);
+}
+.arch-trace-spans li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-3);
+  align-items: center;
+  font-size: var(--text-caption);
+  color: var(--text-secondary);
+}
+.arch-trace-spans [data-error="true"] {
+  color: var(--status-danger-ink);
+}
+@container (max-width: 700px) {
+  .arch-obs-metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .arch-trace-item summary {
+    grid-template-columns: 68px minmax(0, 1fr) auto auto;
+  }
+  .arch-trace-req {
+    grid-column: 1 / -1;
+  }
+}
+@container (max-width: 510px) {
+  .arch-obs-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

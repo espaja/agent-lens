@@ -1,27 +1,42 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useLocale } from "../i18n/locale";
-import type { RunUsageRow, SessionDetailResponse, SessionTurn } from "../types/lens";
+import type { RunUsageRow, SessionTurn } from "../types/lens";
 import { RunGaps, PollEvidence } from "./RunEvidence";
 import { CallList } from "./ask/CallList";
-import { matchesResource, readRun, useAnswer } from "./ask/data";
+import { matchesResource, readRun, useAnswer, type SessionData } from "./ask/data";
 
 export type TurnFilter = { resource: RunUsageRow } | { tool: string; inner: boolean };
 
-function TurnCalls({ sid, turn, filter }: { sid: string; turn: SessionTurn; filter?: TurnFilter }) {
+type EvidenceSource = Pick<SessionData, "id" | "sourceApp" | "runUsage" | "records" | "recordsLimited" | "recordRevisions">;
+function TurnCalls({
+  data, turn, filter, onReload,
+}: {
+  data: EvidenceSource;
+  turn: SessionTurn;
+  filter?: TurnFilter;
+  onReload?: () => void;
+}) {
+  const sid = data.id;
   const zh = useLocale() === "zh-CN";
   const panel = useRef<HTMLDivElement>(null);
   const positioned = useRef(false);
-  const data = useAnswer(
-    JSON.stringify([sid, turn.turnIndex, turn.inputStamp, turn.fullPrompt]),
+  const deferred = !!data.recordRevisions;
+  const revision = data.recordRevisions?.[turn.turnIndex];
+  // Small runs arrive whole. For large runs, read just this turn's receipts
+  // and reject changed evidence even when the input text is identical.
+  const query = useAnswer(
+    data.records ? null : JSON.stringify([sid, turn.turnIndex, turn.inputStamp, turn.fullPrompt, deferred, revision]),
     async (signal) => {
-      const run = await readRun(sid, signal);
+      const run = await readRun(sid, signal, deferred ? turn.turnIndex : undefined);
       const check = run.turns.find((t) => t.turnIndex === turn.turnIndex);
       if (!check || check.inputStamp !== turn.inputStamp || check.fullPrompt !== turn.fullPrompt)
         throw Error();
+      if (deferred && (run.recordRevisions?.[turn.turnIndex] ?? null) !== (revision ?? null)) throw Error();
       return run;
     },
     JSON.stringify([turn.toolCallCount, turn.nestedToolUsage, turn.commandExits, turn.errorCount]),
   );
+  const snapshot = data.records ? data : query.value;
   useLayoutEffect(() => {
     // A jump near the end can hit the old scroll limit while calls are being read.
     // Only finish that jump if the user still has its turn button focused.
@@ -35,18 +50,18 @@ function TurnCalls({ sid, turn, filter }: { sid: string; turn: SessionTurn; filt
     ) {
       row.scrollIntoView({ block: "start" });
     }
-  }, [data.value]);
-  if (data.error)
+  }, [snapshot]);
+  if (query.error)
     return (
       <p role="alert">
         {zh ? "本轮与当前日志无法核对。" : "Could not match this turn to the current log."}
-        <button type="button" className="mt-btn" onClick={data.retry}>
+        <button type="button" className="mt-btn" onClick={deferred && onReload ? onReload : query.retry}>
           {zh ? "重试" : "Retry"}
         </button>
       </p>
     );
-  if (!data.value) return <p role="status">{zh ? "读取调用记录…" : "Reading recorded calls…"}</p>;
-  const all = data.value.records;
+  if (!snapshot) return <p role="status">{zh ? "读取调用记录…" : "Reading recorded calls…"}</p>;
+  const all = snapshot.records;
   if (!all) return <p>{zh ? "此来源仅提供汇总。" : "Only aggregate evidence is available."}</p>;
   const rows = all.filter(
     (r) =>
@@ -58,7 +73,7 @@ function TurnCalls({ sid, turn, filter }: { sid: string; turn: SessionTurn; filt
   );
   return (
     <div ref={panel} className="run-call-panel">
-      {data.value.recordsLimited && (
+      {snapshot.recordsLimited && (
         <p>
           {zh
             ? "逐次明细达到读取上限，汇总可能包含更多调用。"
@@ -82,10 +97,12 @@ export function TurnEvidence({
   data,
   turn,
   selection,
+  onReload,
 }: {
-  data: SessionDetailResponse;
+  data: EvidenceSource;
   turn: SessionTurn;
   selection?: TurnFilter;
+  onReload?: () => void;
 }) {
   const zh = useLocale() === "zh-CN";
   const canInspect = data.sourceApp === "codex" && !!turn.inputStamp;
@@ -250,7 +267,7 @@ export function TurnEvidence({
               {expanded ? (zh ? "收起调用明细" : "Hide calls") : zh ? "查看调用明细" : "Inspect calls"}
             </button>
           </div>
-          {expanded && <TurnCalls sid={data.id} turn={turn} filter={filter} />}
+          {expanded && <TurnCalls data={data} turn={turn} filter={filter} onReload={onReload} />}
         </>
       )}
     </div>

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .activity import Trace, recent_trace, signals
 from .codex_run import CodexRun
+from .compactions import Compactions
 from .run_timing import MessageTiming
 from .run_usage import RunUsage
 from .parse_cache import cache_get, cache_put, file_stat_sig, is_path_under_home
@@ -1504,14 +1505,20 @@ class _RolloutLimit(Exception):
     """The next record exceeds the diagnostic budget. Never parse a partial event."""
 
 
-def _rollout_lines(path: pathlib.Path, root: pathlib.Path, max_bytes: int, *, watch: Optional[_WatchSource] = None):
+def _rollout_lines(path: pathlib.Path, root: pathlib.Path, max_bytes: int, *,
+                   watch: Optional[_WatchSource] = None, cursor=None):
     """Stream native and compressed records under one decompressed byte budget."""
-    def bounded(stream):
-        remaining = max_bytes
-        while raw := stream.readline(remaining + 1):
+    def bounded(stream, offset=0):
+        from .session_store import FULL_TRANSCRIPT_BYTE_BUDGET
+        remaining = max_bytes - offset
+        # A broader review window must not increase the maximum size of a
+        # single allocation. Stop before an oversized record, never split it.
+        while raw := stream.readline(min(remaining, FULL_TRANSCRIPT_BYTE_BUDGET) + 1):
             remaining -= len(raw)
             if remaining < 0:
-                raise _RolloutLimit
+                raise _RolloutLimit("window")
+            if len(raw) > FULL_TRANSCRIPT_BYTE_BUDGET:
+                raise _RolloutLimit("record")
             yield raw
 
     if path.suffix != ".zst" and path.is_file():
@@ -1520,7 +1527,8 @@ def _rollout_lines(path: pathlib.Path, root: pathlib.Path, max_bytes: int, *, wa
         if watch:
             watch(path)
         with path.open("rb", buffering=1024 * 1024) as stream:
-            yield from bounded(stream)
+            offset = cursor.start(stream) if cursor else 0
+            yield from bounded(stream, offset)
         return
 
     source = path if path.suffix == ".zst" else pathlib.Path(str(path) + ".zst")
@@ -1567,7 +1575,7 @@ def _compose_external_detail_payload(
     primary_model: str,
     turns: List[Dict[str, Any]],
     tool_counts: Counter[str],
-    usage: RunUsage,
+    observed: List[Dict[str, Any]],
     files_read: List[Dict[str, Any]],
     files_modified: List[Dict[str, Any]],
     artifacts: List[Dict[str, Any]],
@@ -1633,7 +1641,6 @@ def _compose_external_detail_payload(
             }
         )
 
-    observed = usage.items()
     equipment = []
     for (kind, name), evidence in _group_usage(observed).items():
         equipment.append({
@@ -1824,6 +1831,80 @@ def _compose_external_detail_payload(
     }
 
 
+def _parse_codex_run(rollout_path_str, codex_dir, budget, global_items, model, updated_ts, cwd,
+                     journal, review_bytes, watch, *, cursor=None):
+    """Keep a complete read distinct from missing or unmatched tool receipts."""
+    run = CodexRun(global_items, model, updated_ts, journal=journal)
+    run.partial = not rollout_path_str
+    complete = bool(rollout_path_str)
+    limited = False
+    try:
+        records = _rollout_lines(
+            pathlib.Path(rollout_path_str), codex_dir, budget, watch=watch, cursor=cursor,
+        ) if rollout_path_str else ()
+        for record_no, ln in enumerate(records):
+            if cursor:
+                if not record_no and cursor.resumed:
+                    previous = cursor.resumed
+                    run, model, cwd = previous.run, previous.model, previous.cwd
+                    journal = run.journal
+                cursor.observe(ln)
+            count = cursor.lines if cursor else record_no + 1
+            if review_bytes and (count > 350_000 or len(run.turns) >= 20_000 or len(run.calls) >= 75_000):
+                complete = False
+                run.partial = True
+                break
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+            except (ValueError, RecursionError):
+                complete = False
+                run.partial = True
+                continue
+            if not isinstance(ev, dict):
+                complete = False
+                run.partial = True
+                continue
+            if ev.get("type") == "session_meta" and isinstance(ev.get("payload"), dict):
+                meta = ev["payload"]
+                if not cwd and meta.get("cwd"):
+                    cwd = str(meta["cwd"])
+                if meta.get("model_provider") and model == "Codex":
+                    run.model = model = f"Codex ({meta['model_provider']})"
+            run.feed(ev)
+    except _RolloutLimit as exc:
+        limited = str(exc) == "window"
+        complete = False
+        run.partial = True
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.debug("Could not read all rollout records: %s", exc)
+        complete = False
+        run.partial = True
+    if cursor and cursor.resumed and run is not cursor.resumed.run:
+        # The first appended line can exceed the remaining byte budget before
+        # the iterator yields anything. Keep the entire verified prefix.
+        previous = cursor.resumed
+        run, model, cwd = previous.run, previous.model, previous.cwd
+        journal = run.journal
+        run.partial = True
+        complete = False
+    if complete and cursor:
+        run = cursor.stage(run, model, cwd)
+        journal = run.journal
+    stats = run.finish()
+    if journal:
+        stats.update(journal.data())
+    if review_bytes and run.compactions and (complete or run.compactions.times):
+        stats["compactions"] = run.compactions.report(partial=not complete)
+    if limited:
+        stats["evidenceLimitMiB"] = budget // (1024 * 1024)
+    return {
+        "turns": run.turns, "stats": stats, "model": model, "cwd": cwd,
+        "tools": dict(run.tools), "observed": run.usage.items(),
+    }, complete
+
+
 def _load_codex_detail(
     tid: str,
     home_dir: pathlib.Path,
@@ -1831,6 +1912,7 @@ def _load_codex_detail(
     global_items: Sequence[GlobalItem],
     *,
     journal=None,
+    review_bytes: Optional[int] = None,
     watch: Optional[_WatchSource] = None,
 ) -> Optional[Dict[str, Any]]:
     if not _is_safe_ext_id(tid):
@@ -1954,42 +2036,22 @@ def _load_codex_detail(
             _LOG.debug("Ignored summary parse error: %s", exc)
 
     from .session_store import FULL_TRANSCRIPT_BYTE_BUDGET
-    run = CodexRun(global_items, model, updated_ts, journal=journal)
-    run.partial = not rollout_path_str
-    limited = False
-    try:
-        records = _rollout_lines(
-            pathlib.Path(rollout_path_str), codex_dir, FULL_TRANSCRIPT_BYTE_BUDGET, watch=watch,
-        ) if rollout_path_str else ()
-        for ln in records:
-            if not ln.strip():
-                continue
-            try:
-                ev = json.loads(ln)
-            except (ValueError, RecursionError):
-                run.partial = True
-                continue
-            if not isinstance(ev, dict):
-                run.partial = True
-                continue
-            if ev.get("type") == "session_meta" and isinstance(ev.get("payload"), dict):
-                meta = ev["payload"]
-                if not cwd and meta.get("cwd"):
-                    cwd = str(meta["cwd"])
-                if meta.get("model_provider") and model == "Codex":
-                    run.model = model = f"Codex ({meta['model_provider']})"
-            run.feed(ev)
-    except _RolloutLimit:
-        limited = run.partial = True
-    except (OSError, subprocess.SubprocessError) as exc:
-        _LOG.debug("Could not read all rollout records: %s", exc)
-        run.partial = True
-    stats = run.finish()
-    if journal:
-        stats.update(journal.data())
-    if limited:
-        stats["evidenceLimitMiB"] = FULL_TRANSCRIPT_BYTE_BUDGET // (1024 * 1024)
-    turns = run.turns
+    budget = review_bytes or FULL_TRANSCRIPT_BYTE_BUDGET
+
+    def parse(*, cursor=None):
+        return _parse_codex_run(rollout_path_str, codex_dir, budget, global_items, model, updated_ts,
+                                cwd, journal, review_bytes, watch, cursor=cursor)
+
+    if (journal is not None and rollout_path_str and not global_items and watch is None
+            and review_bytes and hasattr(journal, "review")):
+        # Resolve metadata on every request. Only the receipt projection of an
+        # unchanged foreground log can be reused, never diagnostic state.
+        data = journal.review(pathlib.Path(rollout_path_str), codex_dir,
+                              (model, cwd, budget, FULL_TRANSCRIPT_BYTE_BUDGET), parse)
+    else:
+        data, _ = parse()
+    stats, turns = data["stats"], data["turns"]
+    model, cwd = data["model"], data["cwd"]
 
     if not turns and summary_sections:
         for idx_s, (sec_h, sec_body) in enumerate(summary_sections, start=1):
@@ -2051,8 +2113,8 @@ def _load_codex_detail(
         updated_ts=updated_ts,
         primary_model=model,
         turns=turns,
-        tool_counts=run.tools,
-        usage=run.usage,
+        tool_counts=Counter(data["tools"]),
+        observed=data["observed"],
         files_read=[],
         files_modified=[],
         artifacts=artifacts,
@@ -2154,12 +2216,14 @@ def _load_claude_detail(
 
     run_usage = RunUsage(global_items)
     trace = Trace()
+    compactions = Compactions()
     for ln in raw_lines:
         if not ln.strip():
             continue
         try:
             obj = json.loads(ln)
         except (json.JSONDecodeError, ValueError):
+            compactions.partial = True
             continue
         if not isinstance(obj, dict):
             continue
@@ -2171,7 +2235,9 @@ def _load_claude_detail(
             updated_ts = max(updated_ts, ev_ts)
         ev_t = str(obj.get("type") or "")
 
-        if ev_t in ("custom-title", "ai-title"):
+        if ev_t == "system" and obj.get("subtype") == "compact_boundary":
+            compactions.add("boundary", ev_ts, obj.get("uuid"))
+        elif ev_t in ("custom-title", "ai-title"):
             ct = str(obj.get("customTitle") or obj.get("aiTitle") or "").strip()
             if ct:
                 title = ct
@@ -2263,7 +2329,7 @@ def _load_claude_detail(
             t["models"] = [model]
 
     clean_disp_title = f"[Claude] {_clean_one_line(title, 74) or resolved_sid[:8]}"
-    return _compose_external_detail_payload(
+    result = _compose_external_detail_payload(
         full_id=f"claude:{resolved_sid}",
         source_app="claude",
         mode_label=model,
@@ -2273,7 +2339,7 @@ def _load_claude_detail(
         primary_model=model,
         turns=turns,
         tool_counts=tool_counts,
-        usage=run_usage,
+        observed=run_usage.items(),
         timing=timing,
         files_read=list(reads_by_path.values()),
         files_modified=list(writes_by_path.values()),
@@ -2284,6 +2350,8 @@ def _load_claude_detail(
         global_items=global_items,
         home_dir=home_dir,
     )
+    result["compactions"] = compactions.report()
+    return result
 
 
 def _load_pi_detail(
@@ -2346,12 +2414,14 @@ def _load_pi_detail(
 
     run_usage = RunUsage(global_items)
     trace = Trace()
+    compactions = Compactions()
     for ln in raw_lines:
         if not ln.strip():
             continue
         try:
             obj = json.loads(ln)
         except (json.JSONDecodeError, ValueError):
+            compactions.partial = True
             continue
         if not isinstance(obj, dict):
             continue
@@ -2361,7 +2431,9 @@ def _load_pi_detail(
             updated_ts = max(updated_ts, ev_ts)
         ev_t = str(obj.get("type") or "")
 
-        if ev_t == "session":
+        if ev_t == "compaction":
+            compactions.add("checkpoint", ev_ts, obj.get("id"))
+        elif ev_t == "session":
             raw_id = str(obj.get("id") or "").strip()
             if raw_id:
                 resolved_sid = raw_id
@@ -2459,7 +2531,7 @@ def _load_pi_detail(
             t["models"] = [model]
 
     clean_disp_title = f"[Pi] {_clean_one_line(title, 74) or resolved_sid[:8]}"
-    return _compose_external_detail_payload(
+    result = _compose_external_detail_payload(
         full_id=f"pi:{resolved_sid}",
         source_app="pi",
         mode_label=model,
@@ -2469,7 +2541,7 @@ def _load_pi_detail(
         primary_model=model,
         turns=turns,
         tool_counts=tool_counts,
-        usage=run_usage,
+        observed=run_usage.items(),
         timing=timing,
         files_read=list(reads_by_path.values()),
         files_modified=list(writes_by_path.values()),
@@ -2480,6 +2552,8 @@ def _load_pi_detail(
         global_items=global_items,
         home_dir=home_dir,
     )
+    result["compactions"] = compactions.report()
+    return result
 
 
 def get_external_session_detail(

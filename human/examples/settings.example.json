@@ -11,5 +11,18 @@
   "server": {
     "host": "127.0.0.1",
     "port": 4318
+  },
+  "observability": {
+    "logLevel": "INFO",
+    "logToFile": true,
+    "logToStderr": true,
+    "logMaxBytes": 5242880,
+    "logBackupCount": 5,
+    "slowRequestMs": 250,
+    "traceMaxBytes": 5242880,
+    "traceBackupCount": 3,
+    "telemetryEnabled": false,
+    "telemetryMaxBytes": 5242880,
+    "telemetryBackupCount": 3
   }
 }

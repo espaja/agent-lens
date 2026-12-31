@@ -699,6 +699,7 @@ def _probe_mock_workbench(browser: Any, base_url: str, all_errors: List[str]) ->
         sentinel = "preserve-filter-across-locale-switch"
         search_input.fill(sentinel)
 
+        page.click('[data-action="settings"]', timeout=5000)
         page.click('[data-locale-btn="zh-CN"]', timeout=5000)
         page.wait_for_function("() => document.documentElement.lang === 'zh-CN'", timeout=5000)
         val_zh = search_input.input_value(timeout=5000)
@@ -706,6 +707,7 @@ def _probe_mock_workbench(browser: Any, base_url: str, all_errors: List[str]) ->
             all_errors.append(f"[{tag}] Switching EN -> zh-CN lost Overview search filter: got {val_zh!r}")
         _check_unreplaced_placeholders(page, f"{tag}:zh-CN", all_errors)
 
+        page.click('[data-action="settings"]', timeout=5000)
         page.click('[data-locale-btn="en"]', timeout=5000)
         page.wait_for_function("() => document.documentElement.lang === 'en'", timeout=5000)
         val_en = search_input.input_value(timeout=5000)

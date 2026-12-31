@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
+import math
 import os
 import pathlib
+import secrets
+import threading
 from dataclasses import dataclass
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
+from .errors import LensApiError
 from .schema import expand_home_path
+
+OBSERVABILITY_LOG_LEVELS: FrozenSet[str] = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+_SETTINGS_WRITE_LOCK = threading.Lock()
 
 SETTINGS_REL_PATH = pathlib.Path(".config") / "agent-lens" / "settings.json"
 SUBDIR_SKIP_NAMES: FrozenSet[str] = frozenset({
@@ -41,6 +49,19 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "server": {"host": "127.0.0.1", "port": 4318, "webPort": 5173},
     "github": {"apiBase": "https://api.github.com", "timeoutSec": 15},
     "limits": {"snapshotSessions": 40, "maxSnapshotSessions": 500, "previewLines": 100, "maxPreviewLines": 500, "gitTimeoutSec": 5},
+    "observability": {
+        "logLevel": "INFO",
+        "logToFile": True,
+        "logToStderr": True,
+        "logMaxBytes": 5242880,
+        "logBackupCount": 5,
+        "slowRequestMs": 250,
+        "traceMaxBytes": 5242880,
+        "traceBackupCount": 3,
+        "telemetryEnabled": False,
+        "telemetryMaxBytes": 5242880,
+        "telemetryBackupCount": 3,
+    },
 }
 
 _FILE_CACHE: Dict[str, Tuple[Optional[int], Optional[int], Dict[str, Any]]] = {}
@@ -97,11 +118,202 @@ def _pos_int(val: Any, fallback: int, min_val: int = 1, max_val: Optional[int] =
         return fallback
     try:
         num = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if num < min_val:
         return fallback
     return min(num, max_val) if max_val is not None else num
+
+
+def parse_bool_setting(val: Any) -> Optional[bool]:
+    """Strict boolean parser for CLI/env/JSON settings (returns None on invalid input)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def normalize_log_level(val: Any) -> Optional[str]:
+    """Return canonical uppercase log level if valid, else None."""
+    if isinstance(val, str):
+        up = val.strip().upper()
+        if up in OBSERVABILITY_LOG_LEVELS:
+            return up
+    return None
+
+
+def normalize_log_format(val: Any) -> str:
+    """Return 'json' when explicitly requested, otherwise 'text'."""
+    if isinstance(val, str) and val.strip().lower() == "json":
+        return "json"
+    return "text"
+
+
+def _parse_clamped_int(val: Any, min_val: int, max_val: int) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if num < 1:
+        return None
+    return max(min_val, min(max_val, num))
+
+
+def _resolve_with_source(
+    cli_val: Any,
+    env_val: Any,
+    file_val: Any,
+    default_val: Any,
+    parser: Callable[[Any], Optional[Any]],
+) -> Tuple[Any, str]:
+    parsed_cli = parser(cli_val)
+    if parsed_cli is not None:
+        return parsed_cli, "cli"
+    parsed_env = parser(env_val)
+    if parsed_env is not None:
+        return parsed_env, "env"
+    parsed_file = parser(file_val)
+    if parsed_file is not None:
+        return parsed_file, "file"
+    return default_val, "default"
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _strict_parse_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite JSON float not allowed")
+    return val
+
+
+def _write_all_fd(fd: int, data: bytes) -> int:
+    view = memoryview(data)
+    total = 0
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("Short write to file descriptor")
+        total += written
+        view = view[written:]
+    return total
+
+
+def _read_settings_file_strict(settings_path: pathlib.Path) -> Tuple[bool, bytes, Dict[str, Any]]:
+    """Strict reader for read-modify-write mutations; fails closed on malformed/non-finite JSON or I/O errors."""
+    try:
+        raw_bytes = settings_path.read_bytes()
+    except FileNotFoundError:
+        return False, b"", {}
+    except OSError as exc:
+        raise LensApiError("settings_read_failed", f"Failed to read settings file: {type(exc).__name__}", status_code=500) from exc
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LensApiError("invalid_existing_settings", "Existing settings.json is not valid UTF-8.", status_code=409) from exc
+    try:
+        parsed = json.loads(text, parse_constant=_reject_json_constant, parse_float=_strict_parse_float)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise LensApiError("invalid_existing_settings", "Existing settings.json is malformed JSON.", status_code=409) from exc
+    if not isinstance(parsed, dict):
+        raise LensApiError("invalid_existing_settings", "Existing settings.json root must be a JSON object.", status_code=409)
+    if "observability" in parsed and not isinstance(parsed["observability"], dict):
+        raise LensApiError("invalid_existing_settings", "Existing settings.json 'observability' field must be a JSON object.", status_code=409)
+    try:
+        json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise LensApiError(
+            "invalid_existing_settings",
+            "Existing settings.json contains non-finite numbers or invalid Unicode surrogates.",
+            status_code=409,
+        ) from exc
+    return True, raw_bytes, parsed
+
+
+def _safe_backup_display_path(backup_path: pathlib.Path, home_dir: pathlib.Path) -> str:
+    try:
+        rel = backup_path.resolve().relative_to(home_dir.resolve())
+        return "~" if not rel.parts else f"~/{rel.as_posix()}"
+    except (OSError, ValueError):
+        return f"<backupRoot>/settings-backups/{backup_path.name}"
+
+
+def update_observability_settings(
+    updates: Mapping[str, Any],
+    *,
+    home_dir: Optional[pathlib.Path] = None,
+    backup_root: Optional[pathlib.Path] = None,
+    on_applied: Optional[Callable[[], Any]] = None,
+) -> Tuple[Optional[str], Any]:
+    """Safely persist validated observability settings with backup + atomic 0o600 replace under lock."""
+    home = (home_dir or pathlib.Path.home()).expanduser()
+    settings_path = home / SETTINGS_REL_PATH
+    with _SETTINGS_WRITE_LOCK:
+        existed, raw_existing, data = _read_settings_file_strict(settings_path)
+        backup_display: Optional[str] = None
+        if existed:
+            eff_backup_root = backup_root
+            if eff_backup_root is None:
+                eff_backup_root = load_settings(home_dir=home).backup_root
+            backup_dir = pathlib.Path(eff_backup_root).expanduser() / "settings-backups"
+            stamp = dt.datetime.now(tz=dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup_file = backup_dir / f"settings.{stamp}.{secrets.token_hex(4)}.json"
+            try:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(backup_dir, 0o700)
+                fd = os.open(str(backup_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.chmod(backup_file, 0o600)
+                    _write_all_fd(fd, raw_existing)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                backup_display = _safe_backup_display_path(backup_file, home)
+            except OSError as exc:
+                raise LensApiError("settings_backup_failed", f"Failed to back up existing settings.json: {type(exc).__name__}", status_code=500) from exc
+
+        obs_section = dict(data.get("observability")) if isinstance(data.get("observability"), dict) else {}
+        for key, value in updates.items():
+            obs_section[key] = value
+        updated_doc = dict(data)
+        updated_doc["observability"] = obs_section
+        try:
+            encoded = (json.dumps(updated_doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError) as exc:
+            raise LensApiError("settings_write_failed", f"Failed to serialize settings.json: {type(exc).__name__}", status_code=500) from exc
+
+        tmp_path = settings_path.parent / f".settings.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.chmod(tmp_path, 0o600)
+                _write_all_fd(fd, encoded)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(str(tmp_path), str(settings_path))
+            os.chmod(settings_path, 0o600)
+        except OSError as exc:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                cleanup_err = True
+            raise LensApiError("settings_write_failed", f"Failed to write settings.json: {type(exc).__name__}", status_code=500) from exc
+
+        clear_settings_cache()
+        applied_result = on_applied() if callable(on_applied) else None
+        return backup_display, applied_result
 
 
 def _str_list(val: Any, fallback: Sequence[str]) -> Tuple[str, ...]:
@@ -217,6 +429,21 @@ class LensSettings:
     preview_lines: int
     max_preview_lines: int
     git_timeout_sec: int
+    log_level: str = "INFO"
+    log_level_source: str = "default"
+    log_to_file: bool = True
+    log_to_stderr: bool = True
+    log_format: str = "text"
+    log_max_bytes: int = 5242880
+    log_backup_count: int = 5
+    slow_request_ms: int = 250
+    slow_request_ms_source: str = "default"
+    trace_max_bytes: int = 5242880
+    trace_backup_count: int = 3
+    telemetry_enabled: bool = False
+    telemetry_source: str = "default"
+    telemetry_max_bytes: int = 5242880
+    telemetry_backup_count: int = 3
 
     def get_dotfile_links(self, home_dir: Optional[pathlib.Path] = None, gemini_dir: Optional[pathlib.Path] = None) -> List[pathlib.Path]:
         h = (home_dir or self.home_dir).expanduser()
@@ -277,6 +504,8 @@ def load_settings(home_dir: Optional[pathlib.Path] = None, cli_overrides: Option
 
     paths_c, ws_c, audit_c, srv_c, gh_c, lim_c = _sect("paths"), _sect("workspaces"), _sect("audit"), _sect("server"), _sect("github"), _sect("limits")
     d = DEFAULT_SETTINGS
+    d_obs = d["observability"]
+    raw_obs = file_cfg.get("observability") if isinstance(file_cfg.get("observability"), dict) else {}
     nonempty = lambda v, fb: v.strip() if isinstance(v, str) and v.strip() else fb
 
     file_ws = file_cfg.get("workspaces") if isinstance(file_cfg.get("workspaces"), dict) else {}
@@ -284,6 +513,49 @@ def load_settings(home_dir: Optional[pathlib.Path] = None, cli_overrides: Option
     max_prev = _pos_int(lim_c.get("maxPreviewLines"), d["limits"]["maxPreviewLines"], 1, 5000)
     f_port = _pos_int(srv_c.get("port"), d["server"]["port"], 1, 65535)
     f_wport = _pos_int(srv_c.get("webPort"), d["server"]["webPort"], 1, 65535)
+
+    log_level, log_level_source = _resolve_with_source(
+        _cli("log_level", "logLevel"),
+        _env("AGENT_LENS_LOG_LEVEL"),
+        raw_obs.get("logLevel"),
+        d_obs["logLevel"],
+        normalize_log_level,
+    )
+    log_to_file, _ = _resolve_with_source(
+        _cli("log_to_file", "logToFile"),
+        _env("AGENT_LENS_LOG_FILE"),
+        raw_obs.get("logToFile"),
+        d_obs["logToFile"],
+        parse_bool_setting,
+    )
+    log_to_stderr, _ = _resolve_with_source(
+        _cli("log_to_stderr", "logToStderr"),
+        _env("AGENT_LENS_LOG_STDERR"),
+        raw_obs.get("logToStderr"),
+        d_obs["logToStderr"],
+        parse_bool_setting,
+    )
+    log_format = normalize_log_format(_cli("log_format", "logFormat") or _env("AGENT_LENS_LOG_FORMAT"))
+    slow_request_ms, slow_request_ms_source = _resolve_with_source(
+        _cli("slow_request_ms", "slowRequestMs"),
+        _env("AGENT_LENS_SLOW_REQUEST_MS"),
+        raw_obs.get("slowRequestMs"),
+        d_obs["slowRequestMs"],
+        lambda v: _parse_clamped_int(v, 10, 60000),
+    )
+    telemetry_enabled, telemetry_source = _resolve_with_source(
+        _cli("telemetry_enabled", "telemetryEnabled"),
+        _env("AGENT_LENS_TELEMETRY"),
+        raw_obs.get("telemetryEnabled"),
+        d_obs["telemetryEnabled"],
+        parse_bool_setting,
+    )
+    log_max_bytes = _parse_clamped_int(raw_obs.get("logMaxBytes"), 65536, 52428800) or d_obs["logMaxBytes"]
+    log_backup_count = _parse_clamped_int(raw_obs.get("logBackupCount"), 1, 20) or d_obs["logBackupCount"]
+    trace_max_bytes = _parse_clamped_int(raw_obs.get("traceMaxBytes"), 65536, 52428800) or d_obs["traceMaxBytes"]
+    trace_backup_count = _parse_clamped_int(raw_obs.get("traceBackupCount"), 1, 20) or d_obs["traceBackupCount"]
+    telemetry_max_bytes = _parse_clamped_int(raw_obs.get("telemetryMaxBytes"), 65536, 52428800) or d_obs["telemetryMaxBytes"]
+    telemetry_backup_count = _parse_clamped_int(raw_obs.get("telemetryBackupCount"), 1, 20) or d_obs["telemetryBackupCount"]
 
     return LensSettings(
         home_dir=home, settings_path=settings_path,
@@ -312,4 +584,19 @@ def load_settings(home_dir: Optional[pathlib.Path] = None, cli_overrides: Option
         preview_lines=_pos_int(lim_c.get("previewLines"), d["limits"]["previewLines"], 1, max_prev),
         max_preview_lines=max_prev,
         git_timeout_sec=_pos_int(lim_c.get("gitTimeoutSec"), d["limits"]["gitTimeoutSec"], 1, 60),
+        log_level=log_level,
+        log_level_source=log_level_source,
+        log_to_file=bool(log_to_file),
+        log_to_stderr=bool(log_to_stderr),
+        log_format=log_format,
+        log_max_bytes=int(log_max_bytes),
+        log_backup_count=int(log_backup_count),
+        slow_request_ms=int(slow_request_ms),
+        slow_request_ms_source=slow_request_ms_source,
+        trace_max_bytes=int(trace_max_bytes),
+        trace_backup_count=int(trace_backup_count),
+        telemetry_enabled=bool(telemetry_enabled),
+        telemetry_source=telemetry_source,
+        telemetry_max_bytes=int(telemetry_max_bytes),
+        telemetry_backup_count=int(telemetry_backup_count),
     )

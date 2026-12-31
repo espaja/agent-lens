@@ -7,6 +7,7 @@ import type { CheckupGaps, CheckupViewResponse } from "../../types/checkup";
 import { fetchCheckup, fetchCheckupGaps } from "../../api/checkupClient";
 import { readUrlMockState, appendMockStateParam } from "../../api/client";
 import { fetchMatters } from "../../api/mattersClient";
+import { buildCorrelationHeaders, parseServerTimingHeader } from "../../utils/observability";
 import { useLocale } from "../../i18n/locale";
 import { ScanGaps } from "../manage/ScanGaps";
 import { RegressionCard } from "../manage/RegressionCard";
@@ -48,11 +49,16 @@ export function UsageAnswer({
     adjust({ group, metric, range });
   }, [adjust, group, metric, range]);
   const [offset, move] = useState(0);
-  const all = useAnswer(range, (signal) => fetchUsageDashboard({ range, limit: 8 }, signal));
+  const dates = range === "custom" ? plan.dates : undefined;
+  const needsRange = range === "custom" && !dates;
+  const all = useAnswer(needsRange ? null : JSON.stringify([range, dates]), (signal) =>
+    fetchUsageDashboard({ range, ...dates, limit: 8 }, signal),
+  );
   const detail = useAnswer(row ? JSON.stringify([range, row, offset, group]) : null, (signal) =>
     fetchUsageDashboard(
       {
         range,
+        ...dates,
         limit: 8,
         offset,
         [group]: row,
@@ -61,14 +67,29 @@ export function UsageAnswer({
     ),
   );
   const d = all.value;
-  if (!d) return <Pending state={all} />;
+  if (!needsRange && !d) return <Pending state={all} />;
+  if (dates && d && (d.startDate !== dates.start || d.endDate !== dates.end)) {
+    return (
+      <p role="alert">
+        {zh
+          ? "记录的日期与指定范围不符，无法给出可靠统计。"
+          : "The returned dates differ from the requested range. Totals are unavailable."}
+      </p>
+    );
+  }
   const items = detail.value?.logs;
-  const title = group === "model" ? row : d.byWorkspace.find((w) => w.workspaceId === row)?.workspaceLabel;
+  const title = group === "model" ? row : d?.byWorkspace.find((w) => w.workspaceId === row)?.workspaceLabel;
   return (
     <section className="ask-usage">
       <div className="ask-between">
         <h2>
-          {d.startDate} – {d.endDate}
+          {needsRange
+            ? zh
+              ? "没能确定日期，请选择时间范围。"
+              : "Couldn’t determine the dates. Choose a time range."
+            : d?.startDate === d?.endDate
+              ? d?.startDate
+              : `${d?.startDate} – ${d?.endDate}`}
         </h2>
         <select
           aria-label={zh ? "选择时间范围" : "Time range"}
@@ -79,6 +100,11 @@ export function UsageAnswer({
             move(0);
           }}
         >
+          {plan.range === "custom" && (
+            <option value="custom" disabled={!plan.dates}>
+              {plan.dates ? (zh ? "指定日期" : "Custom dates") : zh ? "选择范围" : "Choose range"}
+            </option>
+          )}
           {(["today", "24h", "7d", "14d", "30d", "all"] as const).map((v, i) => (
             <option key={v} value={v}>
               {
@@ -90,7 +116,7 @@ export function UsageAnswer({
           ))}
         </select>
       </div>
-      {!row && d.summary.totalRequests > 0 && (
+      {d && !row && d.summary.totalRequests > 0 && (
         <UsageBreakdown
           data={d}
           locale={locale}
@@ -107,10 +133,10 @@ export function UsageAnswer({
           }}
         />
       )}
-      {!d.summary.totalRequests && (
+      {d && !d.summary.totalRequests && (
         <p>{zh ? "所选时间内没有可用的请求记录。" : "No request records in this range."}</p>
       )}
-      {!!row && (
+      {d && !!row && (
         <>
           <button className="ask-link" type="button" onClick={() => inspect("")}>
             <ArrowLeft size={14} />
@@ -309,12 +335,24 @@ export function LatencyAnswer() {
       ].map(async ([path, cn, en]) => {
         const start = performance.now();
         try {
-          const response = await fetch(appendMockStateParam("/api/" + path), { cache: "no-store", signal });
+          const { headers } = buildCorrelationHeaders({ Accept: "application/json" });
+          const response = await fetch(appendMockStateParam("/api/" + path), {
+            cache: "no-store",
+            headers,
+            signal,
+          });
+          const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
           const bytes = await response.arrayBuffer();
           const valid = response.ok && JSON.parse(new TextDecoder().decode(bytes))?.ok !== false;
-          return { cn, en, ms: valid ? Math.round(performance.now() - start) : null, size: bytes.byteLength };
+          return {
+            cn,
+            en,
+            ms: valid ? Math.round(performance.now() - start) : null,
+            serverMs: valid ? serverTiming.totalMs : null,
+            size: bytes.byteLength,
+          };
         } catch {
-          return { cn, en, ms: null, size: 0 };
+          return { cn, en, ms: null, serverMs: null, size: 0 };
         }
       }),
     ),
@@ -323,6 +361,7 @@ export function LatencyAnswer() {
   if (!readings) return <Pending state={state} />;
   const ms = readings[0].ms;
   const peak = Math.max(1, ...readings.map((r) => r.ms ?? 0));
+  const hasServerTiming = readings.some((r) => r.serverMs !== null);
   return (
     <section>
       <div className="ask-between">
@@ -332,8 +371,8 @@ export function LatencyAnswer() {
               ? "配置清单未返回"
               : "Inventory unavailable"
             : zh
-              ? `配置清单用时 ${ms} 毫秒`
-              : `Inventory took ${ms} ms`}
+              ? `配置清单用时 ${ms}\u00a0ms`
+              : `Inventory took ${ms}\u00a0ms`}
         </h2>
         <button type="button" className="ask-link" onClick={state.retry}>
           <RefreshCw size={15} />
@@ -341,16 +380,31 @@ export function LatencyAnswer() {
         </button>
       </div>
       <p>
-        {zh
-          ? "首屏只需要配置清单。以下请求并行发起，不能把用时相加。测量包含传输和解析，不含界面渲染。"
-          : "Only inventory is required for the first view. These requests run concurrently. Times include transfer and decoding, not rendering."}
+        {hasServerTiming
+          ? zh
+            ? "首屏只需要配置清单。以下请求并行发起，不能把用时相加。显示客户端往返用时与服务端处理用时（Server-Timing），不含界面渲染。"
+            : "Only inventory is required for the first view. These requests run concurrently. Shows client round-trip and server processing time (Server-Timing), excluding rendering."
+          : zh
+            ? "首屏只需要配置清单。以下请求并行发起，不能把用时相加。测量包含传输和解析，不含界面渲染。"
+            : "Only inventory is required for the first view. These requests run concurrently. Times include transfer and decoding, not rendering."}
       </p>
       {readings.map((row) => (
-        <div className="ask-reading" key={row.en}>
+        <div className={`ask-reading${hasServerTiming ? " has-server-timing" : ""}`} key={row.en}>
           <span>{zh ? row.cn : row.en}</span>
           <meter max={peak} value={row.ms ?? 0} aria-label={zh ? row.cn : row.en} />
-          <b>{row.ms == null ? (zh ? "不可用" : "Unavailable") : row.ms + " ms"}</b>
-          <small>{row.size < 1024 ? row.size + " B" : (row.size / 1024).toFixed(1) + " KiB"}</small>
+          <b>{row.ms == null ? (zh ? "不可用" : "Unavailable") : `${row.ms}\u00a0ms`}</b>
+          {hasServerTiming && (
+            <small className="ask-server-ms">
+              {row.serverMs == null
+                ? "—"
+                : zh
+                  ? `服务 ${row.serverMs}\u00a0ms`
+                  : `server ${row.serverMs}\u00a0ms`}
+            </small>
+          )}
+          <small className="ask-size">
+            {row.size < 1024 ? `${row.size}\u00a0B` : `${(row.size / 1024).toFixed(1)}\u00a0KiB`}
+          </small>
         </div>
       ))}
     </section>

@@ -13,15 +13,15 @@ Open the address printed by the server, usually [localhost:4318](http://127.0.0.
 
 | View | What you can do |
 | --- | --- |
-| Overview `/` | Ask “What happened in this session?” Pick a turn on the timeline, inspect a call or ask “Which commands failed?” Browse **Recent work** (`/?view=recent`), **Activity** or **Usage** below the question. |
-| Matters `/matters` | Choose the next action, check its source or practice a question in the learning plan (`/matters?view=learning`). Attach a Goal Contract (`goals/<matter_code>.md`) to inspect side-effects. **Review practices** (`/matters?view=intake`) checks outside ideas against a registered project’s live `.backread.yaml`. Preview what to accept, leave out and verify before handing it off. |
-| Sessions `/sessions` | See elapsed time, turns, calls and linked resources first. Expand a skill, rule, MCP server or plugin to check its evidence. Open the conversation when you need the original words, search it or link a turn to a matter. |
-| Config `/manage` | Check where a resource is configured and what the logs support. Filter findings in Checkup (`/manage?view=checkup`) or send a historical regression proposal to Review practices for local inspection. |
+| Overview `/` | Ask about local AI coding records. Select a recent session for a review, or enter a question first to ask about that session. The actions below the input open **Recent work** (`/?view=recent`), **Activity** or **Usage**. |
+| Matters `/matters` | Check the latest conclusion and next action. Open **Findings**, **Evidence** or **Sessions** to read a source, or practice a question in the learning plan (`/matters?view=learning`). Attach a Goal Contract (`goals/<matter_code>.md`) to inspect side-effects. **Review practices** (`/matters?view=intake`) checks outside ideas against a registered project’s live `.backread.yaml`. Preview what to accept, leave out and verify before handing it off. |
+| Sessions `/sessions` | See the agent, dates, elapsed time, requests and recorded usage. Select a period to read the exchanges. Check skills, related matters, **Run details** or the **Transcript** in place. Search hits and citations open the original turn. |
+| Config `/manage` | Select a project and category to inspect rules, skill sources, hooks, plugins, context estimates or observers. Filter findings in Checkup (`/manage?view=checkup`) or send a historical regression proposal to Review practices for local inspection. |
 | Guide `/guide` | Find an existing feature by name or symbol, inspect its source, review changed files and see what the local server is handling. |
 
-Use **Ask** or press `/` on another page to ask in place. Backread uses the selected session or asks you to choose. Questions combine built-in local views. They cannot start an agent, rescan or edit settings. [Examples and limits](human/quickstart.md#ask-about-a-session)
+Use **Look up records** or press `/` on another page to ask in place. Backread uses the selected session or asks you to choose. Questions combine built-in local views. They cannot start an agent, rescan or edit settings. [Examples and limits](human/quickstart.md#ask-about-a-session)
 
-[Recent work](human/recent-work.md) loads on open and manual refresh, supporting local synthesis and private HTML exports. Overview → Activity polls recent events every 15 seconds while visible. The searchable archive updates when you choose Sync. Browsing and syncing do not invoke a model. Click `?` in the top bar for the in-app Guide (`/guide`). [Data sources and replay](human/architecture.md)
+[Recent work](human/recent-work.md) loads on open and manual refresh, supporting local synthesis and private HTML exports. Overview → Activity polls recent events every 15 seconds while visible. The searchable archive updates when you choose Sync. Search and sync run without a model. Session review uses a compatible on-device model when installed to summarize nearby turns. Summaries stay on this computer. Click `?` in the top bar for the in-app Guide (`/guide`). [Data sources and replay](human/architecture.md)
 
 The previous name was Agent Lens. Existing settings, databases, `AGENT_LENS_*` variables, `scripts/lens` and the installed `agent-lens` command remain compatible. No data migration is required.
 

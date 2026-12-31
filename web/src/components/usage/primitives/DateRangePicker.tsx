@@ -58,7 +58,11 @@ export function DateRangePicker({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        wrapRef.current?.querySelector<HTMLButtonElement>(".usg-dp-trigger")?.focus({ preventScroll: true });
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKey);
@@ -85,19 +89,6 @@ export function DateRangePicker({
     const next = new Date(viewYear, viewMonth + delta, 1);
     setViewYear(next.getFullYear());
     setViewMonth(next.getMonth());
-  };
-
-  const applyPreset = (days: number) => {
-    const end = new Date();
-    const start = new Date();
-    start.setDate(end.getDate() - (days - 1));
-    const sIso = isoFromDate(start);
-    const eIso = isoFromDate(end);
-    setDraftStart(sIso);
-    setDraftEnd(eIso);
-    setPickingEnd(false);
-    setOpen(false);
-    onApply(sIso, eIso);
   };
 
   const applyThisMonth = () => {
@@ -140,7 +131,17 @@ export function DateRangePicker({
         aria-expanded={open}
         aria-haspopup="dialog"
         data-slot="usage-date-trigger"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          if (!open) {
+            setDraftStart(startDate);
+            setDraftEnd(endDate);
+            setPickingEnd(false);
+            setHoverDay(null);
+            setViewYear(initialMonth.getFullYear());
+            setViewMonth(initialMonth.getMonth());
+          }
+          setOpen(v => !v);
+        }}
       >
         <CalendarDays size={13} aria-hidden="true" />
         <span className="mono">
@@ -156,18 +157,6 @@ export function DateRangePicker({
           data-slot="usage-date-popover"
         >
           <div className="usg-dp-presets">
-            <button type="button" className="usg-dp-preset" onClick={() => applyPreset(1)}>
-              {t("usage.range.today", undefined, locale)}
-            </button>
-            <button type="button" className="usg-dp-preset" onClick={() => applyPreset(7)}>
-              {t("usage.range.7d", undefined, locale)}
-            </button>
-            <button type="button" className="usg-dp-preset" onClick={() => applyPreset(14)}>
-              {t("usage.range.14d", undefined, locale)}
-            </button>
-            <button type="button" className="usg-dp-preset" onClick={() => applyPreset(30)}>
-              {t("usage.range.30d", undefined, locale)}
-            </button>
             <button type="button" className="usg-dp-preset" onClick={applyThisMonth}>
               {t("usage.dp.thisMonth", undefined, locale)}
             </button>
@@ -212,6 +201,8 @@ export function DateRangePicker({
                   key={cell.iso}
                   type="button"
                   disabled={isFuture}
+                  aria-label={cell.iso}
+                  aria-pressed={isStart || isEnd || isBetween}
                   className={`usg-dp-day${isStart || isEnd ? " is-edge" : ""}${isBetween ? " is-mid" : ""}${isToday ? " is-today" : ""}`}
                   onMouseEnter={() => {
                     if (pickingEnd && !isFuture) setHoverDay(cell.iso);

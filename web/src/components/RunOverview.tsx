@@ -2,7 +2,8 @@ import { useId, useState } from "react";
 import { ChevronDown, Clock3 } from "lucide-react";
 import { useLocale } from "../i18n/locale";
 import type { RunUsageRow, SessionDetailResponse, ToolUsageItem } from "../types/lens";
-import { RunCoverage, RunGaps, hasGaps, runDuration } from "./RunEvidence";
+import { formatMonthDayTime23 } from "../utils/timeLabels";
+import { RunCoverage, RunGaps, hasGaps, runDuration, runTotals } from "./RunEvidence";
 
 type Run = Pick<
   SessionDetailResponse,
@@ -31,10 +32,6 @@ type Props = {
 const kinds: Kind[] = ["skill", "rule", "mcp", "plugin"];
 const evidence: RunUsageRow["evidence"][] = ["call", "script", "read", "context", "linked", "resource"];
 
-function stamp(ms: number) {
-  const date = new Date(ms);
-  return `${date.getMonth() + 1}/${date.getDate()} ${date.toTimeString().slice(0, 5)}`;
-}
 function sum(items: ToolUsageItem[] | undefined) {
   return items?.reduce((n, r) => n + r.count, 0) ?? 0;
 }
@@ -50,13 +47,11 @@ export function RunOverview({ data, onTurn, onTool, onResource }: Props) {
   const toggle = (key: Layer | Kind) => setOpen((current) => (current === key ? null : key));
   const base = useId();
   const turns = data.turns ?? [];
-  const outer = data.toolUsage?.length ? sum(data.toolUsage) : turns.reduce((n, t) => n + t.toolCallCount, 0);
+  const { calls: outer, label, time, partial: pending } = runTotals(data, zh);
   const inner = sum(data.nestedToolUsage);
   const window = data.runWindow;
   const active = data.sourceApp === "antigravity";
   const observed = data.sourceApp === "claude" || data.sourceApp === "pi";
-  const pending = data.evidencePartial || turns.some((t) => t.durationPartial);
-  const seconds = data.durationSec ?? turns.reduce((n, t) => n + (t.durationSec || 0), 0);
   const span = window ? (window.endMs - window.startMs) / 1000 : 0;
   const categories: Record<Kind, string> = zh
     ? { rule: "规则", skill: "Skill", mcp: "MCP", plugin: "插件" }
@@ -188,26 +183,11 @@ export function RunOverview({ data, onTurn, onTool, onResource }: Props) {
       <RunCoverage detail={data} />
       <div className="run-metrics">
         <div>
-          <span>
-            {active
-              ? zh
-                ? "活跃用时"
-                : "Active time"
-              : observed
-                ? zh
-                  ? "记录用时"
-                  : "Recorded time"
-                : zh
-                  ? "累计用时"
-                  : "Time in turns"}
-          </span>
-          <b data-stat="duration">
-            {seconds >= 1 && pending ? "≥ " : ""}
-            {runDuration(seconds, zh)}
-          </b>
+          <span>{label}</span>
+          <b data-stat="duration">{time}</b>
         </div>
         <div>
-          <span>{zh ? "轮次" : "Turns"}</span>
+          <span>{zh ? "运行轮次" : "Run turns"}</span>
           <b data-stat="turns">{turns.length ? fmt(turns.length) : "—"}</b>
         </div>
         {meter(
@@ -252,7 +232,7 @@ export function RunOverview({ data, onTurn, onTool, onResource }: Props) {
         {window && span > 0 ? (
           <span>
             <Clock3 size={13} />
-            {stamp(window.startMs)} – {stamp(window.endMs)} · {zh ? "跨度 " : "Span "}
+            {formatMonthDayTime23(new Date(window.startMs), zh)} – {formatMonthDayTime23(new Date(window.endMs), zh)} · {zh ? "跨度 " : "Span "}
             {runDuration(span, zh)}
           </span>
         ) : (
@@ -281,8 +261,8 @@ export function RunOverview({ data, onTurn, onTool, onResource }: Props) {
                   ? "累计用时为每轮有记录的用时之和。未结束的轮次只计到最近记录。"
                   : "Time in turns sums recorded turn durations. Open turns only count up to the latest record."}
             {zh
-              ? "跨度包含轮次之间的等待。— 表示未见可核实的数据。"
-              : " Span includes time between turns. A dash means evidence is unavailable."}
+              ? "跨度包含轮次之间的等待。运行轮次按执行记录统计，对话轮次按原文统计。— 表示未见可核实的数据。"
+              : " Span includes time between turns. Run turns come from execution records. Conversation turns come from the transcript. A dash means evidence is unavailable."}
           </p>
           {!!inner && (
             <p>

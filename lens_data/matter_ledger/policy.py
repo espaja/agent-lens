@@ -613,7 +613,7 @@ def verify_session_ref(
     ref: str, *, environ: Optional[Mapping[str, str]] = None,
     require_turn: bool = False, allow_native: bool = False,
 ) -> None:
-    """Validate the reference shape and, when available, the imported turn."""
+    """Validate the requested turn, or the first visible input for a session link."""
     import re
     import sqlite3
     from contextlib import closing
@@ -631,11 +631,13 @@ def verify_session_ref(
             row = db.execute("SELECT turns FROM conversations WHERE id=?", (match[1],)).fetchone()
         if row and row[0] >= int(match[2] or 1):
             return
-    if allow_native and match[2]:
+    if allow_native:
         from lens_data.session_archive import verified_native_item
 
         home = Path((environ or os.environ).get("HOME") or Path.home())
-        if verified_native_item(home, match[1], int(match[2])):
+        # A whole-session link may be newer than the last import. Check that
+        # session locally without turning the link into a citation of turn 1.
+        if verified_native_item(home, match[1], int(match[2] or 1)):
             return
     raise RefVerificationError("Import the conversation and choose an existing turn")
 

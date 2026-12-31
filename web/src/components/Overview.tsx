@@ -1,25 +1,19 @@
+import { useReadEffect } from "../api/useReadEffect";
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, Clock3, RefreshCw } from "lucide-react";
 import {
-  advanceNavToken,
-  clearCommitStaging,
   consumeNavHandoff,
   consumeNavHandoffSync,
   getNavToken,
   hasUrlMockStateParam,
-  raceShort,
-  startNavHandoffFetch,
 } from "../api/bootFetch";
 import { fetchCheckupSummary } from "../api/checkupClient";
 import { useLocale } from "../i18n/locale";
-import {
-  cancelPendingPostSettlePreload,
-  preloadOverviewMode,
-  useRouteChunkState,
-} from "../routeRegistry";
+import { useRouteChunkState } from "../routeRegistry";
 import type { CheckupSummary } from "../types/checkup";
-import { readUsagePreferences } from "./usage/preferences";
 import type { OverviewProps } from "./ToolTrace";
+import type { ActivityVisit } from "./OverviewActivity";
+import type { UsageDashboardProps } from "./usage/UsageDashboard";
 
 function formatClock(value: string): string {
   const date = new Date(value);
@@ -33,7 +27,14 @@ export const Overview = memo(function Overview({
   onSession,
   onSessionContext,
   onOpenCheckup,
-}: OverviewProps) {
+  usageVisit,
+  activityVisit,
+  viewMode,
+}: OverviewProps & {
+  viewMode: "recent" | "activity" | "usage";
+  usageVisit: Omit<UsageDashboardProps, "mockState">;
+  activityVisit: ActivityVisit;
+}) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const mountNavTokenRef = useRef<number>(getNavToken());
@@ -52,42 +53,17 @@ export const Overview = memo(function Overview({
     lastUpdatedIso: string;
   }>({ hasAnyError: false, lastUpdatedIso: "" });
 
-  const initialMode = (): "recent" | "activity" | "usage" => {
-    if (typeof window === "undefined") return "recent";
-    const v = new URLSearchParams(window.location.search).get("view")?.trim().toLowerCase();
-    if (v === "usage") return "usage";
-    if (v === "activity") return "activity";
-    return "recent";
-  };
-
-  const [viewMode, setViewMode] = useState<"recent" | "activity" | "usage">(initialMode);
-  const [pressedMode, setPressedMode] = useState<"recent" | "activity" | "usage">(initialMode);
-  const modeSwitchSeqRef = useRef(0);
-  const pendingModeCommitTokenRef = useRef(0);
-
-  // Flush staged handoffs synchronously right AFTER the switched sub-view commits
-  // (0 ms post-mount retention, 0 duplicate Activity/Usage API fetches!)
+  const usageMode = viewMode === "usage";
+  const reading = viewMode === "recent";
+  const showActivity = viewMode === "activity";
+  const root = useRef<HTMLDivElement>(null);
+  const previousMode = useRef(viewMode);
   useLayoutEffect(() => {
-    const tok = pendingModeCommitTokenRef.current;
-    if (tok) {
-      pendingModeCommitTokenRef.current = 0;
-      clearCommitStaging(tok);
-    }
+    if (previousMode.current !== viewMode) root.current?.parentElement?.scrollTo({ top: 0 });
+    previousMode.current = viewMode;
   }, [viewMode]);
 
-  const usageMode =
-    viewMode === "usage" &&
-    (!mockState ||
-      (typeof window !== "undefined" &&
-        new URLSearchParams(window.location.search).get("view") === "usage"));
-  const reading = !mockState && viewMode === "recent";
-  const showActivity = !reading && !usageMode;
-
-  const activeSubChunkKey = reading
-    ? "overview-recent"
-    : usageMode
-      ? "overview-usage"
-      : "overview-activity";
+  const activeSubChunkKey = reading ? "overview-recent" : usageMode ? "overview-usage" : "overview-activity";
 
   const {
     Component: ActiveSubView,
@@ -95,66 +71,7 @@ export const Overview = memo(function Overview({
     retry: retrySubChunk,
   } = useRouteChunkState(activeSubChunkKey);
 
-  const selectViewMode = (next: "recent" | "activity" | "usage") => {
-    cancelPendingPostSettlePreload();
-    const seq = ++modeSwitchSeqRef.current;
-    setPressedMode(next);
-
-    if (typeof window !== "undefined" && !mockState) {
-      const params = new URLSearchParams(window.location.search);
-      if (next !== "activity" && params.get("panel") === "cleared") params.delete("panel");
-      if (next !== "usage") {
-        params.delete("range");
-        params.delete("currency");
-      }
-      params.set("view", next);
-      const qs = params.toString();
-      const url = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
-      if (url !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
-        window.history.replaceState(window.history.state, "", url);
-      }
-    }
-
-    if (next === viewMode) {
-      // Cancel & evict any pending mode-switch handoffs immediately (B1)
-      advanceNavToken();
-      return;
-    }
-    const navToken = advanceNavToken();
-    const chunkPromise = preloadOverviewMode(next);
-
-    if (!mockState && !hasUrlMockStateParam() && (next === "usage" || next === "activity")) {
-      const dataPromise =
-        next === "usage"
-          ? (() => {
-              const initialRange = readUsagePreferences().range;
-              const url = `/api/usage?range=${encodeURIComponent(initialRange)}&limit=50`;
-              return startNavHandoffFetch(url, navToken);
-            })()
-          : (() => {
-              // Fire bridge capabilities in parallel without delaying Activity mount
-              void startNavHandoffFetch("/api/bridge/capabilities", navToken);
-              return Promise.all([
-                startNavHandoffFetch("/api/activity", navToken),
-                startNavHandoffFetch("/api/attention", navToken),
-                startNavHandoffFetch("/api/matters", navToken),
-              ]);
-            })();
-
-      void raceShort(Promise.all([chunkPromise, dataPromise]), 55).then(() => {
-        if (seq === modeSwitchSeqRef.current) {
-          pendingModeCommitTokenRef.current = navToken;
-          setViewMode(next);
-        }
-      });
-      return;
-    }
-
-    pendingModeCommitTokenRef.current = navToken;
-    setViewMode(next);
-  };
-
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     if (skipInitialCheckupRef.current && tick === 0 && !mockState) {
       skipInitialCheckupRef.current = false;
       return;
@@ -191,10 +108,6 @@ export const Overview = memo(function Overview({
       onSession(id, false, undefined, turn, citation),
     [onSession],
   );
-  const handleUsageOpenSession = useCallback(
-    (sessionId: string, turn?: "latest") => onSession(sessionId, false, undefined, turn),
-    [onSession],
-  );
 
   const checkupReminder = !usageMode && checkup?.overdue && !checkupDismissed && onOpenCheckup && (
     <div className="br-checkup-banner" role="status" data-slot="checkup-overdue-banner">
@@ -205,11 +118,9 @@ export const Overview = memo(function Overview({
             ? zh
               ? `距离上次每周体检已超过 ${Math.floor(checkup.ageDays ?? 7)}\u00A0天，建议到配置页复核一次。`
               : `Last weekly checkup was ${Math.floor(checkup.ageDays ?? 7)} days ago (over 7 days).`
-            : showActivity
-              ? (zh ? "本周尚未体检" : "No weekly checkup yet")
-              : zh
-                ? "尚未运行每周环境与 AI 治理体检，可随时在配置页生成只读快照。"
-                : "Weekly environment & AI governance checkup has not been run yet."}
+            : zh
+              ? "本周尚未体检"
+              : "No weekly checkup yet"}
         </span>
       </div>
       <div className="br-checkup-banner-actions">
@@ -229,41 +140,19 @@ export const Overview = memo(function Overview({
   );
 
   return (
-    <div className={reading ? "br-overview br-reading" : showActivity ? "br-overview br-activity-view" : "br-overview"}>
-      <header className="br-between br-heading">
-        <h1 className={mockState ? undefined : "br-title-accessible"}>
-          {zh ? "工作概览" : "Work overview"}
-        </h1>
-        {!mockState && (
-          <div role="group" className="rw-tabs" aria-label={zh ? "概览视角" : "Overview mode"}>
-            <button
-              aria-pressed={pressedMode === "recent"}
-              onPointerOver={() => void preloadOverviewMode("recent")}
-              onFocus={() => void preloadOverviewMode("recent")}
-              onClick={() => selectViewMode("recent")}
-            >
-              {zh ? "近期工作" : "Recent work"}
-            </button>
-            <button
-              aria-pressed={pressedMode === "activity"}
-              onPointerOver={() => void preloadOverviewMode("activity")}
-              onFocus={() => void preloadOverviewMode("activity")}
-              onClick={() => selectViewMode("activity")}
-            >
-              {zh ? "活动记录" : "Activity"}
-            </button>
-            <button
-              aria-pressed={pressedMode === "usage"}
-              data-overview-tab="usage"
-              onPointerOver={() => void preloadOverviewMode("usage")}
-              onFocus={() => void preloadOverviewMode("usage")}
-              onClick={() => selectViewMode("usage")}
-            >
-              {zh ? "用量统计" : "Usage"}
-            </button>
-          </div>
-        )}
-        {!usageMode && (
+    <div
+      ref={root}
+      className={
+        reading
+          ? "br-overview br-reading"
+          : showActivity
+            ? "br-overview br-activity-view"
+            : "br-overview br-usage"
+      }
+    >
+      {!usageMode && (
+        <header className="br-between br-heading">
+          <h1>{reading ? (zh ? "工作回顾" : "Recent work") : zh ? "运行动态" : "Activity"}</h1>
           <button
             className="br-refresh"
             disabled={busy}
@@ -281,24 +170,25 @@ export const Overview = memo(function Overview({
                   : "Updates every 15 seconds while visible"
             }
           >
-            <span className={!busy && !activityStatus.hasAnyError ? "br-updated-time" : undefined}>{busy
-              ? zh
-                ? "正在读取"
-                : "Reading"
-              : !reading && activityStatus.hasAnyError
+            <span className={!busy && !activityStatus.hasAnyError ? "br-updated-time" : undefined}>
+              {busy
                 ? zh
-                  ? "重试"
-                  : "Retry"
-                : reading
+                  ? "正在读取"
+                  : "Reading"
+                : !reading && activityStatus.hasAnyError
                   ? zh
-                    ? "重新读取"
-                    : "Refresh"
-                  : (zh ? "更新于 " : "Updated ") + formatClock(activityStatus.lastUpdatedIso)}</span>
+                    ? "重试"
+                    : "Retry"
+                  : reading
+                    ? zh
+                      ? "重新读取"
+                      : "Refresh"
+                    : (zh ? "更新于 " : "Updated ") + formatClock(activityStatus.lastUpdatedIso)}
+            </span>
             <RefreshCw size={14} />
           </button>
-        )}
-      </header>
-      {reading && checkupReminder}
+        </header>
+      )}
       {!ActiveSubView ? (
         subChunkError ? (
           <div role="alert" className="rw-blank">
@@ -315,9 +205,10 @@ export const Overview = memo(function Overview({
       ) : reading ? (
         <ActiveSubView tick={tick} onBusy={handleBusy} jump={handleRecentJump} />
       ) : usageMode ? (
-        <ActiveSubView mockState={mockState} onOpenSession={handleUsageOpenSession} />
+        <ActiveSubView mockState={mockState} {...usageVisit} />
       ) : showActivity ? (
         <ActiveSubView
+          activityVisit={activityVisit}
           mockState={mockState}
           tick={tick}
           onBusy={handleBusy}
@@ -327,7 +218,7 @@ export const Overview = memo(function Overview({
           onSessionContext={onSessionContext}
         />
       ) : null}
-      {showActivity && checkupReminder}
+      {checkupReminder}
     </div>
   );
 });

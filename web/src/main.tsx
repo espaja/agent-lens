@@ -16,6 +16,8 @@ import "./styles/usage.css";
 import "./styles/recent-work.css";
 import "./styles/reading-story.css";
 import "./styles/session-page.css";
+import "./styles/session-review.css";
+import "./styles/compaction-review.css";
 import "./styles/replay.css";
 import "./styles/ask.css";
 import "./styles/run-overview.css";
@@ -28,7 +30,7 @@ import {
   raceShort,
   startNavHandoffFetch,
 } from "./api/bootFetch";
-import { isQuestionView, loadInitialRoute, resolveRoute } from "./routeRegistry";
+import { resolveOverviewMode, loadInitialRoute, resolveRoute } from "./routeRegistry";
 import { readUsagePreferences } from "./components/usage/preferences";
 
 function kickInitialRouteFetches(
@@ -40,8 +42,8 @@ function kickInitialRouteFetches(
   const params = new URLSearchParams(search || "");
   const route = resolveRoute(pathname);
   if (route === "overview") {
-    if (isQuestionView(search)) return null;
-    const view = params.get("view")?.trim().toLowerCase();
+    const view = resolveOverviewMode(search);
+    if (view === "ask") return null;
     const checkupP = startNavHandoffFetch("/api/checkup?view=summary", navToken);
     if (view === "usage") {
       const range = readUsagePreferences().range;
@@ -98,8 +100,6 @@ function kickInitialRouteFetches(
     void startNavHandoffFetch("/api/manage/usage-telemetry", navToken);
     const invBoot = peekBootFetchPromise("/api/manage/inventory?usage=0");
     const critical: Promise<unknown>[] = [
-      startNavHandoffFetch("/api/observer/status", navToken),
-      startNavHandoffFetch("/api/bridge/capabilities", navToken),
       startNavHandoffFetch("/api/checkup?view=summary", navToken),
     ];
     if (invBoot) critical.push(invBoot);

@@ -1,3 +1,4 @@
+.br-ask-stage { flex: 1; min-height: 0; }
 .br-overview {
   max-width: 1080px;
   margin-inline: auto;
@@ -535,70 +536,24 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.br-heading .rw-tabs { margin-bottom: 0; }
 .br-reading .br-heading { margin-bottom: var(--space-3); }
-.br-reading .br-heading .rw-tabs button { font-size: var(--text-title); }
 
-.br-checkup-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-  margin-bottom: var(--space-4);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--status-blocked-border);
-  background: var(--status-blocked-soft);
-  color: var(--status-blocked-ink);
-  font-size: var(--text-caption);
-}
-
-.br-checkup-banner-copy {
+.br-checkup-banner, .br-checkup-banner-copy, .br-checkup-banner-actions {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  min-width: 0;
-  flex: 1 1 240px;
-  overflow-wrap: anywhere;
 }
-
-.br-checkup-banner-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  flex-shrink: 0;
-}
-
-.br-overview .br-checkup-banner button {
-  color: var(--status-blocked-ink);
+.br-checkup-banner {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  margin-top: var(--space-6);
+  padding-top: var(--space-3);
+  border-top: var(--line);
+  color: var(--text-muted);
   font-size: var(--text-caption);
 }
-
-.br-overview .br-checkup-banner .br-checkup-cta {
-  border: 1px solid var(--status-blocked-border);
-  background: var(--surface-card);
-  padding: var(--space-1) var(--space-2);
-}
-
-.br-activity-view .br-checkup-banner {
-  gap: var(--space-1);
-  margin: var(--space-6) 0 0;
-  border: 0;
-  padding: 0;
-  background: none;
-  color: var(--text-muted);
-}
-.br-activity-view .br-checkup-banner .br-checkup-cta,
-.br-activity-view .br-checkup-banner button {
-  color: var(--text-secondary);
-  border: 0;
-  background: transparent;
-}
-
-.br-activity-view .br-checkup-banner-copy {
-  flex-basis: auto;
-}
+.br-checkup-banner-copy { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.br-overview .br-checkup-banner button { font-size: var(--text-caption); }
 .br-priority .br-meta {
   overflow: hidden;
   white-space: nowrap;
@@ -614,3 +569,203 @@
 .br-review-next { justify-content: space-between; padding-block: var(--space-2); color: var(--text-secondary); }
 .br-review-next button, .br-review-more { min-height: 32px; font-weight: 500; color: var(--text-primary); }
 .br-review-next button:hover, .br-review-more:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* Keep the decision and both receipts together, even for errors older than the call strip. */
+.br-session-trace:has(.br-error-inspector) {
+  max-width: none;
+  margin: 0;
+}
+.br-error-inspector {
+  container-type: inline-size;
+  padding: var(--space-3) var(--space-5) var(--space-5);
+}
+.br-session-trace .br-error-inspector {
+  border: 0;
+  border-radius: 0;
+  border-bottom: var(--line);
+}
+.br-failure-review > header,
+.br-failure-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+}
+.br-failure-review > header {
+  margin-bottom: var(--space-3);
+}
+.br-failure-review > header strong {
+  color: var(--text-primary);
+  font-size: var(--text-body);
+  font-weight: 550;
+}
+.br-failure-review > header > button {
+  margin-left: auto;
+}
+.br-failure-notice {
+  min-height: 75px;
+  font-size: var(--text-body);
+}
+.br-failure-body {
+  display: grid;
+  grid-template-columns: clamp(240px, 27cqi, 292px) minmax(0, 1fr);
+  column-gap: var(--space-8);
+}
+.br-failure-body[data-single="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.br-failure-select { display: none; }
+.br-failure-list {
+  position: relative;
+  overflow-y: auto;
+  max-height: 235px;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.br-failure-list button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  min-height: 39px;
+  padding: var(--space-2) var(--space-3);
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.br-failure-list button > svg:first-child { color: var(--status-blocked-ink); }
+.br-failure-list button > svg.br-recovered { color: var(--status-ready-ink); }
+.br-failure-list button > svg:last-child { visibility: hidden; }
+.br-failure-list button span:nth-child(3) {
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+  font-weight: 400;
+}
+.br-failure-list button[aria-pressed="true"] {
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.br-failure-list button[aria-pressed="true"] > svg:last-child { visibility: visible; }
+.br-failure-list button:focus-visible { outline-offset: -2px; }
+.br-failure-outcome {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+  padding: var(--space-2) 0;
+}
+.br-failure-body[data-single="false"] .br-failure-outcome {
+  padding-left: var(--space-8);
+  border-left: var(--line);
+}
+.br-failure-outcome h3 {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-title);
+  font-weight: 600;
+  color: var(--status-blocked-ink);
+}
+.br-failure-outcome h3[data-ok="true"] { color: var(--status-ready-ink); }
+.br-failure-outcome ol {
+  list-style: none;
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-4) 0 0;
+  padding: 0;
+}
+.br-failure-outcome li {
+  display: grid;
+  grid-template-columns: 19px minmax(0, 1fr);
+  gap: var(--space-2);
+  position: relative;
+}
+.br-event-mark {
+  position: relative;
+  width: 7px;
+  height: 7px;
+  margin: 6px auto 0;
+  background: var(--status-blocked-border);
+  border-radius: 50%;
+}
+.br-failure-outcome li[data-ok="true"] .br-event-mark { background: var(--status-ready-border); }
+.br-failure-outcome li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 16px;
+  bottom: -15px;
+  border-left: 1px solid var(--border-subtle);
+}
+.br-failure-outcome li p {
+  color: var(--text-primary);
+  line-height: var(--leading-normal);
+  text-wrap: pretty;
+}
+.br-receipt-facts {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  padding-top: 3px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-size: var(--text-caption);
+}
+.br-receipt-facts code { font: inherit; font-family: var(--font-mono); }
+.br-failure-outcome .br-failure-advice {
+  font-size: var(--text-body);
+  color: var(--text-secondary);
+  margin: var(--space-3) 0 0 27px;
+  max-width: var(--measure-prose);
+  line-height: var(--leading-relaxed);
+  text-wrap: pretty;
+}
+.br-failure-outcome .br-actions {
+  margin-top: 0;
+  padding: var(--space-4) 0 0 27px;
+}
+.br-failure-outcome .br-follow-up { border-color: transparent; }
+.br-error-inspector .br-related { margin: var(--space-3) 0 0; }
+
+@container (max-width: 700px) {
+  .br-failure-review > header {
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+  }
+  .br-failure-body { display: block; }
+  .br-failure-list { display: none; }
+  .br-failure-select {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    text-overflow: ellipsis;
+    font: inherit;
+    font-size: var(--text-body);
+    color: var(--text-primary);
+    background: var(--surface-subtle);
+    border: var(--line);
+    border-radius: var(--radius-md);
+    padding-inline: var(--space-2);
+    height: 40px;
+    margin-bottom: var(--space-3);
+  }
+  .br-failure-body[data-single="false"] .br-failure-outcome {
+    padding-left: 0;
+    border-left: none;
+  }
+  .br-failure-outcome .br-actions { padding-left: 0; }
+  .br-failure-outcome .br-actions button { min-height: 40px; }
+  .br-receipt-facts { column-gap: var(--space-2); }
+}
+@container (max-width: 380px) {
+  .br-failure-review > header > span { order: 1; flex-basis: 100%; }
+  .br-failure-review > header > button { min-height: 36px; padding-inline-end: 0; }
+}

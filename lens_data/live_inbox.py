@@ -17,9 +17,9 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 import time
-from collections import OrderedDict
 from contextlib import closing
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
@@ -1166,43 +1166,54 @@ def without_prompts(
     }
 
 
-# Reuse only the normalized contents of an unchanged, revalidated local file.
-# Always reconstruct the open set from the current directories and database.
-_PENDING_FILES: OrderedDict = OrderedDict()
+# A scan touches every file in order. An LRU smaller than the inbox evicts
+# every entry just before its next use. Retain a bounded slice of the last
+# complete scan instead, dropping missing files on the next successful read.
+_PENDING_BUDGET = 48 * 1024 * 1024
+_PENDING_FILES: dict[tuple, tuple[dict, int]] = {}
 _PENDING_LOCK = threading.Lock()
 
 
-def _pending_file(directory: pathlib.Path, fd: int, name: str) -> Dict[str, Any]:
+def _pending_file(directory: pathlib.Path, fd: int, name: str, *,
+                  lifecycle_before: Optional[float]) -> tuple[tuple, tuple[dict, int]]:
     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
             or info.st_mode & 0o022 or info.st_size > MAX_OBSERVATION_BYTES):
         raise ValueError("incomplete inbox")
-    sig = (directory, name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
-    with _PENDING_LOCK:
-        hit = _PENDING_FILES.get(sig)
-        if hit is not None:
-            _PENDING_FILES.move_to_end(sig)
-            return hit.copy()
+    historical = lifecycle_before is not None and info.st_mtime <= lifecycle_before
+    sig = (directory, name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size, historical)
+    hit = _PENDING_FILES.get(sig)
+    if hit is not None:
+        return sig, hit
     raw, _, error = _read_regular_file_bounded(name, dir_fd=fd, max_bytes=MAX_OBSERVATION_BYTES, expected=info)
     if error or not raw:
         raise ValueError("invalid event")
-    obs, reason = normalize_observation(json.loads(raw), received_ts=info.st_mtime)
+    obs, reason = normalize_observation(json.loads(raw), received_ts=info.st_mtime, lifecycle_only=historical)
     if reason or not obs:
         raise ValueError("invalid event")
     proc = obs.pop("process", None) or {}
     obs.update(rawSessionKey=obs["sessionKey"], sessionKey=obs.pop("canonicalSessionKey"),
                receivedTs=info.st_mtime, pid=proc.get("pid"), pidStart=proc.get("startIdentity", ""),
                bootId=proc.get("bootIdentity", ""))
-    with _PENDING_LOCK:
-        _PENDING_FILES[sig] = obs.copy()
-        if len(_PENDING_FILES) > 4096:
-            _PENDING_FILES.popitem(last=False)
-    return obs
+    # Normalized fields are scalars. Allow for the signature, mapping slot
+    # and entry tuple, and count every string even if shared between files.
+    size = 512 + sys.getsizeof(name) + sys.getsizeof(obs) + sum(map(sys.getsizeof, obs.values()))
+    return sig, (obs, size)
 
 
-def _pending_observations(root: pathlib.Path, now: float) -> List[Dict[str, Any]]:
+def _pending_observations(root: pathlib.Path, now: float, *, metadata_only_ends: bool = False) -> List[Dict[str, Any]]:
     """Read all lifecycle records, even when a close falls outside the recent activity window."""
+    # Serialize just the directory scans. Every caller still reconstructs
+    # lifecycle ordering, freshness and closures from its own fresh listing.
+    with _PENDING_LOCK:
+        return _scan_pending(root, now, now - STALE_LIVE_TTL_SEC if metadata_only_ends else None)
+
+
+def _scan_pending(root: pathlib.Path, now: float, lifecycle_before: Optional[float]) -> List[Dict[str, Any]]:
+    global _PENDING_FILES
     events: List[Dict[str, Any]] = []
+    retained = {}
+    remaining = _PENDING_BUDGET
     for sub in ("pending", "processing"):
         directory = root / sub
         if not _is_safe_existing_or_absent_dir(directory):
@@ -1216,11 +1227,16 @@ def _pending_observations(root: pathlib.Path, now: float) -> List[Dict[str, Any]
             for name in os.listdir(fd):
                 if not name.endswith(".json") or name.startswith("."):
                     continue
-                obs = _pending_file(directory, fd, name)
+                sig, entry = _pending_file(directory, fd, name, lifecycle_before=lifecycle_before)
+                obs, size = entry
+                if size <= remaining:
+                    retained[sig] = entry
+                    remaining -= size
                 if obs["eventType"] in _PROMPT_EVENTS or obs["receivedTs"] > now - STALE_LIVE_TTL_SEC:
-                    events.append(obs)
+                    events.append(obs.copy())
         finally:
             os.close(fd)
+    _PENDING_FILES = retained
     return events
 
 
@@ -1233,6 +1249,7 @@ def read_live_observations(
     closed_prompts: Optional[List[Dict[str, Any]]] = None,
     on_end: Optional[Callable[[Optional[dict], dict], None]] = None,
     new_invocation: Optional[Callable[[dict, dict], bool]] = None,
+    metadata_only_ends: bool = False,
 ) -> Dict[str, Any]:
     """Strictly read-only query of live_inbox/events.db grouped by canonical (source, session_key)."""
     root = inbox_root(agent_lens_home)
@@ -1245,7 +1262,7 @@ def read_live_observations(
 
     eff_now = float(now_ts) if now_ts is not None else time.time()
     try:
-        pending = _pending_observations(root, eff_now) if include_pending else []
+        pending = _pending_observations(root, eff_now, metadata_only_ends=metadata_only_ends) if include_pending else []
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         # A skipped event might be the very one that closed a prompt.
         return {"ok": False, "available": False, "status": status, "sessions": [], "error": "incomplete_inbox"}

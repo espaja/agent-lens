@@ -77,7 +77,9 @@ def _reason(text, code, failed):
 class Trace:
     """Match results by native call ID. Without an ID, keep ambiguous failures separate."""
 
-    def __init__(self):
+    def __init__(self, *, format_timestamps=True, review=None):
+        self.format_timestamps = format_timestamps
+        self.review = review
         self.events = []
         self.pending = {}
         self.last = ""
@@ -94,7 +96,9 @@ class Trace:
         kind = raw.get("type")
         data = raw.get("payload") if isinstance(raw.get("payload"), dict) else {}
         sub = data.get("type")
-        _stamp_cache = None
+        if self.review is not None:
+            self.review.begin(raw, self.start)
+        _stamp_cache = None if self.format_timestamps else ""
 
         def _get_stamp():
             nonlocal _stamp_cache
@@ -109,6 +113,8 @@ class Trace:
                 item["step"] = self.step
             item["key"] = f"{self.start}.{len(self.events) - before}"
             self.events.append(item)
+            if self.review is not None:
+                self.review.call(item, block)
             key = block.get("call_id") or block.get("id")
             if key:
                 self.pending[str(key)] = (item, turn)
@@ -127,14 +133,16 @@ class Trace:
                         self.last_event, self.last = item, "result"
                         return
             reason = _reason(text, code, failed)
-            if item is None:
-                if not reason:
-                    return
+            if item is None and reason:
                 item = {"tool": _name(fallback), "at": _get_stamp()}
                 if isinstance(self.step, int):
                     item["step"] = self.step
                 item["key"] = f"{self.start}.{len(self.events) - before}"
                 self.events.append(item)
+            if self.review is not None:
+                self.review.result(item, raw, text, code, reason)
+            if item is None:
+                return
             item.update(result=reason or "returned", code=code, end=_get_stamp())
             self.last_event = item
             self.last = "failure" if reason else "result"
@@ -336,8 +344,8 @@ def _should_skip_tail_line(line: bytes) -> bool:
     return after_ts.startswith(_CODEX_NOOP_TAIL_PREFIXES)
 
 
-def _parse_tail_file_checked(path, size):
-    trace = Trace()
+def _parse_tail_file_checked(path, size, *, review=None):
+    trace = Trace(review=review)
     fd = os.open(str(path), os.O_RDONLY)
     try:
         if size > WINDOW:
@@ -367,6 +375,8 @@ def _parse_tail_file_checked(path, size):
         except (ValueError, TypeError, OverflowError, RecursionError):
             partial = True
             had_parse_error = True
+            if review is not None:
+                review.gap()
         finally:
             trace.start += len(line)
     return trace.project(partial), had_parse_error
@@ -838,9 +848,9 @@ def _recent_session_ids_light(store, limit=60):
     return ids
 
 
-def recent_exchange(store, sid: str):
-    """Read one recent session by discovery ID, never by a client-supplied path."""
-    from .session_archive import _find_codex_recent_source_fast, _find_native_source, read_messages
+def _recent_source(store, sid: str):
+    """Resolve a recent human session by discovery ID, never by a client-supplied path."""
+    from .session_archive import _find_codex_recent_source_fast, _find_native_source
 
     if not sid:
         return None
@@ -888,6 +898,15 @@ def recent_exchange(store, sid: str):
             or not source.path.resolve().is_relative_to(store.home_dir.resolve())
         ):
             return None
+    return source
+
+
+def recent_exchange(store, sid: str):
+    from .session_archive import read_messages
+
+    source = _recent_source(store, sid)
+    if not source:
+        return None
     try:
         messages, automated, malformed = read_messages(source)
     except (sqlite3.Error, OSError, ValueError, RuntimeError):

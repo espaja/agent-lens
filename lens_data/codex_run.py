@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import re
 from collections import Counter
 
 from .activity import Trace, _name
+from .compactions import Compactions
 from .codex_polls import PollReceipts
 from .run_timing import RunWindow
 from .run_usage import RunUsage
@@ -40,6 +42,7 @@ class CodexRun:
     def __init__(self, catalog, model, updated_ts, *, journal=None):
         self.window = RunWindow()
         self.journal = journal
+        self.compactions = Compactions() if journal else None
         self.usage = RunUsage(catalog)
         self.model = model
         self.turns = []
@@ -47,7 +50,10 @@ class CodexRun:
         self.start = None
         self.last = None
         self.mirror = None
-        self.trace = Trace()
+        self.has_user_command = False
+        # The journal already records millisecond timestamps. Only use the
+        # trace to match results here, without parsing and formatting dates twice.
+        self.trace = Trace(format_timestamps=False)
         self.tools = Counter()
         self.nested = Counter()
         self.exits = Counter()
@@ -76,6 +82,8 @@ class CodexRun:
         from .session_archive import codex_input
 
         role, text = codex_input(body)
+        if role == "command":
+            self.has_user_command = True
         if not role or not text or _is_noise_user_text(text) or text.startswith((
             "<environment_", "<turn_aborted", "<subagent_notification", "<SYSTEM_MESSAGE>", "<task-notification>",
         )):
@@ -216,6 +224,8 @@ class CodexRun:
         kind, sub = event.get("type"), payload.get("type")
         stamp = str(event.get("timestamp") or "")
         ts = parse_iso_timestamp(stamp)
+        if self.compactions and (kind == "compacted" or kind == "event_msg" and sub in ("context_compacted", "item_completed")):
+            self.compactions.codex(kind, payload, ts)
         self.trace.feed(event, self.current)
         if ts:
             self.last = ts
@@ -263,6 +273,29 @@ class CodexRun:
                             if call["turn"]:
                                 call["turn"].setdefault("pollEvidence", Counter())[proof] += 1
                         call["polls"] = []
+
+    def for_report(self):
+        """Isolate the fields finish() settles while the parser stays open for an append.
+
+        Settled receipts can be shared until the response is encoded. Direct
+        MCP calls can still attach resource links during finish(), so give
+        their entries private copies at the same chronological positions.
+        """
+        view = copy.copy(self)
+        view.window = copy.copy(self.window)
+        view.turns, view.current, view.direct_mcp, view.usage = copy.deepcopy(
+            (self.turns, self.current, self.direct_mcp, self.usage)
+        )
+        view.wrappers = [
+            {**call, "turn": view.turns[call["turn"]["turnIndex"] - 1]} if call["turn"] else call
+            for call in self.wrappers
+        ]
+        view.journal = copy.copy(self.journal)
+        view.journal.events = list(self.journal.events)
+        for call in view.direct_mcp:
+            if entry := call.get("entry"):
+                view.journal.events[entry["id"] - 1] = entry
+        return view
 
     def finish(self):
         for call in self.wrappers:

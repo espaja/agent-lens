@@ -22,6 +22,13 @@ import type {
   SnapshotResponse,
 } from "../types/lens";
 import { clearAllBootAndNavFetches, consumeBootOrNav, consumeNavHandoff, hasUrlMockStateParam } from "./bootFetch";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+  trackAction,
+} from "../utils/observability";
 
 const API_BASE = "/api";
 const MAX_CACHE_ENTRIES = 160;
@@ -169,15 +176,38 @@ export function createJsonHttpClient<E extends Error>(opts: {
     const reqGen = generation;
     let reqPromise: Promise<{ data: T; cacheable: boolean }> | null = null;
     reqPromise = (async (): Promise<{ data: T; cacheable: boolean }> => {
+      const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+      const corr = buildCorrelationHeaders({ Accept: "application/json" });
       try {
         const res = await fetch(url, {
-          headers: { Accept: "application/json" },
+          headers: corr.headers,
           signal: useCache ? undefined : signal,
         });
+        const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+        const resolvedCorr = extractResponseCorrelation(res, corr);
         const text = await res.text().catch(() => "");
         const parsed = parseBody(text);
-        if (!res.ok) throw opts.buildError(res.status, parsed.data);
+        if (!res.ok) {
+          const { code } = parseErrorFields(parsed.data);
+          recordApiError({
+            url,
+            status: res.status,
+            code,
+            durationMs: elapsedMs,
+            requestId: resolvedCorr.requestId,
+            traceId: resolvedCorr.traceId,
+          });
+          throw opts.buildError(res.status, parsed.data);
+        }
         if (opts.strictJson && parsed.parseError && opts.buildParseError) {
+          recordApiError({
+            url,
+            status: res.status,
+            code: "invalid_json",
+            durationMs: elapsedMs,
+            requestId: resolvedCorr.requestId,
+            traceId: resolvedCorr.traceId,
+          });
           throw opts.buildParseError(res.status, parsed.parseError);
         }
         const typed = parsed.data as T;
@@ -186,6 +216,19 @@ export function createJsonHttpClient<E extends Error>(opts: {
           setCache(url, typed);
         }
         return { data: typed, cacheable };
+      } catch (err) {
+        if (!isAbortLikeError(err) && !(err instanceof Error && "status" in err)) {
+          const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+          recordApiError({
+            url,
+            status: 0,
+            code: "network_error",
+            durationMs: elapsedMs,
+            requestId: corr.requestId,
+            traceId: corr.traceId,
+          });
+        }
+        throw err;
       } finally {
         if (useCache && pending.get(url) === reqPromise) pending.delete(url);
       }
@@ -228,16 +271,55 @@ export function createJsonHttpClient<E extends Error>(opts: {
   };
 
   const post = async <T>(url: string, body: unknown, signal?: AbortSignal, postOpts?: { invalidateCache?: boolean }): Promise<T> => {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
+    const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+    const corr = buildCorrelationHeaders({ Accept: "application/json", "Content-Type": "application/json" });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: corr.headers,
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (err) {
+      if (!isAbortLikeError(err)) {
+        const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+        recordApiError({
+          url,
+          status: 0,
+          code: "network_error",
+          durationMs: elapsedMs,
+          requestId: corr.requestId,
+          traceId: corr.traceId,
+        });
+      }
+      throw err;
+    }
+    const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+    const resolvedCorr = extractResponseCorrelation(res, corr);
     const text = await res.text().catch(() => "");
     const parsed = parseBody(text);
-    if (!res.ok) throw opts.buildError(res.status, parsed.data);
+    if (!res.ok) {
+      const { code } = parseErrorFields(parsed.data);
+      recordApiError({
+        url,
+        status: res.status,
+        code,
+        durationMs: elapsedMs,
+        requestId: resolvedCorr.requestId,
+        traceId: resolvedCorr.traceId,
+      });
+      throw opts.buildError(res.status, parsed.data);
+    }
     if (opts.strictJson && parsed.parseError && opts.buildParseError) {
+      recordApiError({
+        url,
+        status: res.status,
+        code: "invalid_json",
+        durationMs: elapsedMs,
+        requestId: resolvedCorr.requestId,
+        traceId: resolvedCorr.traceId,
+      });
       throw opts.buildParseError(res.status, parsed.parseError);
     }
     if (postOpts?.invalidateCache !== false) invalidate();
@@ -331,12 +413,32 @@ export async function fetchManageUsageTelemetry(
     const handed = await consumeNavHandoff<ManageUsageTelemetryDelta>(url, signal, opts?.navToken);
     if (handed) return handed;
   }
-  const res = await fetch(url, {
-    method: "GET",
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-    signal,
-  });
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({ Accept: "application/json" });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "GET",
+      cache: "no-store",
+      headers: corr.headers,
+      signal,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(res, corr);
   const text = await res.text().catch(() => "");
   let parsed: unknown = null;
   try {
@@ -346,6 +448,14 @@ export async function fetchManageUsageTelemetry(
   }
   if (!res.ok) {
     const { code, serverMessage } = parseErrorFields(parsed);
+    recordApiError({
+      url,
+      status: res.status,
+      code,
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     throw new ApiError(code ? `API_ERROR:${code}` : `API_ERROR_${res.status}`, {
       status: res.status,
       code,
@@ -474,8 +584,11 @@ export const fixHealthFindingsBatch = (
   signal?: AbortSignal,
 ) => http.post<HealthBatchFixResponse>(`${API_BASE}/health/fix-batch`, payload, signal);
 
-export const exportSkillBundle = (signal?: AbortSignal) =>
-  http.get<BundleExportResponse>(appendMockStateParam(`${API_BASE}/bundle/export`), signal, { cache: false });
+export const exportSkillBundle = async (signal?: AbortSignal) => {
+  const res = await http.get<BundleExportResponse>(appendMockStateParam(`${API_BASE}/bundle/export`), signal, { cache: false });
+  trackAction("bundle_export");
+  return res;
+};
 
 export const importSkillBundle = (payload: { bundle: unknown; dryRun: boolean; overwrite?: boolean }, signal?: AbortSignal) =>
   http.post<BundleImportResponse>(`${API_BASE}/bundle/import`, payload, signal, { invalidateCache: !payload.dryRun });

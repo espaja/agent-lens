@@ -24,6 +24,7 @@
 | `paths.storeDir`、`paths.backupRoot` | 已安装技能库和配置备份目录，请与技能挂载目录分开。 |
 | `localSkillRoots` | 本地技能源目录。仅有源文件不代表已安装。 |
 | `server.host`、`server.port`、`server.webPort` | 本机 API 和开发网页地址。请让 API 监听本机回环地址。 |
+| `observability` | 结构化日志级别、文件/标准错误输出开关、轮转上限、慢请求阈值（`slowRequestMs`）以及默认关闭的纯本地统计开关（`telemetryEnabled`）。 |
 | `limits`、`audit`、`github` | 预览和诊断上限、额外检查与 GitHub 客户端选项。 |
 
-路径可用 `AGENT_LENS_CODE_ROOT`、`AGENT_LENS_STORE_DIR`、`AGENT_LENS_BACKUP_ROOT` 覆盖。服务地址可用 `AGENT_LENS_HOST`、`AGENT_LENS_PORT`、`AGENT_LENS_WEB_PORT` 覆盖。运行时状态目录可用 `AGENT_LENS_HOME` 覆盖。GitHub 凭据通过环境变量提供，不要写入配置示例。
+路径可用 `AGENT_LENS_CODE_ROOT`、`AGENT_LENS_STORE_DIR`、`AGENT_LENS_BACKUP_ROOT` 覆盖。服务地址可用 `AGENT_LENS_HOST`、`AGENT_LENS_PORT`、`AGENT_LENS_WEB_PORT` 覆盖。可观测性可用 `AGENT_LENS_LOG_LEVEL`、`AGENT_LENS_LOG_FILE`、`AGENT_LENS_LOG_STDERR`、`AGENT_LENS_LOG_FORMAT`（`text` 或 `json`）、`AGENT_LENS_SLOW_REQUEST_MS`、`AGENT_LENS_TELEMETRY` 以及命令行参数 `--log-level`、`--no-log-file`、`--telemetry`、`--no-telemetry` 覆盖。运行时状态目录可用 `AGENT_LENS_HOME` 覆盖。GitHub 凭据通过环境变量提供，不要写入配置示例。

@@ -1,32 +1,15 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, CircleAlert, Terminal } from "lucide-react";
-import { fetchSnapshot } from "../api/client";
+import { fetchSnapshot, readUrlMockState } from "../api/client";
 import { useLocale } from "../i18n/locale";
 import type { MatterProfileItem } from "../types/matters";
+import type { AttentionActivityEvent as Event, AttentionSessionActivity as Activity } from "../types/attention";
 import type { SessionSummary } from "../types/lens";
 import { names, timeOf, when } from "../utils/timeLabels";
+import { ActivityFailures } from "./ActivityFailures";
 
 export { names, timeOf, when };
 
-type Event = {
-  key?: string;
-  tool: string;
-  at: string;
-  end?: string;
-  step?: number;
-  code?: number | null;
-  result: string;
-};
-type Activity = {
-  latest?: Event | null;
-  state: string;
-  streak: number;
-  partial: boolean;
-  failures: number;
-  total: number;
-  events: Event[];
-  latestFailure: Event | null;
-};
 export type Session = Pick<
   SessionSummary,
   "id" | "title" | "sourceApp" | "lastModifiedIso" | "workspaceLabel"
@@ -109,31 +92,54 @@ export function TracePanel({
   onMatter,
   onSession,
   focus,
+  onReadFailure,
+  stale: feedStale,
+  refresh,
+  preferErrors,
 }: Partial<Pick<OverviewProps, "onMatter" | "onSession">> & {
   session: Session;
   links?: MatterProfileItem[];
   focus?: string | null;
+  onReadFailure?: (turn?: number, key?: string) => void;
+  stale?: boolean;
+  refresh?: number;
+  preferErrors?: boolean;
 }) {
   const zh = useLocale() === "zh-CN";
   const a = s.activity;
   const events = a?.events ?? [];
-  const [cursor, setCursor] = useState<Event | null>(
-    () =>
-      events.find((e) => eventKey(e) === focus) ??
-      (a?.latestFailure && eventKey(a.latestFailure) === focus ? a.latestFailure : null),
-  );
-  const current = cursor
-    ? (events.find((e) => eventKey(e) === eventKey(cursor)) ?? cursor)
-    : (a?.latest ?? events.at(-1));
+  const [cursor, setCursor] = useState<Event | null>(() => events.find((e) => eventKey(e) === focus) ?? null);
+  const [chosenError, chooseError] = useState(cursor && !failed(cursor) ? undefined : focus);
+  const [showCalls, setShowCalls] = useState(() =>
+    (!!cursor && !failed(cursor)) || (!focus && !preferErrors && a?.state === "interrupted"));
+  const current = (cursor && events.find((e) => eventKey(e) === eventKey(cursor))) ??
+    a?.latest ?? events.at(-1);
   const index = current ? events.findIndex((e) => eventKey(e) === eventKey(current)) : -1;
   const lastError = a?.latestFailure;
-  const archived = s.archivedAt !== null;
-  const stale = s.archivedAt && s.archivedAt * 1000 + 1000 < Date.parse(s.lastModifiedIso);
-  const previousError = events.slice(0, index).reverse().find(failed);
-  const targetError = current && failed(current) ? previousError : lastError;
   const latest = a?.latest ?? events.at(-1);
   const alert = needsReview(s);
   const [peek, setPeek] = useState(false);
+  const canReview = !!lastError && !readUrlMockState();
+  const related = onMatter && links?.map((m) => (
+    <button className="br-related" key={m.id} onClick={() => onMatter(m.code)}>
+      {m.displayTitle}
+      <ArrowUpRight size={14} />
+    </button>
+  ));
+  if (canReview && !showCalls) {
+    return (
+      <article className="br-inspector br-error-inspector">
+        <ActivityFailures session={s} selected={chosenError} choose={chooseError}
+          onRead={onReadFailure ?? (onSession ? turn => onSession(s.id, false, undefined, turn) : undefined)}
+          stale={feedStale} refresh={refresh}
+          onTrace={() => {
+            setCursor(null);
+            setShowCalls(true);
+          }} />
+        {related}
+      </article>
+    );
+  }
   const tools = new Map<string, { count: number; last: number }>();
   events.forEach((event, i) => {
     if (event.tool === "agent" || event.tool === "command") return;
@@ -160,7 +166,7 @@ export function TracePanel({
             <strong title={current.tool}>{current.tool === "agent" ? agent(s) : current.tool}</strong>
             <span className={failed(current) ? "br-alert" : ""}>
               {resultLabel(current, zh)}
-              {current.code != null && " · " + current.code}
+              {current.code != null && (zh ? " · 退出码 " : " · Exit code ") + current.code}
             </span>
             {!cursor && latest && failed(latest) && a.streak > 1 && (
               <span className="br-alert">× {a.streak}</span>
@@ -226,15 +232,13 @@ export function TracePanel({
               {zh ? `展示 ${events.length} / ${a.total} 条事件` : `${events.length} of ${a.total} events`}
               {a.partial && (zh ? " · 部分记录" : " · Partial")}
             </span>
-            {cursor ? (
-              <button onClick={() => setCursor(null)}>{zh ? "回到最新" : "Latest"}</button>
-            ) : (
-              targetError && (
-                <button onClick={() => setCursor(targetError)}>
-                  {zh ? `定位报错 · 共 ${a.failures} 次` : `Find error · ${a.failures} in sample`}
-                </button>
-              )
-            )}
+            {cursor && <button onClick={() => setCursor(null)}>{zh ? "回到最新" : "Latest"}</button>}
+            {canReview && <button type="button" onClick={() => {
+              if (cursor && failed(cursor)) chooseError(eventKey(cursor));
+              setShowCalls(false);
+            }}>
+              {cursor && failed(cursor) ? zh ? "查看这次报错" : "Review this error" : zh ? "返回报错记录" : "Back to errors"}
+            </button>}
           </div>
         </>
       ) : (
@@ -242,13 +246,7 @@ export function TracePanel({
           {zh ? "最近的记录里没有可显示的工具调用。" : "No tool calls in the available records."}
         </p>
       )}
-      {onMatter &&
-        links?.map((m) => (
-          <button className="br-related" key={m.id} onClick={() => onMatter(m.code)}>
-            {m.displayTitle}
-            <ArrowUpRight size={14} />
-          </button>
-        ))}
+      {related}
       {peek && <Exchange session={s} />}
       {onSession && (
         <div className="br-actions">
@@ -261,18 +259,8 @@ export function TracePanel({
               {peek ? (zh ? "收起预览" : "Close preview") : zh ? "最近问答" : "Last turn"}
             </button>
           )}
-          <button onClick={() => onSession(s.id)}>
-            {!archived
-              ? zh
-                ? "前往同步"
-                : "Go to sync"
-              : stale
-                ? zh
-                  ? "查看旧归档"
-                  : "Older archive"
-                : zh
-                  ? "查看对话"
-                  : "Conversation"}
+          <button onClick={() => onReadFailure ? onReadFailure(undefined, chosenError ?? undefined) : onSession(s.id)}>
+            {zh ? "会话复盘" : "Review session"}
             <ArrowRight size={14} />
           </button>
         </div>

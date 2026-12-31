@@ -11,12 +11,14 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lens_data.process_utils import get_boot_id, get_proc_start_us  # noqa: E402
+from lens_data import live_inbox  # noqa: E402
 from lens_data.live_emit import build_event_from_hook_payload, emit_pending_event  # noqa: E402
 from lens_data.live_inbox import (  # noqa: E402
     _prune_quarantine,
@@ -29,6 +31,62 @@ from lens_data.schema import ts_to_iso  # noqa: E402
 
 
 class TestLiveInbox(unittest.TestCase):
+    def test_pending_snapshot_rechecks_permissions_changes_order_and_time(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = pathlib.Path(td) / "agent-lens"
+            root = inbox_root(home)
+            folder = root / "pending"
+            folder.mkdir(parents=True, mode=0o700)
+            now = time.time()
+            prompt = folder / "start.json"
+            event = dict(version=1, sessionKey="flower", source="codex_hook", toolCallId="first",
+                         eventType="permission_request", command="echo orchid")
+            prompt.write_text(json.dumps(event))
+            os.utime(prompt, (now - 10, now - 10))
+
+            def scan(at=now, **kwargs):
+                return read_live_observations(agent_lens_home=home, now_ts=at, include_pending=True, **kwargs)
+
+            with patch.object(live_inbox, "normalize_observation", wraps=live_inbox.normalize_observation) as parse:
+                sessions = scan()["sessions"]
+                sessions[0]["openPrompt"]["command"] = "mutated"
+                self.assertEqual(scan()["sessions"][0]["openPrompt"]["command"], "echo orchid")
+                self.assertEqual(parse.call_count, 1)
+                stamp = prompt.stat()
+                prompt.write_text(json.dumps(dict(event, command="echo violet")))
+                os.utime(prompt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                self.assertEqual(scan()["sessions"][0]["openPrompt"]["command"], "echo violet")
+                self.assertEqual(parse.call_count, 2)
+                prompt.chmod(0o666)
+                self.assertEqual(scan()["error"], "incomplete_inbox")
+                prompt.chmod(0o600)
+                self.assertEqual(scan(now + 600)["sessions"][0]["freshness"], "stale")
+                with patch.object(live_inbox, "_PENDING_BUDGET", 0):
+                    self.assertTrue(scan()["ok"])
+                    self.assertFalse(live_inbox._PENDING_FILES)
+                self.assertTrue(scan()["sessions"][0]["openPrompt"])
+            end = folder / "end.json"
+            end.write_text(json.dumps(dict(event, eventType="tool_end", command="echo done")))
+            before = {p.name: p.read_bytes() for p in folder.iterdir()}
+            paired = []
+            def observe(start, finish):
+                paired.append((start["command"], finish["command"]))
+            self.assertEqual(scan(now + 600, metadata_only_ends=True, on_end=observe)["sessions"], [])
+            self.assertEqual(paired, [("echo violet", "")])
+            self.assertEqual(scan(now + 600, on_end=observe)["sessions"], [])
+            self.assertEqual(paired[-1], ("echo violet", "echo done"))
+            self.assertIsNone(scan(now, metadata_only_ends=True)["sessions"][0]["openPrompt"])
+            self.assertEqual(scan(now, metadata_only_ends=True)["sessions"][0]["latestEvent"]["command"], "echo done")
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+            # Historical closures are still fully validated, even when their commands are not needed.
+            end.write_text(json.dumps(dict(event, eventType="tool_end", command="\ud800")))
+            self.assertEqual(scan(now + 600, metadata_only_ends=True)["error"], "incomplete_inbox")
+            end.unlink()
+            self.assertTrue(scan(now + 600, metadata_only_ends=True)["sessions"][0]["openPrompt"])
+            end.symlink_to(prompt)
+            self.assertEqual(scan()["error"], "incomplete_inbox")
+            self.assertFalse((root / "events.db").exists())
+
     def test_disabled_mode_creates_zero_directories_or_db(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = pathlib.Path(td) / "agent-lens"

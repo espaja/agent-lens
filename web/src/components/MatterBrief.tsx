@@ -7,7 +7,7 @@ import { useDialogSurface } from "./ui/useDialogSurface";
 type Props = {
   matter: MatterProfileItem;
   review?: MatterTraceItem;
-  source: ReactNode;
+  status: ReactNode;
   date: string;
   playbooks?: MatterPlaybookItem[];
   playbooksDir?: string;
@@ -25,11 +25,7 @@ type Props = {
 
 const DEFAULT_PLAYBOOK_ID = "builtin:default";
 
-function formatLinkStatus(
-  statusGate: string,
-  outcome: string | null,
-  locale: Locale,
-): string {
+function formatLinkStatus(statusGate: string, outcome: string | null, locale: Locale): string {
   if (statusGate === "resolved") {
     if (outcome === "achieved") return t("matters.status.completed", undefined, locale);
     if (outcome === "falsified") return t("matters.status.ruledOut", undefined, locale);
@@ -323,9 +319,9 @@ function PlaybookManagerDialog({
 }
 
 export function MatterBrief({
+  status,
   matter,
   review,
-  source,
   date,
   playbooks = [],
   playbooksDir = "",
@@ -338,7 +334,6 @@ export function MatterBrief({
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const [preview, setPreview] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState("");
   const [failed, setFailed] = useState(false);
   const [selectedPlaybookId, setSelectedPlaybookId] = useState<string>(
@@ -385,22 +380,15 @@ export function MatterBrief({
       lines.push(
         (zh ? "先修基础：" : "Prerequisites: ") +
           prereqs
-            .map(
-              (l) =>
-                `${l.targetTitle} (${formatLinkStatus(l.targetStatusGate, l.targetOutcome, locale)})`,
-            )
+            .map((l) => `${l.targetTitle} (${formatLinkStatus(l.targetStatusGate, l.targetOutcome, locale)})`)
             .join("; "),
       );
     }
     if (supports.length > 0) {
-      lines.push(
-        (zh ? "支撑目标：" : "Supports: ") + supports.map((l) => l.targetTitle).join("; "),
-      );
+      lines.push((zh ? "支撑目标：" : "Supports: ") + supports.map((l) => l.targetTitle).join("; "));
     }
     if (related.length > 0) {
-      lines.push(
-        (zh ? "相关主题：" : "Related: ") + related.map((l) => l.targetTitle).join("; "),
-      );
+      lines.push((zh ? "相关主题：" : "Related: ") + related.map((l) => l.targetTitle).join("; "));
     }
     if (matter.recentDeadEnds && matter.recentDeadEnds.length > 0) {
       lines.push(zh ? "已排除/历史盲区：" : "Ruled out / past blind spots:");
@@ -452,7 +440,8 @@ export function MatterBrief({
 
   return (
     <>
-      <div className="mt-hero-meta-row">
+      <div className="mt-hero-meta-row mt-matter-status">
+        {status}
         <button
           type="button"
           className="mt-btn"
@@ -470,13 +459,6 @@ export function MatterBrief({
         {boundPlaybook && (
           <span className="mt-live-badge" data-slot="matter-bound-playbook">
             {boundPlaybook.title[locale]}
-          </span>
-        )}
-        {matter.linkedSessionCount > 0 && (
-          <span className="mt-live-badge">
-            {zh
-              ? `${matter.linkedSessionCount} 个关联会话`
-              : `${matter.linkedSessionCount} linked session${matter.linkedSessionCount === 1 ? "" : "s"}`}
           </span>
         )}
       </div>
@@ -548,9 +530,7 @@ export function MatterBrief({
               </div>
             </div>
           )}
-          {activePlaybook?.summary[locale] && (
-            <p className="mt-flat-sub">{activePlaybook.summary[locale]}</p>
-          )}
+          {activePlaybook?.summary[locale] && <p className="mt-flat-sub">{activePlaybook.summary[locale]}</p>}
           <textarea
             aria-label={zh ? "交接内容" : "Handoff"}
             readOnly
@@ -579,39 +559,44 @@ export function MatterBrief({
         onDelete={onDeleteCustomPlaybook}
         onPick={(id) => setSelectedPlaybookId(id)}
       />
-      {review && (
-        <section className="mt-review">
-          <div className="mt-section-head">
-            <h2 className="mt-section-heading">{zh ? "已记录的结论" : "Recorded findings"}</h2>
-            <span>{date}</span>
-          </div>
-          <ul>
-            {points.slice(0, expanded ? points.length : 2).map((p, i) => (
-              <li key={i}>{p}</li>
-            ))}
-          </ul>
-          <div className="mt-hero-meta-row">
-            {points.length > 2 && (
-              <button
-                className="mt-btn mt-btn-quiet"
-                type="button"
-                aria-expanded={expanded}
-                onClick={() => setExpanded(!expanded)}
-              >
-                {expanded
-                  ? zh
-                    ? "收起"
-                    : "Show less"
-                  : zh
-                    ? `展开其余 ${points.length - 2} 条`
-                    : `Show ${points.length - 2} more`}
-              </button>
-            )}
-            {source}
-          </div>
-        </section>
-      )}
     </>
+  );
+}
+
+export function MatterFindings({
+  review,
+  source,
+  date,
+}: {
+  review: MatterTraceItem;
+  source: ReactNode;
+  date: string;
+}) {
+  const zh = useLocale() === "zh-CN";
+  const points = [
+    ...new Set(
+      review.summary
+        .split("\n")
+        .map((p) => p.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (!points.length) return null;
+  return (
+    <section className="mt-review" data-trace-id={review.id}>
+      <div className="mt-section-head">
+        <h2 className="mt-section-heading">
+          {zh ? "记录于 " : "Recorded "}
+          {date}
+        </h2>
+        {source}
+      </div>
+      <ul>
+        {points.map((point, i) => (
+          <li key={i}>{point}</li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -626,33 +611,29 @@ export function HistoryFilter({
 }) {
   const zh = useLocale() === "zh-CN";
   const options = [
-    ["", zh ? "概览" : "Overview"],
+    ["", zh ? "全部进展" : "All history"],
     ["progress", zh ? "进展" : "Progress"],
     ["intent", zh ? "目标" : "Goals"],
     ["blocker", zh ? "阻碍" : "Blockers"],
     ["dead_end", zh ? "已排除" : "Ruled out"],
     ["context", zh ? "背景" : "Context"],
-    ["grounding", zh ? "依据" : "Evidence"],
   ];
-  if (traces.length < 4) return null;
   return (
-    <div className="mt-history-filter">
+    <select
+      className="mt-history-filter"
+      data-action="toggle-timeline-filter"
+      aria-label={zh ? "按进展类型筛选" : "Filter history by type"}
+      value={value}
+      onChange={(event) => onSelect(event.target.value)}
+    >
       {options.map(([key, label]) => {
-        const count = traces.filter((t) => t.kind === key).length;
-        if (key && !count) return null;
-        return (
-          <button
-            key={key}
-            type="button"
-            className={`mt-mode-pill${value === key ? " is-active" : ""}`}
-            aria-pressed={value === key}
-            onClick={() => onSelect(key)}
-          >
-            {label}
-            {key && " " + count}
-          </button>
+        const count = key ? traces.filter((t) => t.kind === key).length : traces.length;
+        return key && !count && key !== value ? null : (
+          <option key={key} value={key}>
+            {label} · {count}
+          </option>
         );
       })}
-    </div>
+    </select>
   );
 }

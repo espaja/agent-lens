@@ -995,11 +995,20 @@ def _sqlite_db_stat_sig(db_path: pathlib.Path) -> Optional[Tuple[Any, ...]]:
     return (real, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size), wal_sig)
 
 
-def _optional_file_stat_sig(path: pathlib.Path) -> Optional[Tuple[str, int, int, int]]:
+def _usage_index_sig(db_path: pathlib.Path) -> Optional[Tuple[Any, ...]]:
+    signature = _sqlite_db_stat_sig(db_path)
+    # Opening a WAL-mode database can transiently create a zero-length WAL.
+    # It has no committed frames. A non-empty WAL is always part of the key.
+    if signature and signature[-1] is not None and signature[-1][-1] == 0:
+        return (*signature[:-1], None)
+    return signature
+
+
+def _optional_file_stat_sig(path: pathlib.Path) -> Optional[Tuple[str, int, int, int, int]]:
     try:
         real = os.path.realpath(str(path))
         st = os.stat(real)
-        return (real, int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        return (real, int(st.st_ino), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size))
     except OSError:
         return None
 
@@ -3488,6 +3497,15 @@ def _summarize_rollup_totals_only(
     return round(cost, 6), tok, req
 
 
+def _combined_pricing_match(previous: str, current: str) -> str:
+    """Unknown prices must remain visible regardless of event order or rollup tier."""
+    if previous == "unknown" or current == "unknown":
+        return "unknown"
+    # A provider amount may cover only some requests for a model. In that case
+    # identify the local rate used to estimate the rest, as in a mixed rollup.
+    return current if previous == "provider" else previous
+
+
 def _aggregate_from_rollups(
     rollup_rows: Sequence[Tuple[Any, ...]],
     session_rows: Sequence[Tuple[int, str, str, str]],
@@ -3599,6 +3617,7 @@ def _aggregate_from_rollups(
         row_cost = prov_c + ((p_in * pr[0]) + (p_out * pr[1]) + (p_cr * pr[2]) + (p_cw * pr[3])) / 1_000_000.0
         pmatch = "provider" if (prov_c > 0.0 and (p_in + p_out + p_cr + p_cw) == 0) else pr[4]
 
+        missing = p_in + p_out + p_cr + p_cw if pmatch == "unknown" else 0
         req_total += r_cnt
         in_t += r_in
         out_t += r_out
@@ -3634,6 +3653,8 @@ def _aggregate_from_rollups(
             b["cacheWriteTokens"] += r_cw
             b["totalTokens"] += r_tot
             b["costUsd"] += row_cost
+            if missing:
+                b["unpricedTokens"] = b.get("unpricedTokens", 0) + missing
             if ak in b["byAgent"]:
                 b["byAgent"][ak]["tokens"] += r_tot
                 b["byAgent"][ak]["costUsd"] += row_cost
@@ -3657,6 +3678,8 @@ def _aggregate_from_rollups(
                 "pricingMatch": pmatch,
             }
             models_map[mk] = mm
+        elif pmatch != mm["pricingMatch"]:
+            mm["pricingMatch"] = _combined_pricing_match(mm["pricingMatch"], pmatch)
         mm["agents"].add(ak)
         mm["requests"] += r_cnt
         mm["inputTokens"] += r_in
@@ -3695,6 +3718,7 @@ def _aggregate_from_rollups(
         am["reasoningTokens"] += r_reas
         am["totalTokens"] += r_tot
         am["costUsd"] += row_cost
+        am["unpricedTokens"] = am.get("unpricedTokens", 0) + missing
         am["modelTokens"][mk] += r_tot
         am["timedOut"] += r_tout
         am["timedMs"] += r_tms
@@ -3715,6 +3739,7 @@ def _aggregate_from_rollups(
             wm["requests"] += r_cnt
             wm["totalTokens"] += r_tot
             wm["costUsd"] += row_cost
+            wm["unpricedTokens"] = wm.get("unpricedTokens", 0) + missing
             wm["agentTokens"][ak] += r_tot
             wm["modelTokens"][mk] += r_tot
 
@@ -3813,6 +3838,7 @@ def _aggregate_from_rollups(
                 "cacheHitRate": compute_cache_hit_rate(am["inputTokens"], am["cacheWriteTokens"], am["cacheReadTokens"]),
                 "avgEffectiveTps": compute_effective_tps(am["timedOut"], am["timedMs"]),
                 "costUsd": round(am["costUsd"], 6),
+                "unpricedTokens": am["unpricedTokens"],
                 "shareCost": round((am["costUsd"] / total_cost_rounded) * 100.0, 1) if total_cost_rounded > 0 else 0.0,
                 "shareTokens": round((am["totalTokens"] / tot_tokens) * 100.0, 1) if tot_tokens > 0 else 0.0,
                 "topModel": top_model,
@@ -3833,6 +3859,7 @@ def _aggregate_from_rollups(
                     "sessions": len(ws_sessions.get(wm["workspaceId"], ())),
                     "totalTokens": wm["totalTokens"],
                     "costUsd": round(wm["costUsd"], 6),
+                    "unpricedTokens": wm["unpricedTokens"],
                     "shareCost": round((wm["costUsd"] / total_cost_rounded) * 100.0, 1) if total_cost_rounded > 0 else 0.0,
                     "topAgent": top_ag,
                     "topModel": top_md,
@@ -4280,6 +4307,8 @@ def _query_and_aggregate_summary_3tier_fast(
         if mm is None:
             mm = [set(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, pmatch]
             t["models"][mk] = mm
+        elif mm[11] != pmatch:
+            mm[11] = _combined_pricing_match(mm[11], pmatch)
         mm[0].add(ak)
         mm[1] += r_cnt; mm[2] += r_in; mm[3] += r_out; mm[4] += r_cr; mm[5] += r_cw
         mm[6] += r_reas; mm[7] += r_tot; mm[8] += r_tout; mm[9] += r_tms; mm[10] += row_cost
@@ -4409,6 +4438,7 @@ def _query_and_aggregate_summary_3tier_fast(
                     m_merged[mk_i] = [set(mv[0]), mv[1], mv[2], mv[3], mv[4], mv[5], mv[6], mv[7], mv[8], mv[9], mv[10], mv[11]]
                 else:
                     dst[0] |= mv[0]
+                    dst[11] = _combined_pricing_match(dst[11], mv[11])
                     dst[1] += mv[1]; dst[2] += mv[2]; dst[3] += mv[3]; dst[4] += mv[4]; dst[5] += mv[5]
                     dst[6] += mv[6]; dst[7] += mv[7]; dst[8] += mv[8]; dst[9] += mv[9]; dst[10] += mv[10]
             for ak_i, av in st["agents"].items():
@@ -4838,6 +4868,8 @@ def _aggregate_breakdowns(
                 "pricingMatch": ev["pricingMatch"],
             }
             models_map[mk] = mm
+        elif mm["pricingMatch"] != ev["pricingMatch"]:
+            mm["pricingMatch"] = _combined_pricing_match(mm["pricingMatch"], ev["pricingMatch"])
         mm["agents"].add(ev["agent"])
         mm["requests"] += 1
         mm["inputTokens"] += ev["inputTokens"]
@@ -5004,10 +5036,20 @@ def _aggregate_breakdowns(
 def _cached_usage(
     key: Tuple[Any, ...], now_ms: int, ag_sigs: Tuple[Optional[Tuple[Any, ...]], ...],
     home: pathlib.Path, agent_lens_home: Optional[pathlib.Path], sync_conn: Optional[sqlite3.Connection],
+    *, other_pages: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Reuse historical totals without freezing time-sensitive local activity."""
     with _USAGE_QUERY_CACHE_LOCK:
         entry = _USAGE_QUERY_CACHE.get(key)
+        if entry is None and other_pages:
+            # Dashboard keys differ only in their final (limit, offset) pair.
+            # Recheck the same live/clock rules for a neighboring page.
+            prefix = key[:-2]
+            for candidate in reversed(_USAGE_QUERY_CACHE):
+                if candidate[:-2] == prefix:
+                    key = candidate
+                    entry = _USAGE_QUERY_CACHE[key]
+                    break
     if entry is None:
         return None
     captured_ms, cached_sigs, cached = entry
@@ -5034,6 +5076,13 @@ def _cached_usage(
             if _USAGE_QUERY_CACHE.get(key) is entry:
                 _USAGE_QUERY_CACHE[key] = (now_ms, ag_sigs, result)
     return dict(result)
+
+
+def _remember_usage(key, now_ms, ag_sigs, payload):
+    with _USAGE_QUERY_CACHE_LOCK:
+        if key not in _USAGE_QUERY_CACHE and len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
+            _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
+        _USAGE_QUERY_CACHE[key] = (now_ms, ag_sigs, payload)
 
 
 def get_usage_dashboard(
@@ -5072,11 +5121,11 @@ def get_usage_dashboard(
         off = max(0, int(offset or 0))
 
         db_path = resolve_agent_lens_home(agent_lens_home) / "usage_cache_v1.sqlite"
-        db_sig = _sqlite_db_stat_sig(db_path)
+        db_sig = _usage_index_sig(db_path)
         pricing_sig = _optional_file_stat_sig(_pricing_config_path(home))
         ag_sigs = _ag_summaries_stat_sigs(home)
         q_cache_key: Optional[Tuple[Any, ...]] = None
-        if db_sig is not None:
+        if db_sig is not None and rk != "24h":
             q_cache_key = (
                 "dashboard",
                 os.path.realpath(str(home)),
@@ -5086,7 +5135,7 @@ def get_usage_dashboard(
                 resolved_start,
                 resolved_end,
                 granularity,
-                now_local.hour if rk == "24h" else 0,
+                (start_ms, end_ms, now_local.date(), now_local.utcoffset()),
                 agent_f,
                 model_f,
                 ws_f,
@@ -5094,7 +5143,27 @@ def get_usage_dashboard(
                 off,
             )
             if not force_refresh:
-                res_copy = _cached_usage(q_cache_key, now_ms, ag_sigs, home, agent_lens_home, sync_conn)
+                res_copy = _cached_usage(q_cache_key, now_ms, ag_sigs, home, agent_lens_home, sync_conn,
+                                         other_pages=True)
+                if res_copy is not None and (res_copy["logs"]["limit"], res_copy["logs"]["offset"]) != (lim, off):
+                    conn = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
+                    sync_conn = None
+                    try:
+                        items = _query_logs_page(
+                            conn, start_ms=start_ms, end_ms=end_ms, agent=agent_f, model=model_f,
+                            workspace=ws_f, limit=lim, offset=off,
+                            custom_models=load_pricing_config(home)["customModels"], pricing_memo={},
+                        )
+                    finally:
+                        conn.close()
+                    # The page and its totals must belong to the same index and price list.
+                    if (db_sig != _usage_index_sig(db_path)
+                            or pricing_sig != _optional_file_stat_sig(_pricing_config_path(home))):
+                        res_copy = None
+                        q_cache_key = None
+                    else:
+                        res_copy["logs"] = {**res_copy["logs"], "items": items, "limit": lim, "offset": off}
+                        _remember_usage(q_cache_key, now_ms, ag_sigs, dict(res_copy))
                 if res_copy is not None:
                     res_copy["scannedAt"] = now_scanned_at()
                     res_copy["cacheStats"] = {
@@ -5111,6 +5180,9 @@ def get_usage_dashboard(
         conn = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
         sync_conn = None
         try:
+            # Keep the aggregates and rows on a single SQLite snapshot while
+            # another request may be appending new usage.
+            conn.execute("BEGIN")
             all_models, all_workspaces, total_events_db, total_files_db = _load_rollup_filter_meta(conn)
             cache_stats["filesTotal"] = total_files_db
 
@@ -5211,6 +5283,7 @@ def get_usage_dashboard(
             )
 
             quotas = _load_codex_quotas(conn, now_ms)
+            conn.execute("COMMIT")  # Live title discovery may update its own metadata.
             live_sessions, live_summary = _build_live_sessions(
                 conn, home, now_ms, custom_models, ag_sigs=ag_sigs
             )
@@ -5274,28 +5347,9 @@ def get_usage_dashboard(
                 "workspaces": all_workspaces,
             },
         }
-        post_db_sig = _sqlite_db_stat_sig(db_path)
-        if post_db_sig is not None:
-            store_key = (
-                "dashboard",
-                os.path.realpath(str(home)),
-                post_db_sig,
-                pricing_sig,
-                rk,
-                resolved_start,
-                resolved_end,
-                granularity,
-                now_local.hour if rk == "24h" else 0,
-                agent_f,
-                model_f,
-                ws_f,
-                lim,
-                off,
-            )
-            with _USAGE_QUERY_CACHE_LOCK:
-                if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
-                    _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
-                _USAGE_QUERY_CACHE[store_key] = (now_ms, ag_sigs, payload)
+        if (q_cache_key is not None and db_sig == _usage_index_sig(db_path)
+                and pricing_sig == _optional_file_stat_sig(_pricing_config_path(home))):
+            _remember_usage(q_cache_key, now_ms, ag_sigs, payload)
         return dict(payload)
     finally:
         if sync_conn is not None:
@@ -5395,17 +5449,11 @@ def get_usage_summary(
         today = now_local.date()
 
         db_path = resolve_agent_lens_home(agent_lens_home) / "usage_cache_v1.sqlite"
-        db_sig = _sqlite_db_stat_sig(db_path)
+        db_sig = _usage_index_sig(db_path)
         pricing_sig = _optional_file_stat_sig(_pricing_config_path(home))
         ag_sigs = _ag_summaries_stat_sigs(home)
+        sum_key = ("summary", os.path.realpath(str(home)), db_sig, pricing_sig, today, now_local.utcoffset())
         if db_sig is not None and not force_refresh:
-            sum_key = (
-                "summary",
-                os.path.realpath(str(home)),
-                db_sig,
-                pricing_sig,
-                today.isoformat(),
-            )
             res_copy = _cached_usage(sum_key, now_ms, ag_sigs, home, agent_lens_home, sync_conn)
             if res_copy is not None:
                 res_copy["scannedAt"] = now_scanned_at()
@@ -5438,6 +5486,7 @@ def get_usage_summary(
         conn = sync_conn if sync_conn is not None else _open_cache_db(agent_lens_home)
         sync_conn = None
         try:
+            conn.execute("BEGIN")
             if hour_aligned_3tier:
                 (
                     sum_today, sum_7d, sum_30d,
@@ -5459,6 +5508,7 @@ def get_usage_summary(
                 r_7d, s_7d = _query_rollup_window(conn, start_ms=ms_7d, need_sessions=True)
                 r_today, s_today = _query_rollup_window(conn, start_ms=ms_today, need_sessions=True)
             quotas = _load_codex_quotas(conn, now_ms)
+            conn.execute("COMMIT")  # Live title discovery may update its own metadata.
             live_sessions, live_summary = _build_live_sessions(
                 conn, home, now_ms, custom_models, ag_sigs=ag_sigs
             )
@@ -5514,19 +5564,9 @@ def get_usage_summary(
             "topModels7d": models_7d[:5],
             "topModels30d": models_30d[:5],
         }
-        post_db_sig = _sqlite_db_stat_sig(db_path)
-        if post_db_sig is not None:
-            store_sum_key = (
-                "summary",
-                os.path.realpath(str(home)),
-                post_db_sig,
-                pricing_sig,
-                today.isoformat(),
-            )
-            with _USAGE_QUERY_CACHE_LOCK:
-                if len(_USAGE_QUERY_CACHE) >= _MAX_USAGE_QUERY_CACHE:
-                    _USAGE_QUERY_CACHE.pop(next(iter(_USAGE_QUERY_CACHE)), None)
-                _USAGE_QUERY_CACHE[store_sum_key] = (now_ms, ag_sigs, payload)
+        if (db_sig is not None and db_sig == _usage_index_sig(db_path)
+                and pricing_sig == _optional_file_stat_sig(_pricing_config_path(home))):
+            _remember_usage(sum_key, now_ms, ag_sigs, payload)
         return dict(payload)
     finally:
         if sync_conn is not None:

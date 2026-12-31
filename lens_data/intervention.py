@@ -626,6 +626,7 @@ def read_prompt_observations(
     home: Path, *, agent_lens_home: Optional[Path], now_ts: Optional[float] = None,
     closed_prompts: Optional[list[dict]] = None, on_end: Optional[Callable[[dict, dict], None]] = None,
     known_retry: Optional[Callable[[dict, dict], bool]] = None,
+    metadata_only_ends: bool = False,
 ) -> dict:
     """Correlate observer events before applying any user's display choices."""
     now = time.time() if now_ts is None else now_ts
@@ -647,7 +648,7 @@ def read_prompt_observations(
 
     live = read_live_observations(
         agent_lens_home=agent_lens_home, include_pending=True, now_ts=now, closed_prompts=closed_prompts,
-        on_end=observe, new_invocation=separate,
+        on_end=observe, new_invocation=separate, metadata_only_ends=on_end is None or metadata_only_ends,
     )
     for session in live["sessions"]:
         prompts = session["openPrompts"]

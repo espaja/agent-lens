@@ -21,7 +21,7 @@ export function TurnSource({
     intervention?: unknown;
     messages: { role: string; stamp: string; body: string; turn: number }[];
   };
-  const key = new URLSearchParams({ id: sid, turn: String(turn.turnIndex) }).toString();
+  const key = new URLSearchParams({ id: sid, turn: String(turn.turnIndex), view: "turn" }).toString();
   const excerpt = useAnswer(show ? key : null, async (signal) => {
     const page = await read<Source>("conversations?" + key, signal);
     if (

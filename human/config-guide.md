@@ -24,6 +24,7 @@ Use only the keys you need from [settings.example.json](examples/settings.exampl
 | `paths.storeDir`, `paths.backupRoot` | Installed skill store and configuration backups. Keep these separate from skill mounts. |
 | `localSkillRoots` | Local source directories. A source alone is not an installation. |
 | `server.host`, `server.port`, `server.webPort` | Local API and development server addresses. Keep the API on loopback. |
+| `observability` | Structured log level, file/stderr toggles, rotation limits, slow-request threshold (`slowRequestMs`), and opt-in local-only telemetry (`telemetryEnabled`). |
 | `limits`, `audit`, `github` | Preview and diagnostic limits, extra checks and GitHub client options. |
 
-Path overrides are `AGENT_LENS_CODE_ROOT`, `AGENT_LENS_STORE_DIR` and `AGENT_LENS_BACKUP_ROOT`. Server overrides are `AGENT_LENS_HOST`, `AGENT_LENS_PORT` and `AGENT_LENS_WEB_PORT`. Runtime state directory override is `AGENT_LENS_HOME`. Supply GitHub credentials through the environment. Keep secrets out of settings examples.
+Path overrides are `AGENT_LENS_CODE_ROOT`, `AGENT_LENS_STORE_DIR` and `AGENT_LENS_BACKUP_ROOT`. Server overrides are `AGENT_LENS_HOST`, `AGENT_LENS_PORT` and `AGENT_LENS_WEB_PORT`. Observability overrides are `AGENT_LENS_LOG_LEVEL`, `AGENT_LENS_LOG_FILE`, `AGENT_LENS_LOG_STDERR`, `AGENT_LENS_LOG_FORMAT` (`text` or `json`), `AGENT_LENS_SLOW_REQUEST_MS` and `AGENT_LENS_TELEMETRY`, plus server CLI flags `--log-level`, `--no-log-file`, `--telemetry` and `--no-telemetry`. Runtime state directory override is `AGENT_LENS_HOME`. Supply GitHub credentials through the environment. Keep secrets out of settings examples.

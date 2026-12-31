@@ -1,5 +1,6 @@
 import "../../i18n/registerGoals";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type FormEvent } from "react";
+import { useReadEffect } from "../../api/useReadEffect";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -44,6 +45,7 @@ import { useRovingTabs } from "../ui/useRovingTabs";
 
 export interface MatterGoalPanelProps {
   matter: MatterProfileItem;
+  showSetup: boolean;
   mockState: string | null;
   onJumpToSessionTurn?: (sessionId: string, turnIndex?: number | null) => void;
 }
@@ -86,7 +88,7 @@ function countField(val: string[] | number | null | undefined): number {
   return typeof val === "number" && Number.isFinite(val) ? val : 0;
 }
 
-export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: MatterGoalPanelProps) {
+export function MatterGoalPanel({ matter, mockState, showSetup, onJumpToSessionTurn }: MatterGoalPanelProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
   const tx = useCallback(
@@ -105,7 +107,6 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
 
   // Persistent UI state across EN <-> zh-CN locale switches
   const [expanded, setExpanded] = useState(false);
-  const [quickHandoffOpen, setQuickHandoffOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<SideEffectTab>("all");
   const [selectedAgent, setSelectedAgent] = useState<GoalAgentId>("antigravity");
   const [selectedTier, setSelectedTier] = useState<GoalPromptTier>("minimal");
@@ -196,7 +197,7 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
     [matter.code, mockState, localOnlyConsent, syncFromGoalResponse, tx],
   );
 
-  useEffect(() => {
+  useReadEffect(() => {
     const controller = new AbortController();
     void loadAll({ signal: controller.signal });
     return () => controller.abort();
@@ -361,7 +362,6 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
       setUnbindConfirmOpen(false);
       setEditorOpen(false);
       setExpanded(false);
-      setQuickHandoffOpen(false);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : tx("goals.loadFailed"));
     } finally {
@@ -602,19 +602,14 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
     );
   }
 
-  // Unbound Matter: quiet compact single-row action strip
+  // Offer setup on demand. Bound progress and load failures remain visible.
   if (!goalData?.bound || !goal) {
+    if (!showSetup) return null;
     return (
       <section className="mt-goal-shell is-unbound" data-slot="matter-goal-panel" aria-label={tx("goals.aria")}>
-        <div className="mt-goal-quiet-row" data-slot="matter-goal-unbound">
-          <div className="mt-goal-quiet-copy">
-            <span className="mt-goal-quiet-label">
-              <Target size={14} className="icon-shrink" aria-hidden="true" />
-              <strong>{tx("goals.kicker")}</strong>
-              <span className="mt-goal-muted">· {tx("goals.passiveTag")}</span>
-            </span>
-            <p className="mt-goal-unbound-hint">{tx("goals.unboundHint")}</p>
-          </div>
+        <div className="mt-goal-setup" data-slot="matter-goal-unbound">
+          <h2 className="mt-section-heading">{tx("goals.kicker")} · {tx("goals.passiveTag")}</h2>
+          <p className="mt-goal-unbound-hint">{tx("goals.unboundHint")}</p>
           <div className="mt-goal-quiet-actions">
             <button
               type="button"
@@ -640,8 +635,6 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
               <span>{tx("goals.action.bindRepo")}</span>
             </button>
           </div>
-        </div>
-
         {pendingLocalOnlyAction && (
           <div className="mt-goal-local-gate" data-slot="goal-local-only-gate">
             <div className="mt-goal-local-gate-copy">
@@ -718,6 +711,7 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
             {actionError}
           </p>
         )}
+        </div>
       </section>
     );
   }
@@ -788,24 +782,6 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
         <div className="mt-goal-summary-actions">
           <button
             type="button"
-            className={`mt-btn mt-btn-quiet${quickHandoffOpen && !expanded ? " is-active" : ""}`}
-            data-action="goal-quick-handoff"
-            aria-expanded={expanded ? true : quickHandoffOpen}
-            onClick={() => {
-              if (expanded) setExpanded(false);
-              setQuickHandoffOpen((v) => !v);
-            }}
-          >
-            <ClipboardCopy size={12} className="icon-shrink" aria-hidden="true" />
-            <span>
-              {tx("goals.action.quickHandoff", {
-                agent: tx(`goals.handoff.agent.${selectedAgent}`),
-              })}
-            </span>
-          </button>
-
-          <button
-            type="button"
             className="mt-circle-btn"
             data-action="goal-refresh"
             disabled={refreshing}
@@ -821,10 +797,7 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
             className="mt-btn mt-btn-quiet"
             data-action="goal-toggle-expand"
             aria-expanded={expanded}
-            onClick={() => {
-              setExpanded((v) => !v);
-              setQuickHandoffOpen(false);
-            }}
+            onClick={() => setExpanded((v) => !v)}
           >
             <span>{expanded ? tx("goals.action.collapse") : tx("goals.action.expand")}</span>
             {expanded ? (
@@ -835,11 +808,6 @@ export function MatterGoalPanel({ matter, mockState, onJumpToSessionTurn }: Matt
           </button>
         </div>
       </div>
-
-      {/* Inline Quick Handoff Preview (when collapsed) */}
-      {!expanded && quickHandoffOpen && (
-        <div className="mt-goal-quick-drawer">{renderHandoffStrip()}</div>
-      )}
 
       {/* Expanded Goal & Side-Effects Workspace */}
       {expanded && (

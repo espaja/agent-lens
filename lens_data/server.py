@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import socket
@@ -11,9 +12,22 @@ import sys
 import threading
 import time
 import zlib
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from .errors import LensApiError
+from .observability import (
+    ObservabilityRuntime,
+    begin_request_context,
+    create_observability_runtime,
+    end_request_context,
+    format_server_timing,
+    get_current_trace_context,
+    normalize_api_route,
+    parse_or_create_request_id,
+    parse_or_create_traceparent,
+    sanitize_observability_text,
+    trace_span,
+)
 
 if TYPE_CHECKING:
     from .session_store import SessionStore
@@ -35,10 +49,12 @@ class HTTPStatus:
     REQUEST_HEADER_FIELDS_TOO_LARGE = 431
     INTERNAL_SERVER_ERROR = 500
     NOT_IMPLEMENTED = 501
+    SERVICE_UNAVAILABLE = 503
 
 
 _STATUS_PHRASES: Dict[int, str] = {
     200: "OK",
+    202: "Accepted",
     204: "No Content",
     304: "Not Modified",
     400: "Bad Request",
@@ -49,9 +65,11 @@ _STATUS_PHRASES: Dict[int, str] = {
     413: "Payload Too Large",
     414: "URI Too Long",
     415: "Unsupported Media Type",
+    422: "Unprocessable Content",
     431: "Request Header Fields Too Large",
     500: "Internal Server Error",
     501: "Not Implemented",
+    503: "Service Unavailable",
 }
 
 _LOGGER: Any = None
@@ -66,8 +84,20 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4318
 MAX_POST_BODY_BYTES = 1024 * 1024
 MAX_INSPECT_POST_BODY_BYTES = 16 * 1024 * 1024
+MAX_OBSERVABILITY_EVENTS_BODY_BYTES = 64 * 1024
+MAX_OBSERVABILITY_SETTINGS_BODY_BYTES = 16 * 1024
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_STATIC_DIR = REPO_ROOT / "web" / "dist"
+
+
+def _max_post_body_bytes(path: str) -> int:
+    if path == "/api/skills/inspect":
+        return MAX_INSPECT_POST_BODY_BYTES
+    if path == "/api/observability/events":
+        return MAX_OBSERVABILITY_EVENTS_BODY_BYTES
+    if path == "/api/observability/settings":
+        return MAX_OBSERVABILITY_SETTINGS_BODY_BYTES
+    return MAX_POST_BODY_BYTES
 
 _STATIC_MIME_TYPES: Dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -104,7 +134,7 @@ def _get_logger() -> Any:
     global _LOGGER
     if _LOGGER is None:
         import logging
-        _LOGGER = logging.getLogger(__name__)
+        _LOGGER = logging.getLogger("lens_data.server")
     return _LOGGER
 
 
@@ -134,7 +164,9 @@ def _split_path_query(raw_path: str) -> Tuple[str, Dict[str, List[str]]]:
     if raw_path.startswith("/") and "?" not in raw_path and "#" not in raw_path:
         return raw_path, {}
     parsed = urlparse(raw_path)
-    return parsed.path or "/", parse_qs(parsed.query) if parsed.query else {}
+    # Browser routing distinguishes an empty marker (e.g. ?replay) from
+    # its absence. Preserve the existing API query semantics separately.
+    return parsed.path or "/", parse_qs(parsed.query, keep_blank_values=not parsed.path.startswith("/api/")) if parsed.query else {}
 
 
 def load_settings(*args: Any, **kwargs: Any) -> Any:
@@ -352,7 +384,10 @@ def preview_file(
 
 _STRICT_OPTION2_EXACT_PATHS = frozenset({
     "/api/architecture",
+    "/api/activity/failures",
     "/api/answers/session",
+    "/api/conversations/compactions",
+    "/api/conversations/recap",
     "/api/matters/learning",
     "/api/attention",
     "/api/attention/ignore",
@@ -374,7 +409,18 @@ _STRICT_OPTION2_EXACT_PATHS = frozenset({
     "/api/checkup/unsuppress",
     "/api/checkup/handoff",
     "/api/workspace-artifacts",
+    "/api/observability/summary",
+    "/api/observability/export",
+    "/api/observability/events",
+    "/api/observability/settings",
 })
+
+_OBSERVABILITY_ALLOWED_METHODS: Dict[str, Tuple[FrozenSet[str], str]] = {
+    "/api/observability/summary": (frozenset({"GET", "HEAD", "OPTIONS"}), "GET, HEAD, OPTIONS"),
+    "/api/observability/export": (frozenset({"GET", "HEAD", "OPTIONS"}), "GET, HEAD, OPTIONS"),
+    "/api/observability/events": (frozenset({"POST", "OPTIONS"}), "POST, OPTIONS"),
+    "/api/observability/settings": (frozenset({"POST", "OPTIONS"}), "POST, OPTIONS"),
+}
 
 
 _MATTER_GOAL_ACTION_SUFFIXES = (
@@ -468,7 +514,12 @@ def _is_localhost_host(host: str) -> bool:
 
 
 def _cors_headers(origin: str) -> Dict[str, str]:
-    headers = {"Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Vary": "Origin"}
+    headers = {
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Request-Id, traceparent",
+        "Access-Control-Expose-Headers": "X-Request-Id, traceparent, Server-Timing",
+        "Vary": "Origin",
+    }
     if origin and _is_localhost_origin(origin):
         headers["Access-Control-Allow-Origin"] = origin
     return headers
@@ -670,13 +721,21 @@ def _route_manifest_entries(req_path: str, query: Mapping[str, List[str]]) -> Tu
             return "matters:replay", ("src/components/ReplayView.tsx",)
         if view == "intake":
             return "matters:intake", ("src/components/intake/IntakeView.tsx",)
+        if _q1(query, "matter").strip():
+            return "matters:detail", ("src/components/MattersView.tsx", "src/components/goals/MatterGoalPanel.tsx")
         return "matters:default", ("src/components/MattersView.tsx",)
     if clean == "/sessions" or clean.startswith("/sessions/"):
+        if _q1(query, "diagnose").strip() == "1" or mock_state:
+            return "sessions:diagnose", ("src/components/ConversationArchive.tsx", "src/components/SessionsWorkspace.tsx")
         return "sessions", ("src/components/ConversationArchive.tsx",)
     if clean == "/manage" or clean.startswith("/manage/"):
         return "manage", ("src/components/ManageView.tsx",)
     if clean == "/guide" or clean.startswith("/guide/"):
         return "guide", ("src/components/GuideView.tsx",)
+    # Keep the bucket distinct for every entry set used by resolveRouteChunkKeys.
+    view = view.lower()
+    if view in ("ask", "run") or (not view and "mockState" not in query):
+        return "overview:ask", ("src/components/ask/AskWorkspace.tsx",)
     if view == "usage":
         return "overview:usage", ("src/components/Overview.tsx", "src/components/usage/UsageDashboard.tsx")
     if view == "activity" or mock_state:
@@ -883,7 +942,8 @@ def _overview_singleflight(home_dir: pathlib.Path) -> Dict[str, Any]:
         if flight_slot[0] is not None:
             return flight_slot[0]
     try:
-        result = reading_context.overview(home_dir)
+        with trace_span("recent_work.overview"):
+            result = reading_context.overview(home_dir)
         if is_owner and flight_slot is not None:
             flight_slot[0] = result
         return result
@@ -919,12 +979,13 @@ def _get_manage_base_context(
         if flight_slot[0] is not None:
             return flight_slot[0]
     try:
-        manager = _make_manager(store, skill_manager)
-        global_baseline = scan_global_baseline(home_dir=store.home_dir, gemini_dir=store.gemini_dir, global_agents_dir=store.global_agents_dir, code_root=store.code_root)
-        workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
-        findings = cached_run_audit(home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir, gemini_dir=store.gemini_dir, workspaces=workspaces)
-        base_inv = manager.get_manage_inventory(workspaces, global_baseline, findings, _no_copy=True)
-        res = (manager, workspaces, base_inv)
+        with trace_span("manage.base_context"):
+            manager = _make_manager(store, skill_manager)
+            global_baseline = scan_global_baseline(home_dir=store.home_dir, gemini_dir=store.gemini_dir, global_agents_dir=store.global_agents_dir, code_root=store.code_root)
+            workspaces = scan_workspaces(store.home_dir, store.code_root, store.gemini_dir, extra_paths=_repo_extra_paths(repo_path))
+            findings = cached_run_audit(home_dir=store.home_dir, code_root=store.code_root, global_agents_dir=store.global_agents_dir, gemini_dir=store.gemini_dir, workspaces=workspaces)
+            base_inv = manager.get_manage_inventory(workspaces, global_baseline, findings, _no_copy=True)
+            res = (manager, workspaces, base_inv)
         if is_owner and flight_slot is not None:
             flight_slot[0] = res
         return res
@@ -937,6 +998,16 @@ def _get_manage_base_context(
 
 
 def _extract_manage_telemetry_delta(
+    store: SessionStore,
+    workspaces: Sequence[Any],
+    base_inv: Mapping[str, Any],
+    repo_path: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    with trace_span("manage.usage_telemetry"):
+        return _extract_manage_telemetry_delta_inner(store, workspaces, base_inv, repo_path=repo_path)
+
+
+def _extract_manage_telemetry_delta_inner(
     store: SessionStore,
     workspaces: Sequence[Any],
     base_inv: Mapping[str, Any],
@@ -1114,6 +1185,17 @@ def _handle_manage_post(
     return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "unknown_api_endpoint"}, origin=origin)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _strict_parse_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite JSON float not allowed")
+    return val
+
+
 def dispatch_request(
     method: str, raw_path: str, store: SessionStore,
     static_dir: Optional[pathlib.Path] = None, origin: str = "", host: str = "",
@@ -1124,14 +1206,112 @@ def dispatch_request(
     expected_local_token: str = "", sec_fetch_site: str = "",
     on_new_clearance: Optional[Callable[[], None]] = None,
     runtime_snapshot: Optional[Callable[[], dict]] = None,
+    observability: Optional[ObservabilityRuntime] = None,
+    request_id: str = "",
+    traceparent: str = "",
+    server_port: int = 0,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Pure in-process HTTP router used by LensRequestHandler and hermetic tests."""
+    if mock_only and observability is not None and not observability.mock_only:
+        raise ValueError("Cannot pass a non-mock ObservabilityRuntime to dispatch_request when mock_only=True.")
+    verb_upper = str(method or "GET").upper()
+    path_only, _ = _split_path_query(raw_path)
+    existing_ctx = get_current_trace_context()
+    suppress_disk = (
+        existing_ctx.suppress_disk_write
+        if existing_ctx is not None
+        else (
+            bool(mock_only)
+            or (path_only == "/api/observability/events" and (observability is None or not observability.telemetry_enabled))
+        )
+    )
+    created_token = None
+    if existing_ctx is None:
+        ctx, created_token = begin_request_context(
+            method=verb_upper,
+            raw_path=raw_path,
+            request_id=request_id,
+            traceparent=traceparent,
+            suppress_disk_write=suppress_disk,
+            owner_runtime=observability,
+        )
+    else:
+        ctx = existing_ctx
+    try:
+        with trace_span("http.dispatch"):
+            status, headers, resp_body = _dispatch_request_inner(
+                method=verb_upper,
+                raw_path=raw_path,
+                store=store,
+                static_dir=static_dir,
+                origin=origin,
+                host=host,
+                body=body,
+                skill_manager=skill_manager,
+                body_too_large=body_too_large,
+                repo_path=repo_path,
+                mock_only=mock_only,
+                agent_lens_home=agent_lens_home,
+                client_address=client_address,
+                local_token=local_token,
+                expected_local_token=expected_local_token,
+                sec_fetch_site=sec_fetch_site,
+                on_new_clearance=on_new_clearance,
+                runtime_snapshot=runtime_snapshot,
+                observability=observability,
+                server_port=server_port,
+            )
+        out_headers = dict(headers)
+        wire_body = resp_body
+        if verb_upper == "HEAD":
+            if "Content-Length" not in out_headers and int(status) not in (204, 304):
+                out_headers["Content-Length"] = str(len(resp_body))
+            wire_body = b""
+        if created_token is not None and path_only.startswith("/api/"):
+            total_ms = ctx.elapsed_ms()
+            out_headers["X-Request-Id"] = ctx.request_id
+            out_headers["traceparent"] = ctx.traceparent
+            out_headers["Server-Timing"] = format_server_timing(total_ms, ctx.spans)
+            if observability is not None:
+                observability.record_request(
+                    ctx,
+                    status=status,
+                    duration_ms=total_ms,
+                    bytes_out=0 if verb_upper == "HEAD" else len(wire_body),
+                    resp_body=resp_body,
+                    suppress_disk_logs=suppress_disk,
+                )
+            return status, out_headers, wire_body
+        return status, out_headers, wire_body
+    finally:
+        if created_token is not None:
+            end_request_context(created_token)
+
+
+def _dispatch_request_inner(
+    method: str, raw_path: str, store: SessionStore,
+    static_dir: Optional[pathlib.Path] = None, origin: str = "", host: str = "",
+    body: bytes = b"", skill_manager: Optional[SkillManager] = None,
+    body_too_large: bool = False, repo_path: Optional[pathlib.Path] = None,
+    mock_only: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
+    client_address: str = "127.0.0.1", local_token: str = "",
+    expected_local_token: str = "", sec_fetch_site: str = "",
+    on_new_clearance: Optional[Callable[[], None]] = None,
+    runtime_snapshot: Optional[Callable[[], dict]] = None,
+    observability: Optional[ObservabilityRuntime] = None,
+    server_port: int = 0,
+) -> Tuple[int, Dict[str, str], bytes]:
     if not _is_loopback_peer(client_address):
         return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "non_loopback_client_forbidden"})
 
     verb = method.upper()
+    if verb not in ("GET", "HEAD", "POST", "OPTIONS"):
+        return _json_response_no_cors(HTTPStatus.NOT_IMPLEMENTED, {"ok": False, "error": "method_not_implemented"})
+
     path, query = _split_path_query(raw_path)
-    is_strict_opt2 = _is_strict_option2_path(path)
+    is_strict_opt2 = _is_strict_option2_path(path) or (
+        path == "/api/conversations" and _q1(query, "view") in ("review", "turn")
+    )
     is_sensitive_matter = _is_sensitive_matter_path(path, verb=verb)
     is_no_cors_route = is_strict_opt2 or is_sensitive_matter
 
@@ -1139,7 +1319,7 @@ def dispatch_request(
         if is_no_cors_route:
             if not _is_strict_same_local_origin(host, origin, sec_fetch_site=sec_fetch_site):
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "strict_local_origin_required"})
-            return int(HTTPStatus.NO_CONTENT), {"Vary": "Origin", "Content-Length": "0"}, b""
+            return int(HTTPStatus.NO_CONTENT), {"Cache-Control": "no-store", "Vary": "Origin", "Content-Length": "0"}, b""
         return int(HTTPStatus.NO_CONTENT), {**_cors_headers(origin), "Content-Length": "0"}, b""
 
     if is_strict_opt2 or is_sensitive_matter:
@@ -1158,26 +1338,53 @@ def dispatch_request(
             )
             return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": err_code})
 
-    if path in ("/api/observer/status", "/api/architecture", "/api/matters/learning") and verb != "GET":
+    obs_methods = _OBSERVABILITY_ALLOWED_METHODS.get(path)
+    if obs_methods is not None and verb not in obs_methods[0]:
+        st_405, hdr_405, body_405 = _json_response_no_cors(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            {"ok": False, "error": "method_not_allowed"},
+        )
+        hdr_405["Allow"] = obs_methods[1]
+        return st_405, hdr_405, body_405
+
+    if path in ("/api/observer/status", "/api/architecture", "/api/matters/learning",
+                "/api/activity/failures", "/api/conversations/compactions") and verb != "GET":
         return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
+
+    if path == "/api/conversations/recap" and verb != "POST":
+        return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
+
+    def _get_obs() -> ObservabilityRuntime:
+        if observability is not None:
+            return observability
+        return create_observability_runtime(
+            home_dir=store.home_dir,
+            agent_lens_home=agent_lens_home,
+            mock_only=mock_only,
+            attach_logger=False,
+        )
 
     if verb == "POST":
         if not _is_localhost_host(host) or not _is_localhost_origin(origin):
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "csrf_origin_forbidden"})
             return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "csrf_origin_forbidden"}, origin=origin)
-        max_bytes = MAX_INSPECT_POST_BODY_BYTES if path == "/api/skills/inspect" else MAX_POST_BODY_BYTES
+        max_bytes = _max_post_body_bytes(path)
         if body_too_large or len(body) > max_bytes:
             resp_fn = _json_response_no_cors if is_no_cors_route else (lambda s, p: _json_response(s, p, origin=origin))
             return resp_fn(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "request_body_too_large"})
         try:
-            payload = json.loads(body.decode("utf-8")) if body else {}
+            payload = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_strict_parse_float) if body else {}
             if not isinstance(payload, dict):
                 raise ValueError("JSON object expected")
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"})
             return _json_response(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json_body"}, origin=origin)
+
+        if path == "/api/observability/events":
+            st_ev, res_ev = _get_obs().ingest_telemetry_events(payload)
+            return _json_response_no_cors(st_ev, res_ev)
 
         if mock_only and path == "/api/matters/import":
             try:
@@ -1224,9 +1431,17 @@ def dispatch_request(
             if is_no_cors_route:
                 return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."})
             return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_only_read_only", "message": "Server is running in read-only --mock-only mode."}, origin=origin)
+        if path == "/api/observability/settings":
+            eff_backup_root = skill_manager.backup_root if skill_manager is not None else None
+            st_cfg, res_cfg = _get_obs().update_settings(payload, backup_root=eff_backup_root)
+            return _json_response_no_cors(st_cfg, res_cfg)
         if path == "/api/attention/ignore":
             from .attention import change_request_visibility
             status, result = change_request_visibility(store, payload, agent_lens_home=agent_lens_home)
+            return _json_response_no_cors(status, result)
+        if path == "/api/conversations/recap":
+            from .turn_recaps import generate
+            status, result = generate(store.home_dir, payload)
             return _json_response_no_cors(status, result)
         if path == "/api/conversations/sync":
             from .session_archive import sync_archive
@@ -1426,13 +1641,14 @@ def dispatch_request(
                 except LensApiError as exc:
                     return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
             from .matter_ledger.http_api import handle_matters_post_api
-            st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
+            with trace_span("matters.api"):
+                st, res_obj = handle_matters_post_api(path, payload, home_dir=store.home_dir, default_repo=repo_path)
             return _json_response_no_cors(st, res_obj)
         if path == "/api/workspace-artifacts":
             return _json_response_no_cors(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"})
         return _handle_manage_post(path, payload, store, skill_manager, repo_path, origin)
 
-    if verb != "GET":
+    if verb not in ("GET", "HEAD"):
         return _json_response(HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method_not_allowed"}, origin=origin)
 
     req_mock_state = _q1(query, "mockState").strip()
@@ -1440,6 +1656,32 @@ def dispatch_request(
         if is_no_cors_route:
             return _json_response_no_cors(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."})
         return _json_response(HTTPStatus.FORBIDDEN, {"ok": False, "error": "mock_mode_disabled", "message": "Mock fixtures are only reachable when server is started with --mock-only."}, origin=origin)
+
+    if path == "/api/observability/summary":
+        obs = _get_obs()
+        if _q1(query, "view") == "config":
+            return _json_response_no_cors(HTTPStatus.OK, obs.build_config_handshake())
+        return _json_response_no_cors(HTTPStatus.OK, obs.build_summary(port=server_port))
+
+    if path == "/api/observability/export":
+        obs = _get_obs()
+        log_lines = _int_or(_q1(query, "logLines"), 200)
+        trace_limit = _int_or(_q1(query, "traceLimit"), 50)
+        telemetry_limit = _int_or(_q1(query, "telemetryLimit"), 200)
+        filename, body_bytes = obs.build_export_bundle(
+            port=server_port,
+            log_lines=200 if log_lines is None else log_lines,
+            trace_limit=50 if trace_limit is None else trace_limit,
+            telemetry_limit=200 if telemetry_limit is None else telemetry_limit,
+        )
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "Vary": "Origin",
+            "Content-Length": str(len(body_bytes)),
+        }
+        return int(HTTPStatus.OK), headers, body_bytes
 
     if path == "/api/architecture":
         if _q1(query, "view") == "project" and not mock_only:
@@ -1473,6 +1715,8 @@ def dispatch_request(
             else:
                 view_mode = _q1(query, "view")
                 result = _overview_singleflight(store.home_dir)
+                if view_mode == "count":
+                    return _json_response(HTTPStatus.OK, {"projectCount": len(result.get("projects") or [])}, origin=origin)
                 if view_mode == "reading" and isinstance(result.get("evidence"), dict):
                     # Only the source page needs transcript bodies; never mutate the shared dict in place.
                     stripped_ev = {
@@ -1513,6 +1757,19 @@ def dispatch_request(
             return _json_response(HTTPStatus.CONFLICT, {"error": "invalid_replay"}, origin=origin)
         return _json_response(HTTPStatus.OK, {"replay": replay}, origin=origin)
 
+    if path == "/api/conversations/compactions":
+        from .compaction_review import inspect_compactions
+        params = parse_qs(urlparse(raw_path).query, keep_blank_values=True)
+        ids, turns = params.get("id", []), params.get("turn", [])
+        if (len(params) != 2 or len(ids) != 1 or not is_valid_session_id(ids[0]) or len(turns) != 1
+                or not 0 < len(turns[0]) <= 5 or not turns[0].isascii() or not turns[0].isdecimal()
+                or turns[0].startswith("0") or int(turns[0]) > 20_000):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"error": "invalid_turn"})
+        detail = None if mock_only else inspect_compactions(store.home_dir, ids[0], int(turns[0]))
+        if detail is None:
+            return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"error": "compactions_unavailable"})
+        return _json_response_no_cors(HTTPStatus.OK, {"id": ids[0], **detail})
+
     if path == "/api/conversations":
         if mock_only:
             from .mock_fixtures import get_mock_conversations_payload
@@ -1527,9 +1784,22 @@ def dispatch_request(
             return _json_response(HTTPStatus.OK, result, origin=origin)
         from .session_archive import browse
         turn = _q1(query, "turn")
-        result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
-                        system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
-                        sid=_q1(query, "id"), turn=None if turn == "latest" else (_int_or(turn, 1) or 1))
+        view = _q1(query, "view") if _q1(query, "id") else ""
+        if view not in ("review", "turn"):
+            view = ""
+        with trace_span("conversations.browse"):
+            result = browse(store.home_dir, query=_q1(query, "q"), app=_q1(query, "app"),
+                            system=_q1(query, "system") == "1", offset=_int_or(_q1(query, "offset"), 0) or 0,
+                            sid=_q1(query, "id"), turn=None if turn == "latest" else (_int_or(turn, 1) or 1),
+                            view=view)
+        if "reviewTurns" in result:
+            from .session_review import indexed_usage
+            from .turn_recaps import hydrate
+            hydrate(store.home_dir, result)
+            result["usage"] = indexed_usage(store.home_dir, agent_lens_home, result["item"])
+            return _json_response_no_cors(HTTPStatus.OK, result)
+        if is_no_cors_route:
+            return _json_response_no_cors(HTTPStatus.OK, result)
         return _json_response(HTTPStatus.OK, result, origin=origin)
 
     if path == "/api/intake" or path.startswith("/api/intake/"):
@@ -1560,7 +1830,9 @@ def dispatch_request(
                 except LensApiError as exc:
                     return _api_error_response(exc, origin=origin)
             from .matter_ledger.http_api import list_matters_api_payload
-            return _json_response(HTTPStatus.OK, list_matters_api_payload(home_dir=store.home_dir, include_resolved=inc_resolved), origin=origin)
+            with trace_span("matters.api"):
+                matters_payload = list_matters_api_payload(home_dir=store.home_dir, include_resolved=inc_resolved)
+            return _json_response(HTTPStatus.OK, matters_payload, origin=origin)
         if path == "/api/matters/learning":
             code = _q1(query, "code").strip()
             if mock_only:
@@ -1652,18 +1924,42 @@ def dispatch_request(
             except LensApiError as exc:
                 return _api_error_response(exc, origin=origin)
         from .matter_ledger.http_api import get_matter_detail_api_payload
-        st_d, body_d = get_matter_detail_api_payload(code_seg, home_dir=store.home_dir)
+        with trace_span("matters.api"):
+            st_d, body_d = get_matter_detail_api_payload(code_seg, home_dir=store.home_dir)
         return _json_response(st_d, body_d, origin=origin)
 
     if path == "/api/answers/session":
-        from .session_answers import session_projection
+        from .session_answers import ReviewBusy, session_projection
         ids = parse_qs(urlparse(raw_path).query, keep_blank_values=True).get("id", [])
         if len(ids) != 1 or not is_valid_session_id(ids[0]):
             return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_session_id"})
-        detail = session_projection(store, ids[0], repo_path, agent_lens_home, (req_mock_state or "") if mock_only else None)
+        review = _q1(query, "view") == "review"
+        records = _q1(query, "records") if review else ""
+        if records and records != "summary" and not (
+            len(records) <= 9 and records.isascii() and records.isdecimal() and not records.startswith("0")
+        ):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_turn"})
+        try:
+            detail = session_projection(
+                store, ids[0], repo_path, agent_lens_home, (req_mock_state or "") if mock_only else None,
+                review=review, records=records,
+            )
+        except ReviewBusy:
+            return _json_response_no_cors(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "review_busy"})
         if detail is None:
             return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"})
         return _json_response_no_cors(HTTPStatus.OK, detail)
+
+    if path == "/api/activity/failures":
+        from .activity_failures import review_failures
+        params = parse_qs(urlparse(raw_path).query, keep_blank_values=True)
+        ids = params.get("id", [])
+        if len(params) != 1 or len(ids) != 1 or not is_valid_session_id(ids[0]):
+            return _json_response_no_cors(HTTPStatus.BAD_REQUEST, {"error": "invalid_session_id"})
+        review = None if mock_only else review_failures(store, ids[0])
+        if review is None:
+            return _json_response_no_cors(HTTPStatus.NOT_FOUND, {"error": "activity_unavailable"})
+        return _json_response_no_cors(HTTPStatus.OK, review)
 
     if path == "/api/activity/preview" and not mock_only:
         from .activity import recent_exchange
@@ -1671,7 +1967,18 @@ def dispatch_request(
 
     if path == "/api/activity" and not mock_only:
         from .activity import recent_sessions
-        return _json_response(HTTPStatus.OK, recent_sessions(store), origin=origin)
+        feed = recent_sessions(store)
+        if _q1(query, "view") == "picker":
+            # The chooser needs labels and issue counts, not all tool traces.
+            sessions = []
+            for row in feed["sessions"]:
+                activity = row.get("activity") or {}
+                sessions.append({
+                    **{key: row.get(key) for key in ("id", "title", "sourceApp", "workspaceLabel", "lastModifiedIso")},
+                    "activity": {key: activity[key] for key in ("state", "failures") if key in activity},
+                })
+            feed = {"sessions": sessions}
+        return _json_response(HTTPStatus.OK, feed, origin=origin)
 
     if path == "/api/usage":
         if mock_only:
@@ -1688,9 +1995,8 @@ def dispatch_request(
             except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .usage_stats import get_usage_dashboard
-        return _json_response_no_cors(
-            HTTPStatus.OK,
-            get_usage_dashboard(
+        with trace_span("usage.dashboard"):
+            usage_payload = get_usage_dashboard(
                 store.home_dir,
                 agent_lens_home=agent_lens_home,
                 range_key=_q1(query, "range", "7d"),
@@ -1702,8 +2008,8 @@ def dispatch_request(
                 limit=_int_or(_q1(query, "limit"), 50) or 50,
                 offset=_int_or(_q1(query, "offset"), 0) or 0,
                 force_refresh=_q1(query, "refresh", "0").strip().lower() in ("1", "true", "yes"),
-            ),
-        )
+            )
+        return _json_response_no_cors(HTTPStatus.OK, usage_payload)
 
     if path == "/api/usage/day":
         start_d = _q1(query, "date") or _q1(query, "start")
@@ -1740,14 +2046,18 @@ def dispatch_request(
             except LensApiError as exc:
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         from .usage_stats import get_usage_summary
-        return _json_response_no_cors(
-            HTTPStatus.OK,
-            get_usage_summary(
-                store.home_dir,
-                agent_lens_home=agent_lens_home,
-                force_refresh=_q1(query, "refresh", "0").strip().lower() in ("1", "true", "yes"),
-            ),
+        summary = get_usage_summary(
+            store.home_dir,
+            agent_lens_home=agent_lens_home,
+            force_refresh=_q1(query, "refresh", "0").strip().lower() in ("1", "true", "yes"),
         )
+        if _q1(query, "view") == "preview":
+            summary = {
+                "currency": summary["currency"], "exchangeRates": summary["exchangeRates"],
+                **{period: {k: summary[period][k] for k in ("totalCostUsd", "totalRequests")}
+                   for period in ("today", "last7d", "last30d")},
+            }
+        return _json_response_no_cors(HTTPStatus.OK, summary)
 
     if path == "/api/checkup":
         if _q1(query, "view") == "bound-history":
@@ -1762,7 +2072,8 @@ def dispatch_request(
             checkup = get_mock_checkup_payload(req_mock_state or None)
         else:
             from .checkup.engine import load_checkup_view
-            checkup = load_checkup_view(agent_lens_home=agent_lens_home)
+            with trace_span("checkup.view"):
+                checkup = load_checkup_view(agent_lens_home=agent_lens_home)
         from .checkup.projections import checkup_response
         checkup = checkup_response(checkup, _q1(query, "view"), None if mock_only else store.home_dir)
         return _json_response_no_cors(HTTPStatus.OK, checkup)
@@ -1813,9 +2124,10 @@ def dispatch_request(
                 return _json_response_no_cors(exc.status_code, {"ok": False, "error": exc.code, "message": exc.message, **exc.extra})
         else:
             from .attention import build_attention_projection
-            projection = build_attention_projection(
-                store, agent_lens_home=agent_lens_home, on_new_clearance=on_new_clearance,
-            )
+            with trace_span("attention.projection"):
+                projection = build_attention_projection(
+                    store, agent_lens_home=agent_lens_home, on_new_clearance=on_new_clearance,
+                )
         if view == "ignored":
             return _json_response_no_cors(HTTPStatus.OK, {"ok": True, "requests": []})
         if view in ("menu", "turn"):
@@ -1894,12 +2206,14 @@ def dispatch_request(
             except LensApiError as exc:
                 return _api_error_response(exc, origin=origin)
         cfg = load_settings(home_dir=store.home_dir)
-        return _json_response(HTTPStatus.OK, store.get_snapshot(
-            limit=_int_or(raw_limit, cfg.snapshot_sessions) or cfg.snapshot_sessions,
-            include_system=inc_sys, repo_path=repo_path, agent_lens_home=agent_lens_home,
-            worktree_filter=_q1(query, "worktree").strip() or None,
-            session_filter=_q1(query, "session").strip() or None, _no_copy=True,
-        ), origin=origin)
+        with trace_span("sessions.snapshot"):
+            snap_payload = store.get_snapshot(
+                limit=_int_or(raw_limit, cfg.snapshot_sessions) or cfg.snapshot_sessions,
+                include_system=inc_sys, repo_path=repo_path, agent_lens_home=agent_lens_home,
+                worktree_filter=_q1(query, "worktree").strip() or None,
+                session_filter=_q1(query, "session").strip() or None, _no_copy=True,
+            )
+        return _json_response(HTTPStatus.OK, snap_payload, origin=origin)
 
     if path == "/api/manage/inventory":
         if mock_only:
@@ -1922,7 +2236,8 @@ def dispatch_request(
             for cand in (canon, canon.replace("-", "_"), canon.replace("_", "-"), p_own, p_own.replace("-", "_")):
                 if cand:
                     mcp_aliases[cand] = canon
-        usage_tel = store.get_config_usage_telemetry(workspaces, known_skill_slugs=known_slugs, mcp_server_aliases=mcp_aliases)
+        with trace_span("manage.usage_telemetry"):
+            usage_tel = store.get_config_usage_telemetry(workspaces, known_skill_slugs=known_slugs, mcp_server_aliases=mcp_aliases)
         return _json_response(
             HTTPStatus.OK,
             manager.attach_usage_telemetry(
@@ -1999,7 +2314,8 @@ def dispatch_request(
             from .mock_fixtures import get_mock_session_detail_payload
             detail = get_mock_session_detail_payload(sid)
         else:
-            detail = store.get_session_detail(sid, repo_path=repo_path, agent_lens_home=agent_lens_home, _no_copy=True)
+            with trace_span("sessions.detail"):
+                detail = store.get_session_detail(sid, repo_path=repo_path, agent_lens_home=agent_lens_home, _no_copy=True)
         if detail is None:
             return _json_response(HTTPStatus.NOT_FOUND, {"ok": False, "error": "session_not_found"}, origin=origin)
         return _json_response(HTTPStatus.OK, detail, origin=origin)
@@ -2148,6 +2464,8 @@ class LensHTTPServer(socketserver.ThreadingTCPServer):
         static_dir: Optional[pathlib.Path] = None, skill_manager: Optional[SkillManager] = None,
         repo_path: Optional[pathlib.Path] = None, mock_only: bool = False,
         agent_lens_home: Optional[pathlib.Path] = None,
+        observability: Optional[ObservabilityRuntime] = None,
+        obs_cli_overrides: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.store, self.static_dir, self.skill_manager = store, static_dir, skill_manager
         self.repo_path, self.mock_only, self.agent_lens_home = repo_path, mock_only, agent_lens_home
@@ -2155,6 +2473,15 @@ class LensHTTPServer(socketserver.ThreadingTCPServer):
         self._init_lock = threading.Lock()
         from .runtime_map import RuntimeMap
         self._runtime_map = RuntimeMap()
+        if mock_only and observability is not None and not observability.mock_only:
+            raise ValueError("Cannot attach a non-mock ObservabilityRuntime to a mock_only LensHTTPServer.")
+        self.observability = observability or create_observability_runtime(
+            home_dir=store.home_dir,
+            agent_lens_home=agent_lens_home,
+            mock_only=mock_only,
+            cli_overrides=obs_cli_overrides,
+            attach_logger=not mock_only,
+        )
         self._maintenance_worker: Optional[threading.Thread] = None
         self._activity_lock = threading.Lock()
         self._had_real_api_request = False
@@ -2163,6 +2490,13 @@ class LensHTTPServer(socketserver.ThreadingTCPServer):
         super().__init__(server_address, LensRequestHandler)
         self.server_name = str(self.server_address[0])
         self.server_port = int(self.server_address[1])
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            if getattr(self, "observability", None) is not None:
+                self.observability.close()
 
     def serve_forever(self, poll_interval: float = 0.5) -> None:
         if self.mock_only:
@@ -2237,7 +2571,8 @@ class LensHTTPServer(socketserver.ThreadingTCPServer):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)):
             return
-        _get_logger().debug("Server connection error from %s: %s", client_address, exc)
+        safe_msg = sanitize_observability_text(str(exc), home_dir=self.store.home_dir, max_len=256) if exc is not None else ""
+        _get_logger().debug("Server connection error: %s: %s", type(exc).__name__ if exc is not None else "Unknown", safe_msg)
 
 
 class LensRequestHandler(socketserver.StreamRequestHandler):
@@ -2317,40 +2652,47 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
             _crlf = self.rfile.readline(4)
         return (b"" if too_large else b"".join(chunks)), too_large
 
+    def _send_early_error(self, status: int, error_code: str, *, target: str = "") -> None:
+        self.close_connection = True
+        body = json.dumps({"ok": False, "error": error_code}, separators=(",", ":")).encode("utf-8")
+        inbound_req_id = self.headers.get("X-Request-Id") if getattr(self, "headers", None) is not None else None
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Request-Id": parse_or_create_request_id(inbound_req_id),
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+        }
+        eff_target = target or getattr(self, "path", "")
+        if eff_target.startswith("/api/"):
+            inbound_tp = self.headers.get("traceparent") if getattr(self, "headers", None) is not None else None
+            _tid, _sid, _psid, out_tp = parse_or_create_traceparent(inbound_tp)
+            headers["traceparent"] = out_tp
+        self._send_raw_response(status, headers, body)
+
     def _handle_one_request(self) -> None:
+        self.command = ""
+        self.path = "/"
+        self.request_version = "HTTP/1.1"
+        self.headers = _HTTPHeaders()
         raw_line = self.rfile.readline(65537)
         if not raw_line:
             self.close_connection = True
             return
         if len(raw_line) > 65536:
-            self.close_connection = True
-            self._send_raw_response(
-                HTTPStatus.URI_TOO_LONG,
-                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                b'{"ok":false,"error":"uri_too_long"}',
-            )
+            self._send_early_error(HTTPStatus.URI_TOO_LONG, "uri_too_long")
             return
         req_line = raw_line.decode("iso-8859-1").rstrip("\r\n")
         parts = req_line.split()
         if len(parts) == 3:
             method, target, version = parts
             if version not in ("HTTP/1.1", "HTTP/1.0"):
-                self.close_connection = True
-                self._send_raw_response(
-                    HTTPStatus.BAD_REQUEST,
-                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                    b'{"ok":false,"error":"invalid_http_version"}',
-                )
+                self._send_early_error(HTTPStatus.BAD_REQUEST, "invalid_http_version", target=target)
                 return
         elif len(parts) == 2 and parts[0] == "GET":
             method, target, version = parts[0], parts[1], "HTTP/0.9"
         else:
-            self.close_connection = True
-            self._send_raw_response(
-                HTTPStatus.BAD_REQUEST,
-                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                b'{"ok":false,"error":"malformed_request_line"}',
-            )
+            self._send_early_error(HTTPStatus.BAD_REQUEST, "malformed_request_line")
             return
 
         hdr_pairs: List[Tuple[str, str]] = []
@@ -2361,80 +2703,40 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
                 if len(hline) > 65536:
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"header_too_large"}',
-                    )
+                    self._send_early_error(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, "header_too_large", target=target)
                     return
                 if hline[:1] in (b" ", b"\t"):
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.BAD_REQUEST,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"obs_fold_rejected"}',
-                    )
+                    self._send_early_error(HTTPStatus.BAD_REQUEST, "obs_fold_rejected", target=target)
                     return
                 hdr_count += 1
                 if hdr_count > 100:
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"too_many_headers"}',
-                    )
+                    self._send_early_error(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, "too_many_headers", target=target)
                     return
                 decoded = hline.decode("iso-8859-1").rstrip("\r\n")
                 if ":" not in decoded:
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.BAD_REQUEST,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"malformed_header"}',
-                    )
+                    self._send_early_error(HTTPStatus.BAD_REQUEST, "malformed_header", target=target)
                     return
                 k, v = decoded.split(":", 1)
                 if not k or k != k.strip() or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in k):
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.BAD_REQUEST,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"invalid_header_name"}',
-                    )
+                    self._send_early_error(HTTPStatus.BAD_REQUEST, "invalid_header_name", target=target)
                     return
                 hdr_pairs.append((k, v.strip()))
 
         self.headers = _HTTPHeaders(hdr_pairs)
         if "transfer-encoding" in self.headers and "content-length" in self.headers:
-            self.close_connection = True
-            self._send_raw_response(
-                HTTPStatus.BAD_REQUEST,
-                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                b'{"ok":false,"error":"ambiguous_body_framing"}',
-            )
+            self._send_early_error(HTTPStatus.BAD_REQUEST, "ambiguous_body_framing", target=target)
             return
 
         if not target.startswith("/"):
             parsed_t = urlparse(target)
             if parsed_t.scheme.lower() in ("http", "https") and parsed_t.netloc:
                 if not _is_localhost_host(parsed_t.netloc):
-                    self.close_connection = True
-                    self._send_raw_response(
-                        HTTPStatus.FORBIDDEN,
-                        {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                        b'{"ok":false,"error":"strict_local_origin_required"}',
-                    )
+                    self._send_early_error(HTTPStatus.FORBIDDEN, "strict_local_origin_required", target=parsed_t.path or "/")
                     return
                 norm_p = parsed_t.path or "/"
                 target = f"{norm_p}?{parsed_t.query}" if parsed_t.query else norm_p
             elif not (method == "OPTIONS" and target == "*"):
-                self.close_connection = True
-                self._send_raw_response(
-                    HTTPStatus.BAD_REQUEST,
-                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                    b'{"ok":false,"error":"invalid_request_target"}',
-                )
+                self._send_early_error(HTTPStatus.BAD_REQUEST, "invalid_request_target", target=target)
                 return
 
         # HTTP methods are case-sensitive per RFC 9110 §9.1.
@@ -2458,12 +2760,7 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
         elif self.command == "OPTIONS":
             self.do_OPTIONS()
         else:
-            self.close_connection = True
-            self._send_raw_response(
-                HTTPStatus.NOT_IMPLEMENTED,
-                {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                b'{"ok":false,"error":"method_not_implemented"}',
-            )
+            self._send_early_error(HTTPStatus.NOT_IMPLEMENTED, "method_not_implemented", target=self.path)
 
     def handle(self) -> None:
         self.close_connection = False
@@ -2481,6 +2778,20 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
         *,
         send_body: bool = True,
     ) -> None:
+        req_path, req_query = _split_path_query(self.path)
+        is_api = req_path.startswith("/api/")
+        obs = getattr(self.server, "observability", None)
+        suppress_disk = bool(self.server.mock_only) or (
+            req_path == "/api/observability/events" and (obs is None or not obs.telemetry_enabled)
+        )
+        ctx, ctx_token = begin_request_context(
+            method=method,
+            raw_path=self.path,
+            request_id=self.headers.get("X-Request-Id"),
+            traceparent=self.headers.get("traceparent"),
+            suppress_disk_write=suppress_disk,
+            owner_runtime=obs,
+        )
         try:
             client_ip = str(self.client_address[0]) if self.client_address else ""
             origin = self.headers.get("Origin") or ""
@@ -2488,9 +2799,8 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
             accept_enc = self.headers.get("Accept-Encoding") or ""
             accept_gzip = _accepts_gzip(accept_enc)
             if_none_match = self.headers.get("If-None-Match") or ""
-            req_path, req_query = _split_path_query(self.path)
 
-            if method in ("GET", "HEAD") and not req_path.startswith("/api/"):
+            if method in ("GET", "HEAD") and not is_api:
                 if not _is_loopback_peer(client_ip):
                     status, headers, resp_body = _json_response_no_cors(
                         HTTPStatus.FORBIDDEN,
@@ -2505,15 +2815,29 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                         accept_gzip=accept_gzip,
                         if_none_match=if_none_match,
                     )
+                total_ms = ctx.elapsed_ms()
                 self._send_raw_response(status, headers, resp_body, send_body=send_body and method != "HEAD")
+                if obs is not None:
+                    obs.record_request(
+                        ctx,
+                        status=status,
+                        duration_ms=total_ms,
+                        bytes_out=0 if method == "HEAD" else len(resp_body),
+                        resp_body=resp_body,
+                        suppress_disk_logs=suppress_disk,
+                    )
                 return
 
-            tracked = method != "OPTIONS" and req_path.startswith("/api/") and req_path not in ("/api/health", "/api/architecture")
+            tracked = (
+                method != "OPTIONS"
+                and is_api
+                and req_path not in ("/api/health", "/api/architecture", "/api/observability/summary")
+            )
             ticket = self.server._begin_api_request(req_path) if tracked else None
             status = HTTPStatus.INTERNAL_SERVER_ERROR
             try:
                 eff_sm = self.server.get_skill_manager() if _needs_skill_manager(req_path) else self.server.skill_manager
-                dispatch_method = "GET" if method == "HEAD" else method
+                dispatch_method = "HEAD" if (method == "HEAD" and req_path in _OBSERVABILITY_ALLOWED_METHODS) else ("GET" if method == "HEAD" else method)
                 status, headers, resp_body = dispatch_request(
                     method=dispatch_method, raw_path=self.path, store=self.server.store, static_dir=self.server.static_dir,
                     origin=origin, host=host, body=body,
@@ -2525,12 +2849,14 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                     sec_fetch_site=self.headers.get("Sec-Fetch-Site") or "",
                     on_new_clearance=self.server.on_new_clearance,
                     runtime_snapshot=self.server._runtime_snapshot,
+                    observability=obs,
+                    server_port=int(getattr(self.server, "server_port", 0)),
                 )
             finally:
                 if ticket is not None:
                     self.server._end_api_request(ticket, status)
             out_headers = dict(headers)
-            if req_path.startswith("/api/"):
+            if is_api:
                 ctype = out_headers.get("Content-Type", "").lower()
                 if "application/json" in ctype:
                     out_headers["Cache-Control"] = "no-store"
@@ -2544,25 +2870,59 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
                                 resp_body = gz_body
                                 out_headers["Content-Encoding"] = "gzip"
                                 out_headers["Content-Length"] = str(len(gz_body))
+            total_ms = ctx.elapsed_ms()
+            if is_api:
+                out_headers["X-Request-Id"] = ctx.request_id
+                out_headers["traceparent"] = ctx.traceparent
+                out_headers["Server-Timing"] = format_server_timing(total_ms, ctx.spans)
             self._send_raw_response(status, out_headers, resp_body, send_body=send_body and method != "HEAD")
+            if obs is not None:
+                obs.record_request(
+                    ctx,
+                    status=status,
+                    duration_ms=total_ms,
+                    bytes_out=0 if method == "HEAD" else len(resp_body),
+                    resp_body=resp_body,
+                    suppress_disk_logs=suppress_disk,
+                )
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             self.close_connection = True
             return
         except Exception as exc:
-            _get_logger().warning("Unhandled error handling %s %s: %s", method, self.path, exc, exc_info=True)
+            safe_route = normalize_api_route(self.path)
+            safe_msg = sanitize_observability_text(str(exc), home_dir=self.server.store.home_dir, max_len=256)
+            if not suppress_disk:
+                _get_logger().warning("Unhandled error handling %s %s: %s: %s", method, safe_route, type(exc).__name__, safe_msg)
             self.close_connection = True
+            total_ms = ctx.elapsed_ms()
             err_body = b'{"ok":false,"error":"internal_server_error"}'
             err_headers = {
                 "Content-Type": "application/json; charset=utf-8",
                 "Cache-Control": "no-store",
                 "Vary": "Origin",
+                "X-Request-Id": ctx.request_id,
+                "traceparent": ctx.traceparent,
+                "Server-Timing": format_server_timing(total_ms, ctx.spans),
                 "Content-Length": str(len(err_body)),
                 "Connection": "close",
             }
+            if obs is not None:
+                obs.record_request(
+                    ctx,
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    duration_ms=total_ms,
+                    bytes_out=0 if method == "HEAD" else len(err_body),
+                    resp_body=err_body,
+                    suppress_disk_logs=suppress_disk,
+                    exception_type=type(exc).__name__,
+                )
             try:
                 self._send_raw_response(HTTPStatus.INTERNAL_SERVER_ERROR, err_headers, err_body, send_body=send_body and method != "HEAD")
             except OSError as write_exc:
-                _get_logger().debug("Failed writing 500 fallback response: %s", write_exc)
+                if not suppress_disk:
+                    _get_logger().debug("Failed writing 500 fallback response: %s", type(write_exc).__name__)
+        finally:
+            end_request_context(ctx_token)
 
     def do_OPTIONS(self) -> None:
         self._write_dispatched("OPTIONS")
@@ -2575,7 +2935,7 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
 
     def do_POST(self) -> None:
         req_path, _ = _split_path_query(self.path)
-        max_bytes = MAX_INSPECT_POST_BODY_BYTES if req_path == "/api/skills/inspect" else MAX_POST_BODY_BYTES
+        max_bytes = _max_post_body_bytes(req_path)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             if (self.headers.get("Expect") or "").lower() == "100-continue":
@@ -2587,12 +2947,7 @@ class LensRequestHandler(socketserver.StreamRequestHandler):
         if raw_cl:
             parsed_cl = _int_or(raw_cl, None)
             if parsed_cl is None or parsed_cl < 0:
-                self.close_connection = True
-                self._send_raw_response(
-                    HTTPStatus.BAD_REQUEST,
-                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "close"},
-                    b'{"ok":false,"error":"invalid_content_length"}',
-                )
+                self._send_early_error(HTTPStatus.BAD_REQUEST, "invalid_content_length")
                 return
             length = parsed_cl
         else:
@@ -2610,6 +2965,8 @@ def create_server(
     host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, static_dir: Optional[pathlib.Path] = DEFAULT_STATIC_DIR,
     store: Optional[SessionStore] = None, skill_manager: Optional[SkillManager] = None,
     repo_path: Optional[pathlib.Path] = None, mock_only: bool = False, agent_lens_home: Optional[pathlib.Path] = None,
+    observability: Optional[ObservabilityRuntime] = None,
+    obs_cli_overrides: Optional[Mapping[str, Any]] = None,
 ) -> LensHTTPServer:
     if store is None:
         from .session_store import SessionStore as _SessionStore
@@ -2617,7 +2974,17 @@ def create_server(
         eff_store: Any = _SessionStore()
     else:
         eff_store = store
-    return LensHTTPServer((host, port), store=eff_store, static_dir=static_dir, skill_manager=skill_manager, repo_path=repo_path, mock_only=mock_only, agent_lens_home=agent_lens_home)
+    return LensHTTPServer(
+        (host, port),
+        store=eff_store,
+        static_dir=static_dir,
+        skill_manager=skill_manager,
+        repo_path=repo_path,
+        mock_only=mock_only,
+        agent_lens_home=agent_lens_home,
+        observability=observability,
+        obs_cli_overrides=obs_cli_overrides,
+    )
 
 
 def _expand_home_fast(raw: Optional[str], home: pathlib.Path, fallback: str) -> pathlib.Path:
@@ -2684,7 +3051,7 @@ def _resolve_repo_root_fast(raw_repo: Optional[str], mock_only: bool) -> Optiona
                 if git_entry.is_dir() and (git_entry / "HEAD").is_file():
                     return pathlib.Path(os.path.realpath(str(probe)))
         except OSError as exc:
-            _get_logger().debug("Fast repo root probe fell back for %s: %s", raw_repo, exc)
+            _get_logger().debug("Fast repo root probe fell back: %s", type(exc).__name__)
         return resolve_repo_root(raw_repo)
     if mock_only:
         return None
@@ -2712,6 +3079,7 @@ def _is_port_actively_listening(host: str, port: int) -> bool:
 
 def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    valid_log_levels = ("DEBUG", "INFO", "WARNING", "ERROR")
     opts: Dict[str, Any] = {
         "host": None,
         "port": None,
@@ -2721,6 +3089,9 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         "reload": False,
         "open_chrome": False,
         "no_menubar": False,
+        "log_level": None,
+        "no_log_file": False,
+        "telemetry": None,
         "agent_lens_home": None,
         "static_dir": str(DEFAULT_STATIC_DIR),
         "home": None,
@@ -2734,6 +3105,7 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         "--host": "host",
         "--port": "port",
         "--repo": "repo",
+        "--log-level": "log_level",
         "--agent-lens-home": "agent_lens_home",
         "--static-dir": "static_dir",
         "--home": "home",
@@ -2750,6 +3122,7 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         "--reload": "reload",
         "--open-chrome": "open_chrome",
         "--no-menubar": "no_menubar",
+        "--no-log-file": "no_log_file",
     }
     use_argparse = False
     i = 0
@@ -2759,6 +3132,14 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
         if tok in ("-h", "--help"):
             use_argparse = True
             break
+        if tok == "--telemetry":
+            opts["telemetry"] = True
+            i += 1
+            continue
+        if tok == "--no-telemetry":
+            opts["telemetry"] = False
+            i += 1
+            continue
         if tok in bool_flags:
             opts[bool_flags[tok]] = True
             i += 1
@@ -2773,6 +3154,12 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
                     except ValueError:
                         use_argparse = True
                         break
+                elif dest == "log_level":
+                    up_lvl = val.strip().upper()
+                    if up_lvl not in valid_log_levels:
+                        use_argparse = True
+                        break
+                    opts[dest] = up_lvl
                 else:
                     opts[dest] = val
                 i += 1
@@ -2786,6 +3173,12 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
                 except ValueError:
                     use_argparse = True
                     break
+            elif dest == "log_level":
+                up_lvl = val.strip().upper()
+                if up_lvl not in valid_log_levels:
+                    use_argparse = True
+                    break
+                opts[dest] = up_lvl
             else:
                 opts[dest] = val
             i += 2
@@ -2798,6 +3191,12 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
 
     import argparse
 
+    def _parse_log_level_arg(raw: str) -> str:
+        up = str(raw).strip().upper()
+        if up not in valid_log_levels:
+            raise argparse.ArgumentTypeError(f"invalid log level: {raw!r} (choose from DEBUG, INFO, WARNING, ERROR)")
+        return up
+
     ap = argparse.ArgumentParser(description="Backread local control plane & observability server.")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
@@ -2807,6 +3206,10 @@ def _parse_server_args(argv: Optional[Sequence[str]]) -> Dict[str, Any]:
     ap.add_argument("--reload", action="store_true", default=False)
     ap.add_argument("--no-menubar", action="store_true", help="Skip the macOS menu bar for this launch")
     ap.add_argument("--open-chrome", action="store_true", help="Open this server in Chrome on macOS")
+    ap.add_argument("--log-level", type=_parse_log_level_arg, default=None)
+    ap.add_argument("--no-log-file", action="store_true", default=False)
+    ap.add_argument("--telemetry", dest="telemetry", action="store_true", default=None)
+    ap.add_argument("--no-telemetry", dest="telemetry", action="store_false", default=None)
     ap.add_argument("--agent-lens-home", default=None)
     ap.add_argument("--static-dir", default=str(DEFAULT_STATIC_DIR))
     ap.add_argument("--home", default=None)
@@ -2894,12 +3297,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     static_p = pathlib.Path(args["static_dir"]).expanduser() if args["static_dir"] else None
     alh_p = pathlib.Path(args["agent_lens_home"]).expanduser() if args["agent_lens_home"] else None
+    obs_cli_overrides: Dict[str, Any] = {}
+    if args.get("log_level") is not None:
+        obs_cli_overrides["log_level"] = args["log_level"]
+    if args.get("no_log_file"):
+        obs_cli_overrides["log_to_file"] = False
+    if args.get("telemetry") is not None:
+        obs_cli_overrides["telemetry_enabled"] = bool(args["telemetry"])
 
     httpd: Optional[LensHTTPServer] = None
     if port == 0:
         httpd = create_server(
             host=host, port=0, static_dir=static_p, store=store, skill_manager=manager,
             repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+            obs_cli_overrides=obs_cli_overrides,
         )
     elif args["auto_port"]:
         orig_port = port
@@ -2910,6 +3321,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 httpd = create_server(
                     host=host, port=cand, static_dir=static_p, store=store, skill_manager=manager,
                     repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+                    obs_cli_overrides=obs_cli_overrides,
                 )
                 if cand != orig_port:
                     print(f"[backread] Port {orig_port} is already in use; using free API port {cand} for this session", flush=True)
@@ -2932,6 +3344,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             httpd = create_server(
                 host=host, port=port, static_dir=static_p, store=store, skill_manager=manager,
                 repo_path=repo_p, mock_only=mock_only, agent_lens_home=alh_p,
+                obs_cli_overrides=obs_cli_overrides,
             )
         except PermissionError:
             sys.stderr.write("[backread] The current environment does not allow local HTTP listeners.\n")
@@ -2947,9 +3360,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if mock_only:
         print("[backread] mode: mock-only (in-memory read-only fixtures)", flush=True)
     elif repo_p is not None:
-        print(f"[backread] bound repo: {repo_p}", flush=True)
+        print(f"[backread] bound repo: {sanitize_observability_text(str(repo_p), home_dir=home_dir, max_len=256)}", flush=True)
     if static_p and static_p.is_dir():
-        print(f"[backread] serving static UI from {static_p}", flush=True)
+        print(f"[backread] serving static UI from {sanitize_observability_text(str(static_p), home_dir=home_dir, max_len=256)}", flush=True)
 
     shutdown_event = threading.Event()
 
@@ -2968,9 +3381,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if callable(fn):
                         fn(home_dir, mock_only=False)
                 except ImportError as exc:
-                    _get_logger().debug("Native accelerator module unavailable: %s", exc)
+                    _get_logger().debug("Native accelerator module unavailable: %s", type(exc).__name__)
                 except Exception as exc:
-                    _get_logger().debug("Background native build skipped: %s", exc)
+                    _get_logger().debug(
+                        "Background native build skipped: %s: %s",
+                        type(exc).__name__,
+                        sanitize_observability_text(str(exc), home_dir=home_dir, max_len=160),
+                    )
 
             threading.Thread(target=_start_native_build, name="lens-native-build", daemon=True).start()
 
@@ -2984,7 +3401,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 try:
                     _overview_singleflight(store.home_dir)
                 except Exception as exc:
-                    _get_logger().debug("Startup warmup reading_context.overview skipped: %s", exc)
+                    _get_logger().debug(
+                        "Startup warmup reading_context.overview skipped: %s: %s",
+                        type(exc).__name__,
+                        sanitize_observability_text(str(exc), home_dir=home_dir, max_len=160),
+                    )
                 if shutdown_event.is_set() or httpd._had_real_api_request:
                     return
                 try:
@@ -2992,9 +3413,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                     activity.recent_sessions(store)
                 except Exception as exc:
-                    _get_logger().debug("Startup warmup activity.recent_sessions skipped: %s", exc)
+                    _get_logger().debug(
+                        "Startup warmup activity.recent_sessions skipped: %s: %s",
+                        type(exc).__name__,
+                        sanitize_observability_text(str(exc), home_dir=home_dir, max_len=160),
+                    )
             except Exception as exc:
-                _get_logger().debug("Startup warmup import skipped: %s", exc)
+                _get_logger().debug(
+                    "Startup warmup import skipped: %s: %s",
+                    type(exc).__name__,
+                    sanitize_observability_text(str(exc), home_dir=home_dir, max_len=160),
+                )
 
         threading.Thread(target=_startup_warmup, name="lens-startup-warmup", daemon=True).start()
 

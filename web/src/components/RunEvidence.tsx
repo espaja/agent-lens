@@ -16,6 +16,35 @@ export function runDuration(seconds: number | undefined, zh: boolean) {
   return parts.filter(Boolean).join(" ");
 }
 
+// The recap and the run inspector must agree, even with partial telemetry.
+// Wrapper-internal actions must never be added to the outer call count.
+export function runTotals(
+  data: Pick<SessionDetailResponse, "durationSec" | "turns" | "toolUsage" | "evidencePartial"> & {
+    sourceApp?: string;
+  },
+  zh: boolean,
+) {
+  const turns = data.turns ?? [];
+  const calls = data.toolUsage?.length
+    ? data.toolUsage.reduce((n, item) => n + item.count, 0)
+    : turns.reduce((n, t) => n + t.toolCallCount, 0);
+  const seconds = data.durationSec ?? turns.reduce((n, t) => n + (t.durationSec || 0), 0);
+  const partial = data.evidencePartial || turns.some((t) => t.durationPartial);
+  const label =
+    data.sourceApp === "antigravity"
+      ? zh
+        ? "活跃用时"
+        : "Active time"
+      : data.sourceApp === "claude" || data.sourceApp === "pi"
+        ? zh
+          ? "记录用时"
+          : "Recorded time"
+        : zh
+          ? "累计用时"
+          : "Time in turns";
+  return { calls, label, partial, time: (seconds >= 1 && partial ? "≥ " : "") + runDuration(seconds, zh) };
+}
+
 export function formatElapsed(turn: SessionTurn, zh = false) {
   const sec = turn.durationSec;
   return (turn.durationPartial && sec && sec >= 1 ? "≥ " : "") + runDuration(sec, zh);

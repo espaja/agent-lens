@@ -1,20 +1,30 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 import {
   ArrowLeft,
   ArrowUp,
-  ArrowUpRight,
   ChevronDown,
   Clock3,
   Files,
   History,
   MessageSquareText,
   Plus,
+  Search,
   Stethoscope,
   X,
 } from "lucide-react";
 import { useLocale } from "../../i18n/locale";
 import { appendMockStateParam } from "../../api/client";
 import { notifyRouteSettled } from "../../routeRegistry";
+import { trackAction } from "../../utils/observability";
+import type { Browse } from "./WorkbenchActions";
 import { SessionChooser } from "./SessionChooser";
 import { SessionAnswer } from "./SessionAnswer";
 import {
@@ -28,24 +38,49 @@ import {
 import { parseQuestion, type Question } from "./question";
 import { concise, type SessionRef } from "./data";
 
-type Props = { sessionId?: string | null; direct?: boolean; onExit?: () => void; context?: string };
+// Keep only user input and query choices across views. Re-read results on return.
+export type AskState = {
+  draft: string;
+  history: Step[];
+  scope: SessionRef | null;
+  contextChange: Partial<Question>;
+};
+type Props = {
+  saved?: RefObject<AskState | null>;
+  sessionId?: string | null;
+  direct?: boolean;
+  onBrowse?: Browse;
+  onOpenSession?: (id?: string) => void;
+  onExit?: () => void;
+  context?: string;
+};
 type Step = { index: number; question: string; plan: Question; session: SessionRef | null };
 const defaultQuestion = (zh: boolean) => (zh ? "这次会话做了什么？" : "What happened in this session?");
 const ref = (id?: string | null): SessionRef | null => (id ? { id, title: "" } : null);
 
-export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
+export function AskWorkspace({ saved, sessionId, direct, onExit, context, onBrowse, onOpenSession }: Props) {
   const locale = useLocale(),
     zh = locale === "zh-CN";
-  const nextStep = useRef(1);
-  const [draft, write] = useState("");
+  const [initial] = useState(() => saved?.current);
+  const nextStep = useRef((initial?.history.at(-1)?.index ?? 0) + 1);
+  const [draft, write] = useState(initial?.draft ?? "");
   const [history, record] = useState<Step[]>(() => {
+    if (initial)
+      return initial.history.map((step, i) =>
+        i === initial.history.length - 1
+          ? { ...step, plan: { ...step.plan, ...initial.contextChange } }
+          : step,
+      );
     const question = defaultQuestion(zh);
     return direct ? [{ index: 0, question, plan: parseQuestion(question), session: ref(sessionId) }] : [];
   });
   const current = history.at(-1);
-  const [scope, pin] = useState<SessionRef | null>(ref(sessionId));
+  const [scope, pin] = useState<SessionRef | null>(initial?.scope ?? ref(sessionId));
   const [picking, choose] = useState(false);
-  const [contextChange, adjust] = useState<Partial<Question>>({});
+  const [contextChange, adjust] = useState<Partial<Question>>(initial?.contextChange ?? {});
+  useLayoutEffect(() => {
+    if (saved) saved.current = { draft, history, scope, contextChange };
+  }, [saved, draft, history, scope, contextChange]);
   const box = useRef<HTMLTextAreaElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const focus = useCallback(() => box.current?.focus({ preventScroll: true }), []);
@@ -65,8 +100,6 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
     adjust({});
     if (current) {
       const plan = { ...current.plan, sessionId: value?.id, choose: false };
-      // The question can already name a turn while we wait for the first session.
-      if (current.session && value?.id !== current.session.id) plan.turns = [];
       record((prev) => [...prev.slice(0, -1), { ...current, plan, session: value }]);
     }
     stage.current?.scrollTo({ top: 0 });
@@ -76,6 +109,7 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
     if (!question) return;
     const contextPlan = current ? { ...current.plan, ...contextChange } : undefined;
     const plan = parseQuestion(question, contextPlan);
+    trackAction("ask_submit", plan.parts[0] || "unmatched");
     const bound = session ?? scope;
     const named = plan.sessionId && bound?.id.endsWith(":" + plan.sessionId) ? bound : ref(plan.sessionId);
     const chosen = plan.choose ? null : (named ?? bound);
@@ -97,6 +131,7 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
   const fresh = () => {
     clear();
     record([]);
+    if (onBrowse) pin(ref(sessionId));
     focus();
   };
   const key = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -110,10 +145,10 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
     }
   };
   const suggestions = [
-    [defaultQuestion(zh), History],
+    [scope ? defaultQuestion(zh) : zh ? "回顾一次会话" : "Review a session", History],
     [zh ? "哪些调用报错了？" : "Which calls failed?", MessageSquareText],
     [zh ? "配置页加载慢在哪里？" : "Why is Config slow?", Clock3],
-    [zh ? "体检哪里没查到？" : "Which checks were incomplete?", Stethoscope],
+    [zh ? "哪些配置还没检查？" : "Which config checks were incomplete?", Stethoscope],
     [zh ? "最近 7 天哪个模型最费钱？" : "Which model cost the most in 7 days?", Files],
   ] as const;
   const list =
@@ -129,8 +164,8 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
       : "Follow up, e.g. “Only failed calls”"
     : plan?.parts.includes("usage")
       ? zh
-        ? "继续问，例如「按工作区看」"
-        : "Try “Group by workspace”"
+        ? "继续问，例如「只看昨天」"
+        : "Try “Only yesterday”"
       : plan?.parts.includes("checkup")
         ? zh
           ? "继续问，例如「哪些受保护？」"
@@ -142,6 +177,8 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
     scope?.title ||
     (scope ? (zh ? "当前会话" : "Current session") + " · " + scope.id.split(":").at(-1)?.slice(0, 8) : "");
   const hasAnswer = !!current;
+  const browse = !scope && !picking ? onBrowse : undefined;
+  const openSession = browse && !draft.trim() ? onOpenSession : undefined;
   const label = hasAnswer ? (zh ? "继续追问" : "Ask a follow-up") : zh ? "问 Backread" : "Ask Backread";
   const answer = () => {
     if (!current || !plan) return null;
@@ -149,7 +186,7 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
       return (
         <p role="status">
           {zh
-            ? "提问只查本机记录，不执行修改。可以先问「哪些配置需要核对？」或「体检哪里没查到？」。"
+            ? "提问只查本机记录，不执行修改。可以先问「哪些配置需要核对？」或「哪些配置还没检查？」。"
             : "Questions are read-only. Ask which checks were incomplete or what needs attention."}
         </p>
       );
@@ -198,6 +235,21 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
       if (part === "checkup") return <HealthAnswer key={id} plan={plan} />;
       if (part === "project") return <ProjectAnswer key={id} plan={plan} />;
       if (part === "live") return <LiveAnswer key={id} />;
+      if (part === "decisions") {
+        return (
+          <section key={id} className="ask-decision">
+            <p>
+              {zh
+                ? "需要从记录里核对历史决定。按项目名查会话原文，或在事项里查看归档结论。"
+                : "To verify a past decision, search conversations by project or check the outcome of an archived matter."}
+            </p>
+            <a href={appendMockStateParam("/sessions?lang=" + locale)}>
+              {zh ? "查会话原文" : "Search conversations"}
+            </a>
+            <a href={appendMockStateParam("/matters?lang=" + locale)}>{zh ? "查看事项" : "Browse matters"}</a>
+          </section>
+        );
+      }
       return <MatterAnswer key={id} practice={/复习|待学|practice|review due/i.test(current.question)} />;
     });
   };
@@ -213,10 +265,12 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
           )}
           {hasAnswer && (
             <>
-              <button className="ask-link" type="button" onClick={back}>
-                <ArrowLeft size={15} />
-                {history.length > 1 ? (zh ? "上一个问题" : "Previous question") : zh ? "返回" : "Back"}
-              </button>
+              {history.length > 1 && (
+                <button className="ask-link" type="button" onClick={back}>
+                  <ArrowLeft size={15} />
+                  {zh ? "上一个问题" : "Previous question"}
+                </button>
+              )}
               <button className="ask-link ask-new" type="button" onClick={fresh}>
                 <Plus size={15} />
                 {zh ? "新问题" : "New question"}
@@ -224,7 +278,7 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
             </>
           )}
         </div>
-        {!hasAnswer && <h1>{zh ? "你想了解什么？" : "What would you like to know?"}</h1>}
+        {!hasAnswer && (onExit || scope) && <h1>{zh ? "想查什么？" : "What would you like to look up?"}</h1>}
         {hasAnswer && (
           <h1 className="ask-question-title" aria-live="polite">
             {current.index === 0 ? (zh ? "运行详情" : "Run details") : current.question}
@@ -232,11 +286,13 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
         )}
         <form
           className="ask-form"
+          data-bound={(!!scope && !hasAnswer) || undefined}
           onSubmit={(e) => {
             e.preventDefault();
             submit(draft);
           }}
         >
+          {!scope && !hasAnswer && <Search size={19} aria-hidden="true" />}
           <textarea
             ref={box}
             rows={1}
@@ -249,8 +305,8 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
               hasAnswer
                 ? followTip
                 : zh
-                  ? "问这次会话、项目里的决定，或最近的用量…"
-                  : "Ask about a session, project decision or model usage…"
+                  ? "查会话、报错、用量或配置…"
+                  : "Find a session, error, usage or setting…"
             }
           />
           <div className="ask-between">
@@ -259,9 +315,7 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
                 <MessageSquareText size={14} />
                 {concise(preferred || "", 42)} <ChevronDown size={14} />
               </button>
-            ) : (
-              <span className="ask-privacy">{zh ? "仅查本机记录" : "Local records only"}</span>
-            )}
+            ) : null}
             <button
               aria-label={zh ? "提问" : "Submit question"}
               className="ask-send"
@@ -276,14 +330,16 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
           <div className="ask-results">{answer()}</div>
         ) : (
           <>
-            <div className="ask-samples">
-              {list.map(([q, Icon]) => (
-                <button type="button" key={q} onClick={() => submit(q)}>
-                  <Icon size={15} />
-                  {q}
-                </button>
-              ))}
-            </div>
+            {!browse && (
+              <div className="ask-samples">
+                {list.map(([q, Icon]) => (
+                  <button type="button" key={q} onClick={() => submit(q)}>
+                    <Icon size={15} />
+                    {q}
+                  </button>
+                ))}
+              </div>
+            )}
             {picking && scope && (
               <button type="button" className="ask-link" onClick={() => changeScope(null)}>
                 {zh ? "取消会话关联" : "Clear session"}
@@ -291,18 +347,13 @@ export function AskWorkspace({ sessionId, direct, onExit, context }: Props) {
             )}
             <SessionChooser
               expanded={picking}
-              onChoose={(s) => (picking ? changeScope(s) : submit(draft || defaultQuestion(zh), s))}
+              onBrowse={browse}
+              onChoose={(s) => {
+                if (picking) changeScope(s);
+                else if (openSession) openSession(s.id);
+                else submit(draft || defaultQuestion(zh), s);
+              }}
             />
-            {!onExit && (
-              <div className="ask-browse">
-                {(["recent", "activity", "usage"] as const).map((v, i) => (
-                  <a key={v} href={appendMockStateParam("/?view=" + v + "&lang=" + locale)}>
-                    {(zh ? ["近期工作", "活动记录", "用量统计"] : ["Recent work", "Activity", "Usage"])[i]}
-                    <ArrowUpRight size={13} />
-                  </a>
-                ))}
-              </div>
-            )}
           </>
         )}
       </div>

@@ -17,7 +17,9 @@
           var urls = [];
           if (path === "/") {
             var v = (p.get("view") || "").trim().toLowerCase();
-            if (v === "activity") {
+            if ((!v || v === "ask") && !p.has("session")) {
+              urls = ["/api/activity?view=picker"];
+            } else if (v === "activity") {
               urls = ["/api/matters"];
             } else if (v === "recent") {
               urls = ["/api/recent-work?view=reading"];

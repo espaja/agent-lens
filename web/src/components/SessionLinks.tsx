@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useReadEffect } from "../api/useReadEffect";
+import { useMemo, useRef, useState } from "react";
 import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { fetchMatters } from "../api/mattersClient";
 import { useLocale } from "../i18n/locale";
@@ -28,7 +29,7 @@ export function useSessionLinks(mockState: string | null, refreshTick: number, l
   const skipInitialMattersRef = useRef(Boolean(bootMatters));
   const skipInitialLinksRef = useRef(Boolean(bootLinks));
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
 
@@ -90,7 +91,7 @@ export function useSessionLinks(mockState: string | null, refreshTick: number, l
     }
     return index;
   }, [linkedMatters]);
-  return { bySession, replayLinks };
+  return { bySession, replayLinks, linkedMatters };
 }
 
 export function ReplayLinks({ citations }: { citations: Citation[] }) {

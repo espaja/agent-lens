@@ -1,6 +1,7 @@
+import { useReadEffect } from "../../api/useReadEffect";
 import "../../i18n/registerUsage";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Command, RefreshCw } from "lucide-react";
+import { ArrowUp, RefreshCw, X } from "lucide-react";
 import {
   consumeNavHandoff,
   consumeNavHandoffSync,
@@ -11,14 +12,8 @@ import { ApiError } from "../../api/client";
 import { fetchUsageDashboard } from "../../api/usageClient";
 import { t, useLocale } from "../../i18n/locale";
 import { notifyRouteSettled, useRouteChunkState } from "../../routeRegistry";
-import type {
-  UsageCurrency,
-  UsageDashboardResponse,
-  UsageLogItem,
-  UsageMetricKey,
-  UsageRangeKey,
-} from "../../types/usage";
-import { UsageBreakdown } from "./UsageBreakdown";
+import type { UsageCurrency, UsageDashboardResponse, UsageMetricKey, UsageRangeKey } from "../../types/usage";
+import { UsageBreakdown, type UsageGroup } from "./UsageBreakdown";
 import { UsageHeatmap } from "./UsageHeatmap";
 import { UsageLiveStrip } from "./UsageLiveStrip";
 import { UsageQuotaStrip } from "./UsageQuotaStrip";
@@ -28,7 +23,8 @@ import { UsageTrendChart } from "./UsageTrendChart";
 import { DateRangePicker } from "./primitives/DateRangePicker";
 import { UsageToastStack, useUsageToasts } from "./primitives/UsageToastStack";
 import { CURRENCIES, RANGE_OPTIONS, readUsagePreferences, saveUsagePreference } from "./preferences";
-import { formatCount } from "./format";
+import { formatCount, formatTokens } from "./format";
+import { pricingRuleLabel, type RequestPlace } from "./UsageRequests";
 
 const DEFAULT_EXCHANGE_RATES: Record<UsageCurrency, number> = {
   USD: 1,
@@ -37,22 +33,43 @@ const DEFAULT_EXCHANGE_RATES: Record<UsageCurrency, number> = {
   JPY: 152,
 };
 
+// Keep the controls for a single visit. Usage records are always fetched again.
+export type UsagePlace = {
+  range: UsageRangeKey;
+  start: string;
+  end: string;
+  model: string;
+  agent: string;
+  workspace: string;
+  group: UsageGroup;
+  metric: UsageMetricKey;
+  tab: UsageDetailTab;
+  logOffset: number;
+  scroll: number;
+  request?: RequestPlace;
+};
+
 export interface UsageDashboardProps {
   mockState: string | null;
-  onOpenSession: (sessionId: string, turn?: "latest") => void;
+  saved?: UsagePlace;
+  onOpenSession: (sessionId: string, place: UsagePlace, turn?: "latest") => void;
 }
 
 const LIVE_POLL_INTERVAL_MS = 10_000;
 
-export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSession }: UsageDashboardProps) {
+export const UsageDashboard = memo(function UsageDashboard({
+  mockState,
+  saved,
+  onOpenSession,
+}: UsageDashboardProps) {
   const locale = useLocale();
-  const openLiveSession = useCallback((id: string) => onOpenSession(id, "latest"), [onOpenSession]);
+  const restoring = useRef(saved);
   const [initialPrefs] = useState(readUsagePreferences);
   const mountNavTokenRef = useRef<number>(getNavToken());
   const { toasts, push: pushToast, dismiss: dismissToast } = useUsageToasts();
 
   const [syncClickData] = useState<UsageDashboardResponse | null>(() => {
-    if (mockState || hasUrlMockStateParam()) return null;
+    if (saved || mockState || hasUrlMockStateParam()) return null;
     const initRange = initialPrefs.range;
     return consumeNavHandoffSync<UsageDashboardResponse>(
       `/api/usage?range=${encodeURIComponent(initRange)}&limit=50`,
@@ -60,23 +77,19 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
     );
   });
 
-  const [range, updateRange] = useState<UsageRangeKey>(initialPrefs.range);
-  const [customStart, setCustomStart] = useState<string>(() => syncClickData?.startDate ?? "");
-  const [customEnd, setCustomEnd] = useState<string>(() => syncClickData?.endDate ?? "");
-  const [agent, setAgent] = useState<string>("");
-  const [model, setModel] = useState<string>("");
-  const [workspace, setWorkspace] = useState<string>("");
-  const [metric, updateMetric] = useState<UsageMetricKey>(initialPrefs.metric ?? "cost");
-  const [activeTab, updateTab] = useState<UsageDetailTab>(initialPrefs.tab ?? "models");
+  const [range, updateRange] = useState<UsageRangeKey>(saved?.range ?? initialPrefs.range);
+  const [customStart, setCustomStart] = useState<string>(
+    () => saved?.start ?? syncClickData?.startDate ?? "",
+  );
+  const [customEnd, setCustomEnd] = useState<string>(() => saved?.end ?? syncClickData?.endDate ?? "");
+  const [agent, setAgent] = useState<string>(saved?.agent ?? "");
+  const [model, setModel] = useState<string>(saved?.model ?? "");
+  const [workspace, setWorkspace] = useState<string>(saved?.workspace ?? "");
+  const [metric, updateMetric] = useState<UsageMetricKey>(saved?.metric ?? initialPrefs.metric ?? "cost");
+  const [activeTab, updateTab] = useState<UsageDetailTab>(saved?.tab ?? initialPrefs.tab ?? "logs");
   const [currencyOverride, updateCurrency] = useState<UsageCurrency | null>(initialPrefs.currency ?? null);
-  const [logOffset, setLogOffset] = useState<number>(0);
-  const [selectedLog, setSelectedLog] = useState<UsageLogItem | null>(null);
+  const [logOffset, setLogOffset] = useState<number>(saved?.logOffset ?? 0);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
-  const {
-    Component: LazyRequestDetailDrawer,
-    error: drawerChunkError,
-    retry: retryDrawerChunk,
-  } = useRouteChunkState(selectedLog ? "usage-drawer" : null);
   const {
     Component: LazyUsageCommandPalette,
     error: cmdkChunkError,
@@ -123,24 +136,67 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
 
   const effectiveStart = range === "custom" ? customStart : "";
   const effectiveEnd = range === "custom" ? customEnd : "";
-  const [group, setGroup] = useState<"model" | "workspace">("model");
+  const [group, setGroup] = useState<UsageGroup>(saved?.group ?? "model");
   const [drill, setDrill] = useState(0);
-  const [returnTo, setReturnTo] = useState<{ model: string; workspace: string } | null>(null);
-  const comparison = useRef<HTMLDivElement>(null);
-  const selection = JSON.stringify([range, effectiveStart, effectiveEnd, agent, model, workspace, logOffset]);
+  const scope = JSON.stringify([range, effectiveStart, effectiveEnd, agent, model, workspace]);
+  const selection = JSON.stringify([scope, logOffset]);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const filterLine = useRef<HTMLDivElement>(null);
+  const backToChart = useCallback(() => {
+    toolbar.current?.scrollIntoView({ block: "start" });
+    toolbar.current?.querySelector("h1")?.focus({ preventScroll: true });
+  }, []);
   const [shown, setShown] = useState(selection);
   const replacing = shown !== selection;
 
+  function openSession(id: string, request?: RequestPlace) {
+    const scroll = toolbar.current?.closest(".bh-stage")?.scrollTop ?? 0;
+    onOpenSession(
+      id,
+      {
+        range,
+        start: customStart,
+        end: customEnd,
+        model,
+        agent,
+        workspace,
+        metric,
+        group,
+        logOffset,
+        scroll,
+        request,
+        tab: activeTab,
+      },
+      request ? undefined : "latest",
+    );
+  }
+  const openLiveSession = (id: string) => openSession(id);
+
+  useLayoutEffect(() => {
+    const place = restoring.current;
+    const stage = toolbar.current?.closest(".bh-stage");
+    if (!place || !data || !stage || replacing) return;
+    restoring.current = undefined;
+    stage.scrollTop = place.scroll;
+    if (!place.request) return;
+    // New requests can move the original row. Never select its old position.
+    const target =
+      stage.querySelector<HTMLElement>(".usg-request-proof button") ??
+      stage.querySelector<HTMLElement>('.usg-tablist [aria-selected="true"]');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
+  }, [data, replacing]);
+
   const inspectRequests = (value: string) => {
-    setReturnTo({ model, workspace });
     if (group === "model") setModel(value);
+    else if (group === "agent") setAgent(value);
     else setWorkspace(value);
     setLogOffset(0);
     updateTab("logs");
-    setDrill(n => n+1);
+    setDrill((n) => n + 1);
   };
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     const controller = new AbortController();
     let pollTimer: number | undefined;
     let visibilityListener: (() => void) | null = null;
@@ -315,19 +371,55 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
     setModel("");
     setWorkspace("");
     setLogOffset(0);
+    backToChart();
     pushToast(t("usage.toast.filtersCleared", undefined, locale), { tone: "info" });
-  }, [locale, pushToast]);
+  }, [backToChart, locale, pushToast]);
+
+  const zh = locale === "zh-CN";
+  const activeFilters = [
+    {
+      key: "agent",
+      label: data?.filterOptions.agents.find((a) => a.id === agent)?.label || agent,
+      clear: setAgent,
+    },
+    { key: "model", label: model, clear: setModel },
+    {
+      key: "workspace",
+      label: data?.filterOptions.workspaces.find((w) => w.id === workspace)?.label || workspace,
+      clear: setWorkspace,
+    },
+  ].filter((f) => f.label);
+  const pricing = model && data?.byModel.find((row) => row.model === model)?.pricingMatch;
+  const speed = data?.summary?.avgEffectiveTps;
+  const avgTokens = data?.summary?.avgTokensPerRequest;
+  useLayoutEffect(() => {
+    const node = filterLine.current;
+    const shell = node?.parentElement;
+    if (!node || !shell) return;
+    const update = () => shell.style.setProperty("--filter-height", node.offsetHeight + "px");
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      shell.style.removeProperty("--filter-height");
+    };
+  }, [activeFilters.length]);
 
   const effectiveCurrency: UsageCurrency = currencyOverride ?? data?.currency ?? "USD";
   const exchangeRates = data?.exchangeRates ?? DEFAULT_EXCHANGE_RATES;
 
   return (
     <div className="usg-shell" data-slot="usage-dashboard">
-      {/* Unified Top Control & Filter Bar */}
-      <div className="usg-toolbar">
+      <div className="usg-toolbar" ref={toolbar}>
         <div className="usg-toolbar-row">
+          <h1 tabIndex={-1}>{zh ? "用量统计" : "Usage"}</h1>
           <div className="usg-toolbar-group">
-            <div className="usg-pill-group" role="group" aria-label={t("usage.range.label", undefined, locale)}>
+            <div
+              className="usg-pill-group"
+              role="group"
+              aria-label={t("usage.range.label", undefined, locale)}
+            >
               {RANGE_OPTIONS.map((rk) => (
                 <button
                   key={rk}
@@ -345,25 +437,14 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
             </div>
 
             <DateRangePicker
-              startDate={range === "custom" ? customStart : data?.startDate ?? ""}
-              endDate={range === "custom" ? customEnd : data?.endDate ?? ""}
+              startDate={range === "custom" ? customStart : (data?.startDate ?? "")}
+              endDate={range === "custom" ? customEnd : (data?.endDate ?? "")}
               locale={locale}
               onApply={handleApplyDateRange}
             />
           </div>
 
           <div className="usg-toolbar-group">
-            <button
-              type="button"
-              className="usg-sync-btn usg-cmdk-trigger"
-              data-slot="usage-cmdk-trigger"
-              onClick={() => setCmdkOpen(true)}
-            >
-              <Command size={12} aria-hidden="true" />
-              <span>{t("usage.cmdk.trigger", undefined, locale)}</span>
-              <kbd className="usg-kbd">⌘K</kbd>
-            </button>
-
             <select
               className="usg-select"
               aria-label={t("usage.filter.currencyAria", undefined, locale)}
@@ -377,103 +458,60 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
               ))}
             </select>
 
-            <button
-              type="button"
-              className="usg-sync-btn"
-              disabled={syncing}
-              onClick={handleManualSync}
-            >
+            <button type="button" className="usg-sync-btn" disabled={syncing} onClick={handleManualSync}>
               <RefreshCw size={13} className={syncing ? "is-spinning" : undefined} aria-hidden="true" />
               {t(syncing ? "usage.action.syncing" : "usage.action.sync", undefined, locale)}
             </button>
           </div>
         </div>
-
-        <div className="usg-toolbar-row">
-          <div className="usg-toolbar-group">
-            <div className="usg-pill-group" role="group" aria-label={t("usage.filter.allAgents", undefined, locale)}>
-              <button
-                type="button"
-                className="usg-pill-btn"
-                aria-pressed={agent === ""}
-                onClick={() => {
-                  setAgent("");
-                  setLogOffset(0);
-                }}
-              >
-                {t("usage.filter.allAgents", undefined, locale)}
-              </button>
-              {(data?.filterOptions.agents ?? [
-                { id: "antigravity", label: "Antigravity" },
-                { id: "claude", label: "Claude Code" },
-                { id: "codex", label: "Codex" },
-                { id: "pi", label: "Pi" },
-              ]).map((ag) => (
-                <button
-                  key={ag.id}
-                  type="button"
-                  className="usg-pill-btn"
-                  aria-pressed={agent === ag.id}
-                  onClick={() => {
-                    setAgent((prev) => (prev === ag.id ? "" : ag.id));
-                    setLogOffset(0);
-                  }}
-                >
-                  {ag.label}
-                </button>
-              ))}
-            </div>
-
-            <select
-              className="usg-select"
-              aria-label={t("usage.filter.modelAria", undefined, locale)}
-              value={model}
-              onChange={(e) => {
-                setModel(e.target.value);
-                setLogOffset(0);
-              }}
-            >
-              <option value="">{t("usage.filter.allModels", undefined, locale)}</option>
-              {(data?.filterOptions.models ?? []).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-
-            <select
-              className="usg-select"
-              aria-label={t("usage.filter.workspaceAria", undefined, locale)}
-              value={workspace}
-              onChange={(e) => {
-                setWorkspace(e.target.value);
-                setLogOffset(0);
-              }}
-            >
-              <option value="">{t("usage.filter.allWorkspaces", undefined, locale)}</option>
-              {(data?.filterOptions.workspaces ?? []).map((ws) => (
-                <option key={ws.id} value={ws.id}>
-                  {ws.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {data && (
-            <span className="usg-sync-meta">
-              {t(
-                "usage.status.meta",
-                {
-                  events: formatCount(data.cacheStats.totalEvents),
-                  files: formatCount(data.cacheStats.filesTotal),
-                  ms: Math.round(data.cacheStats.scanMs),
-                },
-                locale,
-              )}
-            </span>
-          )}
-        </div>
       </div>
+      {activeFilters.length > 0 && (
+        <div className="usg-current-filters" ref={filterLine} aria-label={zh ? "当前范围" : "Current scope"}>
+          <div className="usg-filter-chips">
+            {activeFilters.map(({ key, label, clear }) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  clear("");
+                  setLogOffset(0);
+                  if (activeFilters.length === 1) backToChart();
+                }}
+                aria-label={(zh ? "取消筛选 " : "Clear filter ") + label}
+                title={label}
+              >
+                <span>{label}</span>
+                <X size={13} />
+              </button>
+            ))}
+            {activeFilters.length > 1 && (
+              <button type="button" onClick={handleResetFilters}>
+                {zh ? "清空" : "Clear all"}
+              </button>
+            )}
+          </div>
+          {!replacing && (
+            <div className="usg-scope-facts">
+              {pricing && <span>{pricingRuleLabel(pricing, locale)}</span>}
+              {!!avgTokens && (
+                <span>
+                  {formatTokens(avgTokens)} {zh ? "Token / 请求" : "tokens / request"}
+                </span>
+              )}
+              {speed != null && (
+                <span>
+                  {zh ? "估算速度 " : "Est. speed "}
+                  {speed.toFixed(1)} tok/s
+                </span>
+              )}
+            </div>
+          )}
+          <button type="button" className="usg-to-chart" onClick={backToChart}>
+            <ArrowUp size={14} />
+            {zh ? "回到趋势" : "Back to chart"}
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="usg-notice is-error" role="alert">
@@ -481,9 +519,11 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
         </div>
       )}
 
-      {replacing && !error && <span role="status" className="usg-panel-sub">
-        {t("usage.status.loading", undefined, locale)}
-      </span>}
+      {replacing && !error && (
+        <span role="status" className="usg-panel-sub">
+          {t("usage.status.loading", undefined, locale)}
+        </span>
+      )}
       {loading && !data ? (
         <div className="usg-panel">
           <div className="usg-empty" role="status">
@@ -493,129 +533,95 @@ export const UsageDashboard = memo(function UsageDashboard({ mockState, onOpenSe
       ) : data ? (
         <>
           <div className="usg-results" aria-busy={replacing && !error} inert={replacing}>
-          <UsageSummaryCards
-            summary={data.summary}
-            unpriced={data.byModel.some(row => row.pricingMatch === "unknown" && row.requests > 0)}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
-          />
-
-          <div ref={comparison} tabIndex={-1}>
-            <UsageBreakdown data={data} group={group} onGroup={setGroup} metric={metric}
-              onMetric={setMetric} currency={effectiveCurrency} rates={exchangeRates} locale={locale}
-              disabled={!!error || replacing} onInspect={inspectRequests} />
-          </div>
-
-          <UsageLiveStrip
-            liveSummary={data.liveSummary}
-            liveSessions={data.liveSessions}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
-            onOpenSession={openLiveSession}
-          />
-
-          <UsageQuotaStrip
-            quotas={data.quotas}
-            activeBlock={data.activeBlock}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
-          />
-
-          <UsageTrendChart
-            trends={data.trends}
-            granularity={data.granularity}
-            metric={metric}
-            onChangeMetric={setMetric}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            locale={locale}
-          />
-
-          <UsageHeatmap
-            cells={data.heatmap}
-            metric={metric}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            agentFilter={agent}
-            modelFilter={model}
-            workspaceFilter={workspace}
-            mockState={mockState}
-            locale={locale}
-            onApplyDateRange={handleApplyDateRange}
-          />
-
-          {returnTo && activeTab === "logs" && <div className="usg-drill">
-            <span>{[model, data.filterOptions.workspaces.find(w => w.id === workspace)?.label || workspace].filter(Boolean).join(" · ")}</span>
-            <button type="button" onClick={() => {
-              setModel(returnTo.model);
-              setWorkspace(returnTo.workspace);
-              setLogOffset(0);
-              setReturnTo(null);
-              comparison.current?.focus({preventScroll:true});
-              comparison.current?.scrollIntoView({block:"center"});
-            }}>{locale === "zh-CN" ? "返回比较" : "Back to comparison"}</button>
-          </div>}
-          <UsageTables
-            inspectSequence={!replacing && !error ? drill : undefined}
-            activeTab={activeTab}
-            onChangeTab={setActiveTab}
-            byModel={data.byModel}
-            byAgent={data.byAgent}
-            byWorkspace={data.byWorkspace}
-            blocks={data.blocks}
-            logs={data.logs}
-            pricingCatalog={data.pricingCatalog}
-            currency={effectiveCurrency}
-            exchangeRates={exchangeRates}
-            mockState={mockState}
-            locale={locale}
-            onSelectModelFilter={(m) => {
-              setModel((prev) => (prev === m ? "" : m));
-              setLogOffset(0);
-            }}
-            onSelectAgentFilter={(a) => {
-              setAgent((prev) => (prev === a ? "" : a));
-              setLogOffset(0);
-            }}
-            onSelectWorkspaceFilter={(w) => {
-              setWorkspace((prev) => (prev === w ? "" : w));
-              setLogOffset(0);
-            }}
-            onSelectLog={setSelectedLog}
-            onPageOffsetChange={setLogOffset}
-            onPricingSaved={(action) => {
-              setCurrencyOverride(null);
-              setReloadTick((n) => n + 1);
-              pushToast(
-                t(action === "reset" ? "usage.pricing.resetDone" : "usage.pricing.saved", undefined, locale),
-                { tone: "success" },
-              );
-            }}
-          />
-
-          </div>
-          {selectedLog &&
-            (LazyRequestDetailDrawer ? (
-              <LazyRequestDetailDrawer
-                item={selectedLog}
+            <div className="usg-analysis">
+              <UsageSummaryCards
+                summary={data.summary}
+                locale={locale}
                 currency={effectiveCurrency}
                 exchangeRates={exchangeRates}
-                locale={locale}
-                onClose={() => setSelectedLog(null)}
-                onOpenSession={onOpenSession}
+                metric={metric}
+                onMetric={setMetric}
+                unpriced={data.byModel.some((row) => row.pricingMatch === "unknown" && row.requests > 0)}
               />
-            ) : drawerChunkError ? (
-              <div role="alert" className="usg-notice">
-                <span>{t("usage.status.error", undefined, locale)}</span>
-                <button type="button" className="usg-sync-btn" onClick={retryDrawerChunk}>
-                  {t("common.action.retry", undefined, locale)}
-                </button>
+              <div className="usg-comparison">
+                <UsageTrendChart
+                  trends={data.trends}
+                  granularity={data.granularity}
+                  metric={metric}
+                  onRange={handleApplyDateRange}
+                  currency={effectiveCurrency}
+                  exchangeRates={exchangeRates}
+                  locale={locale}
+                />
+                <UsageBreakdown
+                  data={data}
+                  group={group}
+                  onGroup={setGroup}
+                  onAgent={() => setGroup("agent")}
+                  metric={metric}
+                  currency={effectiveCurrency}
+                  rates={exchangeRates}
+                  locale={locale}
+                  disabled={!!error || replacing}
+                  onInspect={inspectRequests}
+                />
               </div>
-            ) : null)}
-
+            </div>
+            <UsageTables
+              saved={restoring.current?.request}
+              inspectSequence={!replacing && !error ? drill : undefined}
+              queryKey={scope}
+              activeTab={activeTab}
+              onChangeTab={setActiveTab}
+              data={data}
+              live={
+                <>
+                  <UsageLiveStrip
+                    liveSummary={data.liveSummary}
+                    liveSessions={data.liveSessions}
+                    currency={effectiveCurrency}
+                    exchangeRates={exchangeRates}
+                    locale={locale}
+                    onOpenSession={openLiveSession}
+                  />
+                  <UsageQuotaStrip
+                    quotas={data.quotas}
+                    activeBlock={data.activeBlock}
+                    currency={effectiveCurrency}
+                    exchangeRates={exchangeRates}
+                    locale={locale}
+                  />
+                </>
+              }
+              calendar={
+                <UsageHeatmap
+                  cells={data.heatmap}
+                  metric={metric}
+                  currency={effectiveCurrency}
+                  exchangeRates={exchangeRates}
+                  agentFilter={agent}
+                  modelFilter={model}
+                  workspaceFilter={workspace}
+                  mockState={mockState}
+                  locale={locale}
+                  onApplyDateRange={(from, until) => {
+                    handleApplyDateRange(from, until);
+                    updateTab("logs");
+                    backToChart();
+                  }}
+                />
+              }
+              currency={effectiveCurrency}
+              mockState={mockState}
+              locale={locale}
+              onOpenSession={openSession}
+              onPageOffsetChange={setLogOffset}
+              onPricingSaved={() => {
+                setCurrencyOverride(null);
+                setReloadTick((n) => n + 1);
+              }}
+            />
+          </div>
           {cmdkOpen &&
             (LazyUsageCommandPalette ? (
               <LazyUsageCommandPalette

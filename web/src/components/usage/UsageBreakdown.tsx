@@ -1,22 +1,23 @@
 import { useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, Search } from "lucide-react";
 import { t, type Locale } from "../../i18n/locale";
 import type { UsageCurrency, UsageDashboardResponse, UsageMetricKey } from "../../types/usage";
 import { formatCount, formatCurrency, formatTokens } from "./format";
 
-type Group = "model" | "workspace";
-interface Props {
+export type UsageGroup = "model" | "workspace" | "agent";
+type Props = {
   data: UsageDashboardResponse;
   locale: Locale;
   metric: UsageMetricKey;
-  group: Group;
+  group: UsageGroup;
   currency: UsageCurrency;
   rates: Record<UsageCurrency, number>;
   disabled: boolean;
-  onMetric: (value: UsageMetricKey) => void;
-  onGroup: (value: Group) => void;
+  onMetric?: (value: UsageMetricKey) => void;
+  onGroup: (value: "model" | "workspace") => void;
+  onAgent?: () => void;
   onInspect: (value: string) => void;
-}
+};
 
 const keys = { cost: "metricCost", tokens: "metricTokens", requests: "metricRequests" } as const;
 
@@ -30,12 +31,12 @@ export function UsageBreakdown({
   disabled,
   onMetric,
   onGroup,
+  onAgent,
   onInspect,
 }: Props) {
   const zh = locale === "zh-CN";
-  const [expanded, setExpanded] = useState<Group | null>(null);
-  const showAll = expanded === group;
-  const { summary, byModel, byWorkspace } = data;
+  const [query, search] = useState("");
+  const { summary, byModel, byWorkspace, byAgent } = data;
   const total = { cost: summary.totalCostUsd, tokens: summary.totalTokens, requests: summary.totalRequests }[
     metric
   ];
@@ -47,121 +48,131 @@ export function UsageBreakdown({
       : metric === "tokens"
         ? formatTokens(value)
         : formatCount(value);
-  const missing =
-    metric === "cost" ? byModel.filter((m) => m.pricingMatch === "unknown" && m.requests > 0) : [];
-  // The server groups the full range. Paged requests are only for inspecting a row.
+  const unpriced = byModel.some((m) => m.pricingMatch === "unknown" && m.requests > 0);
+  // Use the full filtered rollups. The log page is only an inspection window.
   const rows = (
     group === "model"
-      ? byModel.map((m) => ({ id: m.model, label: m.model, value: measure(m) }))
-      : byWorkspace.map((w) => ({ id: w.workspaceId, label: w.workspaceLabel, value: measure(w) }))
+      ? byModel.map((m) => ({
+          id: m.model,
+          name: m.model,
+          value: measure(m),
+          requests: m.requests,
+          secondary: m.agents.join(", "),
+          missing: m.pricingMatch === "unknown",
+        }))
+      : group === "workspace"
+        ? byWorkspace.map((w) => ({
+            id: w.workspaceId,
+            name: w.workspaceLabel,
+            value: measure(w),
+            requests: w.requests,
+            secondary: w.topModel,
+            missing: w.unpricedTokens != null ? w.unpricedTokens > 0 : unpriced && !w.costUsd,
+          }))
+        : byAgent.map((a) => ({
+            id: a.agent,
+            name: a.label,
+            value: measure(a),
+            requests: a.requests,
+            secondary: a.topModel,
+            missing: a.unpricedTokens != null ? a.unpricedTokens > 0 : unpriced && !a.costUsd,
+          }))
   )
-    .filter((row) => row.value > 0 && Number.isFinite(row.value))
+    .filter((row) => row.requests > 0 && Number.isFinite(row.value))
     .sort((a, b) => b.value - a.value || a.id.localeCompare(b.id));
-  if (!summary.totalRequests) return null;
-  const leader = rows[0];
-  const share = (value: number) => ((value / total) * 100).toFixed(1) + "%";
-  const valid = !!leader && total > 0 && leader.value <= total + 0.000001;
+  const groups: UsageGroup[] = onAgent ? ["model", "workspace", "agent"] : ["model", "workspace"];
+  const labels = zh
+    ? { model: "模型", workspace: "工作区", agent: "Agent" }
+    : { model: "Models", workspace: "Workspaces", agent: "Agents" };
+  const shown =
+    !onMetric && rows.length > 6
+      ? rows.filter((r) => (r.name + " " + r.secondary).toLowerCase().includes(query.trim().toLowerCase()))
+      : rows;
   return (
     <section className="usg-breakdown" aria-label={zh ? "用量构成" : "Usage breakdown"}>
       <div className="usg-breakdown-head">
         <div className="usg-pill-group" role="group" aria-label={zh ? "比较对象" : "Compare by"}>
-          {(["model", "workspace"] as const).map((key) => (
+          {groups.map((key) => (
             <button
-              key={key}
               type="button"
               className="usg-pill-btn"
+              key={key}
               aria-pressed={group === key}
-              onClick={() => onGroup(key)}
+              onClick={() => {
+                search("");
+                if (key === "agent") onAgent?.();
+                else onGroup(key);
+              }}
             >
-              {key === "model" ? (zh ? "按模型" : "Models") : zh ? "按工作区" : "Workspaces"}
+              {labels[key]}
             </button>
           ))}
         </div>
-        <div className="usg-pill-group" role="group" aria-label={zh ? "比较指标" : "Compare metric"}>
-          {(["cost", "tokens", "requests"] as const).map((key) => (
-            <button
-              key={key}
-              type="button"
-              className="usg-pill-btn"
-              aria-pressed={metric === key}
-              onClick={() => onMetric(key)}
-            >
-              {t("usage.trend." + keys[key], undefined, locale)}
-            </button>
-          ))}
-        </div>
-      </div>
-      {valid ? (
-        <>
-          <h2>
-            <strong>{leader.label}</strong>{" "}
-            {zh
-              ? "占所选范围" +
-                { cost: "已估算费用", tokens: "Token 用量", requests: "请求数" }[metric] +
-                "的 " +
-                share(leader.value)
-              : "accounts for " +
-                share(leader.value) +
-                " of " +
-                { cost: "estimated cost", tokens: "tokens", requests: "requests" }[metric] +
-                " in this range"}
-          </h2>
-          <div className="usg-breakdown-bars">
-            {(showAll ? rows : rows.slice(0, 3)).map((row) => (
+        {onMetric ? (
+          <div className="usg-pill-group" role="group" aria-label={zh ? "比较指标" : "Compare metric"}>
+            {(["cost", "tokens", "requests"] as const).map((key) => (
               <button
+                key={key}
                 type="button"
-                key={row.id}
-                disabled={disabled || !row.id}
-                title={zh ? "查看相关请求" : "See matching requests"}
-                onClick={() => onInspect(row.id)}
+                className="usg-pill-btn"
+                aria-pressed={metric === key}
+                onClick={() => onMetric(key)}
               >
-                <span>{row.label}</span>
-                <i aria-hidden="true">
-                  <i style={{ width: Math.min(100, (row.value / total) * 100) + "%" }} />
-                </i>
-                <b>{label(row.value)}</b>
-                <span>{share(row.value)}</span>
-                <ArrowRight size={14} aria-hidden="true" />
+                {t("usage.trend." + keys[key], undefined, locale)}
               </button>
             ))}
           </div>
-          {rows.length > 3 && (
+        ) : (
+          rows.length > 6 && (
+            <label className="usg-rank-search">
+              <Search size={14} aria-hidden="true" />
+              <input
+                type="search"
+                value={query}
+                aria-label={(zh ? "筛选" : "Filter ") + labels[group]}
+                placeholder={zh ? "筛选 " + rows.length + " 项" : "Filter " + rows.length}
+                onChange={(e) => search(e.target.value)}
+              />
+            </label>
+          )
+        )}
+      </div>
+      {onMetric && rows[0] && total > 0 && (
+        <h2>
+          <strong>{rows[0].name}</strong> {zh ? "占" : "·"} {((100 * rows[0].value) / total).toFixed(1)}%
+        </h2>
+      )}
+      <div className="usg-breakdown-bars">
+        {shown.map((row) => {
+          const known = !(row.missing && metric === "cost" && !row.value);
+          const share = total > 0 && known ? (row.value / total) * 100 : null;
+          return (
             <button
               type="button"
-              className="usg-breakdown-more"
-              aria-expanded={showAll}
-              onClick={() => setExpanded(showAll ? null : group)}
+              key={row.id}
+              disabled={disabled || !row.id}
+              title={[row.name, row.secondary, zh ? "查看相关请求" : "See matching requests"]
+                .filter(Boolean)
+                .join(" · ")}
+              onClick={() => onInspect(row.id)}
             >
-              {showAll
-                ? zh
-                  ? "只看前三项"
-                  : "Show top three"
-                : zh
-                  ? `查看全部 ${rows.length} 项`
-                  : `Show all ${rows.length}`}
+              <span>{row.name}</span>
+              <i aria-hidden="true">
+                <i style={{ width: Math.min(100, share ?? 0) + "%" }} />
+              </i>
+              <b>{known ? (row.missing && metric === "cost" ? "≥ " : "") + label(row.value) : "—"}</b>
+              <span>{share === null ? "—" : share.toFixed(1) + "%"}</span>
+              <ArrowRight size={14} aria-hidden="true" />
             </button>
-          )}
-          <small>
-            {zh
-              ? "按所选范围的总量计算。选择一行查看相关请求。"
-              : "Shares use the filtered total. Select a row to inspect its requests."}
-          </small>
-        </>
-      ) : (
-        <p>
-          {zh
-            ? "当前没有可比较的数据。试试切换指标或时间范围。"
-            : "No comparable data. Try another metric or date range."}
-        </p>
-      )}
-      {missing.length > 0 && (
+          );
+        })}
+        {!shown.length && <p className="usg-empty">{zh ? "没有匹配记录" : "No matching records"}</p>}
+      </div>
+      {unpriced && metric === "cost" && (
         <p className="usg-unpriced">
           {zh
-            ? missing.length + " 个模型缺少匹配单价。估算费用可能偏低。"
-            : "Missing rates for " + missing.length + " model(s). Estimates may be low."}
-          <button type="button" onClick={() => onMetric("tokens")}>
-            {zh ? "改看 Token 用量" : "Compare tokens"}
-          </button>
+            ? "部分请求缺少单价，费用仅包含可计价记录。"
+            : "Estimates include only requests with known rates."}
         </p>
       )}
     </section>

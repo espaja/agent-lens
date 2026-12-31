@@ -38,7 +38,7 @@ import { TurnEvidence, type TurnFilter } from "./TurnEvidence";
 import { RunOverview } from "./RunOverview";
 import { TurnSource } from "./TurnSource";
 import { EquipmentLensBay } from "./EquipmentLensBay";
-import { InspectorDrawer } from "./InspectorDrawer";
+import { ResourceReader } from "./ResourceReader";
 import { RunCardiogramModule } from "./RunCardiogramModule";
 
 export interface SessionsWorkspaceProps {
@@ -1650,7 +1650,7 @@ export function SessionsWorkspace({
         </div>
       </div>
 
-      <InspectorDrawer
+      <ResourceReader
         stack={inspectorStack}
         onClose={() => setInspectorStack([])}
         onBack={() => setInspectorStack((prev) => prev.slice(0, -1))}

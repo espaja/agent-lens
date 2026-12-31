@@ -17,6 +17,7 @@ from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .antigravity_status import group_status, recorded_status, report_rank, running_flag
+from .compactions import Compactions
 from .parse_cache import (
     cache_get as parse_cache_get,
     cache_put as parse_cache_put,
@@ -3803,7 +3804,7 @@ def parse_transcript_file(
         else (
             (real_tp, bool(is_child), "v11-sum")
             if use_summary
-            else (real_tp, actor_handle, bool(is_child), "v11")
+            else (real_tp, actor_handle, bool(is_child), "v12")
         )
     )
     with _STORE_CACHE_LOCK:
@@ -3811,7 +3812,7 @@ def parse_transcript_file(
             return hit[1]
         if use_summary:
             for full_actor in (actor_handle, "@coordinator", "@agent-main"):
-                fhit = _PARSED_TRANSCRIPT_CACHE.get((real_tp, full_actor, bool(is_child), "v11"))
+                fhit = _PARSED_TRANSCRIPT_CACHE.get((real_tp, full_actor, bool(is_child), "v12"))
                 if fhit is not None and fhit[0] == t_sig:
                     return fhit[1]
 
@@ -3823,7 +3824,7 @@ def parse_transcript_file(
         disk_ns, disk_ver = "transcript_sum_v1", "v2"
         disk_key = f"{real_tp}|child={int(bool(is_child))}"
     else:
-        disk_ns, disk_ver = "transcript_full", "v11"
+        disk_ns, disk_ver = "transcript_full", "v12"
         disk_key = f"{real_tp}|{actor_handle}|child={int(bool(is_child))}"
     if eff_cache_home is not None:
         cached_raw = parse_cache_get(eff_cache_home, disk_ns, disk_ver, disk_key, disk_stat_sig)
@@ -3935,6 +3936,7 @@ def parse_transcript_file(
         post_seq += 1
         result["boardPosts"].append({"id": f"{pid}-{post_seq}", "actor": actor_handle, "target": target, "stepTag": tag, "timestamp": ts_s, "summary": summary, "detail": detail})
 
+    compactions = Compactions()
     for ev in events:
         si = ev.get("step_index")
         valid_si = isinstance(si, int) and not isinstance(si, bool)
@@ -3942,6 +3944,8 @@ def parse_transcript_file(
             result["stepCount"] = si + 1
         created_at = str(ev.get("created_at") or "")
         ev_ts = parse_iso_timestamp(created_at)
+        if ev.get("type") == "CHECKPOINT":
+            compactions.native(ev, ev_ts)
         if ev_ts is not None and result["firstTs"] is None:
             result["firstTs"] = ev_ts
 
@@ -4398,6 +4402,7 @@ def parse_transcript_file(
                 if len(cur_turn["errorSummaries"]) < 3 and esum not in cur_turn["errorSummaries"]:
                     cur_turn["errorSummaries"].append(esum)
 
+    result["compactions"] = compactions.report(partial=had_parse_error)
     result["stepSamples"] = [step_map[k] for k in sorted(step_map)]
     if can_cache:
         with _STORE_CACHE_LOCK:
@@ -6032,6 +6037,7 @@ class SessionStore:
             **final_s, "schemaVersion": SCHEMA_VERSION, "primaryModel": primary_model, "modelsUsed": models_used or [primary_model],
             "runUsage": run_usage.items(),
             "runWindow": native_window([parsed, *child_parsed.values()]),
+            **({"compactions": parsed["compactions"]} if "compactions" in parsed else {}),
             "modelUsage": model_usage, "toolUsage": tool_usage, "filesRead": files_read,
             "tokenStats": token_stats, "tokenBudget": {"rulesTokens": cr, "skillsTokens": cs, "mcpTokens": cm, "totalTokens": ct, "totalBudget": 40000, "totalPct": round((ct / 40000.0) * 100.0, 1)},
             "diagnosticVerdict": verdict, "awakened": awakened, "skillSequence": skill_sequence,

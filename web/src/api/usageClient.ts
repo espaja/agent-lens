@@ -1,4 +1,10 @@
 import { ApiError, appendMockStateParam, parseErrorFields } from "./client";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+} from "../utils/observability";
 import type {
   UsageCurrency,
   UsageDashboardResponse,
@@ -20,19 +26,47 @@ export interface UsageQueryParams {
 }
 
 async function fetchNoStoreJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    ...init,
-    cache: "no-store",
-    headers: {
-      Accept: "application/json",
-      ...(init?.headers ?? {}),
-    },
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({
+    Accept: "application/json",
+    ...(init?.headers ?? {}),
   });
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      ...init,
+      cache: "no-store",
+      headers: corr.headers,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(resp, corr);
   const text = await resp.text();
   let parsed: unknown = null;
   try {
     parsed = text ? JSON.parse(text) : null;
   } catch (err) {
+    recordApiError({
+      url,
+      status: resp.status,
+      code: "invalid_json",
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     throw new ApiError(err instanceof Error ? err.message : "Invalid JSON response", {
       status: resp.status,
       code: "invalid_json",
@@ -40,6 +74,14 @@ async function fetchNoStoreJson<T>(url: string, init?: RequestInit): Promise<T> 
   }
   if (!resp.ok) {
     const fields = parseErrorFields(parsed);
+    recordApiError({
+      url,
+      status: resp.status,
+      code: fields.code,
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     throw new ApiError(fields.serverMessage || `HTTP ${resp.status}`, {
       status: resp.status,
       code: fields.code,

@@ -7,7 +7,6 @@ export type RouteChunkKey =
   | "overview-recent"
   | "overview-activity"
   | "overview-usage"
-  | "usage-drawer"
   | "usage-cmdk"
   | "matters"
   | "matter-goal-panel"
@@ -29,8 +28,6 @@ const LOADERS: Record<RouteChunkKey, () => Promise<AnyComponent>> = {
   "overview-recent": () => import("./components/LiveRecent").then((m) => m.LiveRecent),
   "overview-activity": () => import("./components/OverviewActivity").then((m) => m.OverviewActivity),
   "overview-usage": () => import("./components/usage/UsageDashboard").then((m) => m.UsageDashboard),
-  "usage-drawer": () =>
-    import("./components/usage/RequestDetailDrawer").then((m) => m.RequestDetailDrawer),
   "usage-cmdk": () =>
     import("./components/usage/primitives/UsageCommandPalette").then((m) => m.UsageCommandPalette),
   matters: () => import("./components/MattersView").then((m) => m.MattersView),
@@ -74,10 +71,15 @@ export function resolveRoute(pathname: string): TopNavRoute {
   return "overview";
 }
 
-export function isQuestionView(search: string): boolean {
+export type ActivityFilter = "issues" | "history";
+export type OverviewMode = "ask" | "recent" | "activity" | "usage";
+
+export function resolveOverviewMode(search: string): OverviewMode {
   const params = new URLSearchParams(search);
   const view = params.get("view")?.trim().toLowerCase();
-  return view === "ask" || view === "run" || (!view && !params.has("mockState"));
+  if (view === "ask" || view === "run" || (!view && !params.has("mockState"))) return "ask";
+  if (view === "usage") return "usage";
+  return view === "activity" || params.get("mockState")?.trim() ? "activity" : "recent";
 }
 
 export function resolveRouteChunkKeys(pathname: string, search: string): RouteChunkKey[] {
@@ -86,11 +88,8 @@ export function resolveRouteChunkKeys(pathname: string, search: string): RouteCh
   const mockState = params.get("mockState")?.trim() || null;
 
   if (route === "overview") {
-    if (isQuestionView(search)) return ["ask"];
-    const view = params.get("view")?.trim().toLowerCase();
-    if (view === "usage") return ["overview", "overview-usage"];
-    if (view === "activity" || mockState) return ["overview", "overview-activity"];
-    return ["overview", "overview-recent"];
+    const mode = resolveOverviewMode(search);
+    return mode === "ask" ? ["ask"] : ["overview", `overview-${mode}`];
   }
   if (route === "matters") {
     if (params.has("replay") && !mockState) return ["replay"];
@@ -165,16 +164,6 @@ export function preloadRoute(route: TopNavRoute, search = ""): Promise<unknown> 
             : "/guide";
   const keys = resolveRouteChunkKeys(path, search);
   return Promise.all(keys.map((k) => loadRouteChunk(k).catch(() => undefined)));
-}
-
-export function preloadOverviewMode(mode: "recent" | "activity" | "usage"): Promise<unknown> {
-  const key: RouteChunkKey =
-    mode === "recent"
-      ? "overview-recent"
-      : mode === "usage"
-        ? "overview-usage"
-        : "overview-activity";
-  return loadRouteChunk(key).catch(() => undefined);
 }
 
 /**

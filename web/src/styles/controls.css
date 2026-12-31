@@ -210,9 +210,6 @@ button:disabled {
   resize: vertical;
 }
 
-/* Slide-Over Drawers & Sheets */
-.bh-drawer-backdrop,
-.tp-sheet-backdrop,
 .bh-modal-backdrop {
   position: fixed;
   top: var(--topbar-height);
@@ -228,26 +225,26 @@ button:disabled {
   justify-content: center;
 }
 
-.bh-drawer,
-.tp-sheet {
+/* Reading surfaces replace the stage, keeping the top bar and the opener's position. */
+.tp-reader {
   position: fixed;
-  top: var(--topbar-height);
-  right: 0;
-  bottom: 0;
+  inset: var(--topbar-height) 0 0;
   z-index: 65;
-  width: min(720px, 100vw);
   display: flex;
   flex-direction: column;
-  background: var(--surface-card);
-  border-left: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-floating);
   overflow: hidden;
+  background: var(--surface-canvas);
+  overflow-wrap: anywhere;
 }
-
-.bh-drawer-backdrop > .bh-drawer,
-.tp-sheet-backdrop > .tp-sheet {
-  top: 0;
+.tp-reader > * {
+  width: min(100%, 1120px);
+  margin-inline: auto;
+  min-width: 0;
 }
+.tp-reader > .tp-sheet-head { padding-block: var(--space-5); }
+.tp-reader > .tp-sheet-head .tp-sheet-title { font-size: var(--text-display); }
+.tp-reader .tp-code-pre { max-height: none; }
+.tp-reader .tp-sheet-bar { border-top: 1px solid var(--border-hairline); border-bottom: none; }
 
 .tp-sheet-head {
   display: flex;
@@ -279,8 +276,7 @@ button:disabled {
   color: var(--text-secondary);
 }
 
-.tp-sheet-actions,
-.bh-drawer-action-group {
+.tp-sheet-actions {
   display: flex;
   align-items: center;
   gap: var(--space-2);

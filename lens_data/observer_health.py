@@ -140,7 +140,7 @@ def observer_health(
             raise OSError("unavailable_inbox")
         choices = request_choices(agent_lens_home)
         anchors = {k: a for k, a in load_anchors(agent_lens_home).items() if a.current(choices, now)}
-        live = read_with_anchors(home, agent_lens_home, anchors, now, on_end=observe_end)
+        live = read_with_anchors(home, agent_lens_home, anchors, now, on_end=observe_end, metadata_only_ends=True)
         if not live["ok"]:
             raise OSError("unavailable_inbox")
     except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError, OverflowError):

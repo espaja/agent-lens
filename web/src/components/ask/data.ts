@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { appendMockStateParam } from "../../api/client";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+} from "../../utils/observability";
 import type {
   RunReceipts,
   RunUsageRow,
@@ -36,13 +42,17 @@ export interface AnswerTurn extends SessionTurn {
   progress?: string;
 }
 export interface SessionData extends SessionRef, RunReceipts {
+  compactions?: { count: number; times: number[]; partial: boolean };
   durationSec?: number;
   runWindow?: SessionDetailResponse["runWindow"];
   turns: AnswerTurn[];
   runUsage?: RunUsageRow[];
   toolUsage?: ToolUsageItem[];
   records?: EventRecord[];
+  editRecords?: Pick<EventRecord, "turn" | "result" | "fileCount" | "files">[];
+  recordRevisions?: Record<string, string | null>;
   recordsLimited?: boolean;
+  skillDescriptions?: Record<string, string>;
   measuredTokens?: {
     input_tokens?: number;
     cached_input_tokens?: number;
@@ -55,10 +65,51 @@ export interface SessionData extends SessionRef, RunReceipts {
 export type QueryState<T> = { value?: T; error?: boolean; retry: () => void };
 
 export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
-  const result = await fetch(appendMockStateParam("/api/" + path), { signal, cache: "no-store" });
-  if (!result.ok) throw new Error("Read unavailable");
+  const url = appendMockStateParam("/api/" + path);
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({ Accept: "application/json" });
+  let result: Response;
+  try {
+    result = await fetch(url, { signal, cache: "no-store", headers: corr.headers });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(result, corr);
+  if (!result.ok) {
+    recordApiError({
+      url,
+      status: result.status,
+      code: "http_error",
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
+    throw new Error("Read unavailable");
+  }
   const body = await result.json();
-  if (!body || body.ok === false) throw new Error("Read failed");
+  if (!body || body.ok === false) {
+    recordApiError({
+      url,
+      status: result.status,
+      code: typeof body?.error === "string" ? body.error : "read_failed",
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
+    throw new Error("Read failed");
+  }
   return body;
 }
 
@@ -166,8 +217,13 @@ export function matchesResource(record: EventRecord, resource: RunUsageRow) {
   return resourceCount(record, resource) > 0;
 }
 
-export async function readRun(id: string, signal: AbortSignal) {
-  const data = await read<SessionData>("answers/session?" + new URLSearchParams({ id }), signal);
+export async function readRun(id: string, signal: AbortSignal, view?: "review" | number) {
+  const params = new URLSearchParams({ id });
+  if (view !== undefined) {
+    params.set("view", "review");
+    params.set("records", view === "review" ? "summary" : String(view));
+  }
+  const data = await read<SessionData>("answers/session?" + params, signal);
   if (data.id !== id) throw Error("Session mismatch");
   return data;
 }

@@ -1,27 +1,31 @@
-import { memo, useCallback, useMemo, useState, type MouseEvent } from "react";
-import { BarChart3 } from "lucide-react";
+import { memo, useMemo, useState } from "react";
 import { t, type Locale } from "../../i18n/locale";
-import type {
-  UsageAgentId,
-  UsageCurrency,
-  UsageMetricKey,
-  UsageTrendBucket,
-} from "../../types/usage";
+import type { UsageAgentId, UsageCurrency, UsageMetricKey, UsageTrendBucket } from "../../types/usage";
 import { formatCount, formatCurrency, formatTokens } from "./format";
 
 export interface UsageTrendChartProps {
   trends: UsageTrendBucket[];
   granularity: "hour" | "day";
   metric: UsageMetricKey;
-  onChangeMetric: (m: UsageMetricKey) => void;
+  onRange: (from: string, to: string) => void;
   currency: UsageCurrency;
   exchangeRates: Record<UsageCurrency, number>;
   locale: Locale;
 }
 
-const AGENT_STACK_ORDER: ReadonlyArray<{ id: UsageAgentId; label: string; barClass: string; dotClass: string }> = [
+const AGENT_STACK_ORDER: ReadonlyArray<{
+  id: UsageAgentId;
+  label: string;
+  barClass: string;
+  dotClass: string;
+}> = [
   { id: "antigravity", label: "Antigravity", barClass: "usg-chart-bar-ag", dotClass: "usg-dot usg-dot-ag" },
-  { id: "claude", label: "Claude Code", barClass: "usg-chart-bar-claude", dotClass: "usg-dot usg-dot-claude" },
+  {
+    id: "claude",
+    label: "Claude Code",
+    barClass: "usg-chart-bar-claude",
+    dotClass: "usg-dot usg-dot-claude",
+  },
   { id: "codex", label: "Codex", barClass: "usg-chart-bar-codex", dotClass: "usg-dot usg-dot-codex" },
   { id: "pi", label: "Pi", barClass: "usg-chart-bar-pi", dotClass: "usg-dot usg-dot-pi" },
 ];
@@ -41,246 +45,176 @@ function agentSliceMetric(b: UsageTrendBucket, agent: UsageAgentId, metric: Usag
 }
 
 export const UsageTrendChart = memo(function UsageTrendChart({
-  trends,
+  trends: raw,
   granularity,
   metric,
-  onChangeMetric,
+  onRange,
   currency,
   exchangeRates,
   locale,
 }: UsageTrendChartProps) {
-  const [stacked, setStacked] = useState(true);
-  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const zh = locale === "zh-CN";
+  const [activeFrom, setActiveFrom] = useState<string | null>(null);
 
+  const trends = useMemo(() => {
+    const step = Math.max(1, Math.ceil(raw.length / 48));
+    const points = [];
+    for (let start = 0; start < raw.length; start += step) {
+      const part = raw.slice(start, start + step);
+      const first = part[0];
+      const last = part[part.length - 1];
+      const slices = AGENT_STACK_ORDER.map((agent) => ({
+        ...agent,
+        amount: part.reduce((sum, b) => sum + agentSliceMetric(b, agent.id, metric), 0),
+      })).filter((v) => v.amount > 0);
+      points.push({
+        from: first.bucket,
+        until: last.bucket,
+        label: first.label,
+        slices,
+        value: part.reduce((sum, b) => sum + bucketMetric(b, metric), 0),
+        requests: part.reduce((sum, b) => sum + b.requests, 0),
+        missing: metric === "cost" && part.some((b) => !!b.unpricedTokens),
+      });
+    }
+    return points;
+  }, [raw, metric]);
   const maxVal = useMemo(() => {
     let best = 0;
     for (const b of trends) {
-      const v = bucketMetric(b, metric);
+      const v = b.value;
       if (v > best) best = v;
     }
-    return best;
-  }, [trends, metric]);
+    if (!best) return 0;
+    // Round the midpoint up in the display currency, then scale the bars in USD.
+    const rate = metric === "cost" ? exchangeRates[currency] || 1 : 1;
+    const half = (best * rate) / 2;
+    const magnitude = 10 ** Math.floor(Math.log10(half));
+    const interval = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((n) => n * magnitude >= half) ?? 10;
+    const step = interval * magnitude;
+    const integral = metric !== "cost" || currency === "JPY";
+    return (2 * (integral ? Math.ceil(step) : step)) / rate;
+  }, [trends, metric, currency, exchangeRates]);
 
-  const activeBucket = activeIdx != null ? trends[activeIdx] ?? null : null;
-
-  const formatAxisVal = (val: number) => {
-    if (metric === "cost") return formatCurrency(val, currency, exchangeRates);
-    if (metric === "requests") return formatCount(val);
-    return formatTokens(val);
-  };
-
-  const chartW = 860;
-  const chartH = 190;
-  const padL = 62;
-  const padR = 12;
-  const padT = 12;
-  const padB = 26;
-  const plotW = chartW - padL - padR;
-  const plotH = chartH - padT - padB;
-  const n = Math.max(1, trends.length);
-  const slotW = plotW / n;
-  const barW = Math.max(3, Math.min(28, slotW * 0.68));
-  const labelStep = Math.max(1, Math.ceil(n / 10));
-
-  const handleSvgMouseMove = useCallback(
-    (e: MouseEvent<SVGSVGElement>) => {
-      if (trends.length === 0) return;
-      const svg = e.currentTarget;
-      let svgX: number;
-      let svgY: number;
-      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
-      if (ctm && ctm.a !== 0 && ctm.d !== 0) {
-        const pt = svg.createSVGPoint();
-        pt.x = e.clientX;
-        pt.y = e.clientY;
-        const local = pt.matrixTransform(ctm.inverse());
-        svgX = local.x;
-        svgY = local.y;
-      } else {
-        const rect = svg.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const scale = Math.min(rect.width / chartW, rect.height / chartH);
-        const offsetX = rect.left + (rect.width - chartW * scale) / 2;
-        const offsetY = rect.top + (rect.height - chartH * scale) / 2;
-        svgX = (e.clientX - offsetX) / scale;
-        svgY = (e.clientY - offsetY) / scale;
-      }
-      if (svgY < padT || svgY > padT + plotH || svgX < padL || svgX > chartW - padR) {
-        setActiveIdx((prev) => (prev === null ? prev : null));
-        return;
-      }
-      const rawIdx = Math.floor((svgX - padL) / slotW);
-      const idx = Math.max(0, Math.min(trends.length - 1, rawIdx));
-      setActiveIdx((prev) => (prev === idx ? prev : idx));
-    },
-    [trends.length, slotW, plotH],
-  );
-
-  const handleSvgMouseLeave = useCallback(() => {
-    setActiveIdx(null);
-  }, []);
-
+  const peak = trends.reduce((best, b, i) => (b.value > trends[best].value ? i : best), 0);
+  const current = activeFrom ? trends.find((b) => b.from === activeFrom) : undefined;
+  const highlight = current ?? trends[peak];
+  const format = (val: number) =>
+    metric === "cost"
+      ? formatCurrency(val, currency, exchangeRates)
+      : metric === "requests"
+        ? formatCount(val)
+        : formatTokens(val);
+  const amount = (b: (typeof trends)[number]) =>
+    b.missing ? (b.value > 0 ? "≥ " + format(b.value) : zh ? "无定价" : "Unpriced") : format(b.value);
+  const period = (b: (typeof trends)[number]) => (b.from === b.until ? b.from : b.from + " – " + b.until);
+  const series = AGENT_STACK_ORDER.filter((a) => trends.some((b) => b.slices.some((s) => s.id === a.id)));
+  const title =
+    metric === "cost"
+      ? zh
+        ? "费用趋势"
+        : "Cost over time"
+      : metric === "requests"
+        ? zh
+          ? "请求趋势"
+          : "Requests over time"
+        : zh
+          ? "Token 趋势"
+          : "Tokens over time";
+  const labels = Math.ceil(trends.length / 7);
+  const hourly = granularity === "hour";
   return (
-    <section className="usg-panel" data-slot="usage-trend-chart">
-      <div className="usg-panel-head">
-        <div className="usg-panel-title-wrap">
-          <h2 className="usg-panel-title">
-            <BarChart3 size={14} aria-hidden="true" /> {t("usage.trend.title", undefined, locale)}
-          </h2>
-          <p className="usg-panel-sub">
-            {t(granularity === "hour" ? "usage.trend.hourly" : "usage.trend.daily", undefined, locale)}
-          </p>
-        </div>
-
-        <div className="usg-toolbar-group">
-          <div className="usg-pill-group" role="group" aria-label={t("usage.trend.title", undefined, locale)}>
-            {(["cost", "tokens", "requests"] as const).map((mk) => (
-              <button
-                key={mk}
-                type="button"
-                className="usg-pill-btn"
-                aria-pressed={metric === mk}
-                onClick={() => onChangeMetric(mk)}
-              >
-                {t(
-                  mk === "cost"
-                    ? "usage.trend.metricCost"
-                    : mk === "tokens"
-                      ? "usage.trend.metricTokens"
-                      : "usage.trend.metricRequests",
-                  undefined,
-                  locale,
-                )}
-              </button>
+    <section className="usg-trend" data-slot="usage-trend-chart" aria-label={title}>
+      <div className="usg-trend-title">
+        <h2>{title}</h2>
+        {highlight && maxVal > 0 && (
+          <span>
+            {!current && (zh ? "峰值 " : "Peak ")}
+            {period(highlight)} · <strong>{amount(highlight)}</strong>
+          </span>
+        )}
+      </div>
+      {!maxVal ? (
+        <p className="usg-empty">
+          {trends.some((b) => b.missing)
+            ? zh
+              ? "缺少单价，可切换到请求次数或 Token 用量。"
+              : "Rates unavailable. Compare requests or tokens instead."
+            : t("usage.trend.empty", undefined, locale)}
+        </p>
+      ) : (
+        <div className="usg-plot">
+          <div className="usg-axis" aria-hidden="true">
+            {[1, 0.5, 0].map((f) => (
+              <span key={f}>{format(maxVal * f).replace(/\.00$/, "")}</span>
             ))}
           </div>
-          <div className="usg-pill-group" role="group" aria-label={t("usage.trend.modeStacked", undefined, locale)}>
-            <button
-              type="button"
-              className="usg-pill-btn"
-              aria-pressed={stacked}
-              onClick={() => setStacked(true)}
-            >
-              {t("usage.trend.modeStacked", undefined, locale)}
-            </button>
-            <button
-              type="button"
-              className="usg-pill-btn"
-              aria-pressed={!stacked}
-              onClick={() => setStacked(false)}
-            >
-              {t("usage.trend.modeTotal", undefined, locale)}
-            </button>
+          <div
+            className="usg-bars"
+            data-sparse={trends.length <= 9 || undefined}
+            onPointerLeave={() => setActiveFrom(null)}
+            onBlur={() => setActiveFrom(null)}
+          >
+            {trends.map((b, i) => {
+              const active = current === b;
+              const dated = !hourly && /^\d{4}-\d{2}-\d{2}$/.test(b.from);
+              const visible = i % labels === 0;
+              return (
+                <button
+                  type="button"
+                  key={b.from}
+                  data-active={active || undefined}
+                  data-peak={i === peak || undefined}
+                  aria-label={
+                    period(b) +
+                    " · " +
+                    amount(b) +
+                    (dated ? (zh ? "，查看这一时段" : ", inspect period") : "")
+                  }
+                  onFocus={() => setActiveFrom(b.from)}
+                  onPointerEnter={() => setActiveFrom(b.from)}
+                  onClick={() => {
+                    if (dated) {
+                      setActiveFrom(null);
+                      onRange(b.from, b.until);
+                    } else setActiveFrom(b.from);
+                  }}
+                >
+                  <span
+                    className="usg-bar"
+                    aria-hidden="true"
+                    style={{ height: (b.value / maxVal) * 100 + "%" }}
+                  >
+                    {b.slices.length > 0 && b.value > 0 ? (
+                      b.slices.map((slice) => (
+                        <i key={slice.id} className={slice.barClass} style={{ flex: slice.amount }} />
+                      ))
+                    ) : (
+                      <i className="usg-chart-bar" style={{ flex: 1 }} />
+                    )}
+                  </span>
+                  {visible && (
+                    <small aria-hidden="true" data-mobile={i % (labels * 2) === 0 || undefined}>
+                      {b.label}
+                    </small>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
-      </div>
-
-      {trends.length === 0 || maxVal <= 0 ? (
-        <div className="usg-empty">{t("usage.trend.empty", undefined, locale)}</div>
-      ) : (
-        <div className="usg-chart-wrap">
-          <svg
-            className="usg-chart-svg"
-            viewBox={`0 0 ${chartW} ${chartH}`}
-            role="img"
-            aria-label={t("usage.trend.title", undefined, locale)}
-            onMouseMove={handleSvgMouseMove}
-            onMouseLeave={handleSvgMouseLeave}
-          >
-            {[0, 0.5, 1].map((frac) => {
-              const y = padT + plotH * (1 - frac);
-              return (
-                <g key={frac}>
-                  <line x1={padL} y1={y} x2={chartW - padR} y2={y} className="usg-chart-grid-line" />
-                  <text x={padL - 8} y={y + 4} textAnchor="end" className="usg-chart-axis-text">
-                    {formatAxisVal(maxVal * frac)}
-                  </text>
-                </g>
-              );
-            })}
-
-            {trends.map((b, idx) => {
-              const cx = padL + idx * slotW + (slotW - barW) / 2;
-              const totVal = bucketMetric(b, metric);
-              const isAct = activeIdx === idx;
-
-              let rects: React.ReactNode = null;
-              if (stacked) {
-                let yCursor = padT + plotH;
-                rects = AGENT_STACK_ORDER.map((ag) => {
-                  const sv = agentSliceMetric(b, ag.id, metric);
-                  if (sv <= 0) return null;
-                  const h = Math.max(1.5, (sv / maxVal) * plotH);
-                  yCursor -= h;
-                  return (
-                    <rect
-                      key={ag.id}
-                      x={cx}
-                      y={yCursor}
-                      width={barW}
-                      height={h}
-                      rx={2}
-                      className={`${ag.barClass}${isAct ? " is-active" : ""}`}
-                    />
-                  );
-                });
-              } else if (totVal > 0) {
-                const h = Math.max(2, (totVal / maxVal) * plotH);
-                rects = (
-                  <rect
-                    x={cx}
-                    y={padT + plotH - h}
-                    width={barW}
-                    height={h}
-                    rx={2}
-                    className={`usg-chart-bar${isAct ? " is-active" : ""}`}
-                  />
-                );
-              }
-
-              const showXLabel = idx === 0 || idx === n - 1 || idx % labelStep === 0;
-              return (
-                <g key={b.bucket}>
-                  {rects}
-                  {showXLabel && (
-                    <text
-                      x={cx + barW / 2}
-                      y={chartH - 6}
-                      textAnchor="middle"
-                      className="usg-chart-axis-text"
-                    >
-                      {b.label}
-                    </text>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
-        </div>
       )}
-
       <div className="usg-chart-legend">
-        <div className="usg-legend-items">
-          {AGENT_STACK_ORDER.map((ag) => (
-            <span key={ag.id} className="usg-legend-item">
-              <span className={ag.dotClass} aria-hidden="true" />
-              {ag.label}
+        {series.map((a) => {
+          const slice = current?.slices.find((s) => s.id === a.id);
+          return (
+            <span key={a.id} className="usg-legend-item">
+              <span className={a.dotClass} aria-hidden="true" />
+              {a.label}
+              {slice && <b>{format(slice.amount)}</b>}
             </span>
-          ))}
-        </div>
-        <div className="usg-heat-hover-readout">
-          {activeBucket ? (
-            <span>
-              {activeBucket.bucket} · {formatCurrency(activeBucket.costUsd, currency, exchangeRates)} ·{" "}
-              {formatTokens(activeBucket.totalTokens)} tok · {formatCount(activeBucket.requests)}{" "}
-              {t("usage.trend.metricRequests", undefined, locale)}
-            </span>
-          ) : (
-            <span>
-              {trends[0]?.bucket ?? "—"} → {trends[trends.length - 1]?.bucket ?? "—"}
-            </span>
-          )}
-        </div>
+          );
+        })}
       </div>
     </section>
   );

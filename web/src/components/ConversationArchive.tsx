@@ -1,8 +1,9 @@
+import { useReadEffect } from "../api/useReadEffect";
 import "../i18n/registerSessions";
 import { registerDictionary, t, useLocale, type Locale } from "../i18n/locale";
 import { ReplayLinks, useSessionLinks } from "./SessionLinks";
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Activity, ChevronLeft, ChevronRight, Link2, RefreshCw, Search, X } from "lucide-react";
 import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { fetchInterventionTurn, fetchMenuAttention } from "../api/attentionClient";
 import type { ClearedRequest, Intervention } from "../types/attention";
@@ -17,6 +18,13 @@ import type { MatterProfileItem } from "../types/matters";
 import { localized, matterError } from "../utils/matterCopy";
 import { formatMonthDayTime23, formatMonthDayYear } from "../utils/timeLabels";
 import { hasOriginal } from "../utils/originalTurn";
+import { useRovingTabs } from "./ui/useRovingTabs";
+import { SessionReview } from "./SessionReview";
+import { MessageText, TurnMessages, preloadConversationText, type Message } from "./ConversationMessages";
+import {
+  isCompaction, isRun, linkedCompaction, updateCompactionLink,
+  type InspectionTarget, type RecapMode, type ReviewTurn, type ReviewUsage,
+} from "./sessionReviewData";
 import { SessionRunSummary } from "./SessionRunSummary";
 import type { SessionsWorkspaceProps } from "./SessionsWorkspace";
 
@@ -52,13 +60,6 @@ type Chat = {
   hit?: number | null;
 };
 type Results = { ready: boolean; items: Chat[]; total: number; apps: string[] };
-type Message = {
-  role:
-    "user" | "assistant" | "intent" | "outcome" | "actions" | "learned" | "skill" | "command" | "attachment";
-  body: string;
-  turn: number;
-  stamp: string;
-};
 type Link = Pick<MatterProfileItem, "code" | "displayTitle" | "copy"> & { turn: number | null };
 type Thread = {
   ready?: boolean;
@@ -68,16 +69,16 @@ type Thread = {
   messages: Message[];
   first: number;
   links: Link[];
+  linksUnavailable?: boolean;
+  reviewTurns?: ReviewTurn[];
+  recapMode?: RecapMode;
+  usage?: ReviewUsage | null;
   anchor?: number;
   intervention?: Intervention | ClearedRequest;
   malformed?: number;
   context?: { item: string; title: Record<Locale, string>; change: Record<Locale, string> }[];
 };
 
-const ConversationText = lazy(() => import("./ConversationText"));
-const preloadConversationText = () => {
-  void import("./ConversationText").catch(() => undefined);
-};
 const service = createJsonHttpClient({
   strictJson: true,
   buildError: (status) => new ApiError("archive", { status }),
@@ -210,66 +211,6 @@ function RequestNotice({ request, app, onTurnLost }: {
   );
 }
 
-function MessageText({ message, search }: { message: Message; search: string }) {
-  const [original, setOriginal] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const text = message.body;
-  const index = search ? text.toLowerCase().indexOf(search.toLowerCase()) : -1;
-  const start = expanded ? 0 : Math.max(0, index - 240);
-  const end = expanded ? text.length : start + Math.max(1200, search.length + 240);
-  if (message.role === "attachment")
-    return <span className="mt-original">{t("sessions.archive.attachment")}</span>;
-  if (message.role === "skill" || message.role === "command") {
-    return (
-      <details className="mt-original" open={index >= 0 || undefined}>
-        <summary>
-          {t(message.role === "skill" ? "sessions.archive.skill" : "sessions.archive.command")}
-        </summary>
-        <p>{text}</p>
-      </details>
-    );
-  }
-  if (message.role === "actions" || message.role === "learned") {
-    return (
-      <details className="mt-original" open={index >= 0 || undefined}>
-        <summary>
-          {t(message.role === "actions" ? "sessions.archive.actions" : "sessions.archive.learned")}
-        </summary>
-        <MessageText message={{ ...message, role: "assistant" }} search={search} />
-      </details>
-    );
-  }
-  return (
-    <div className={`chat-message is-${message.role}`}>
-      {original ? (
-        <div>{text}</div>
-      ) : index < 0 ? (
-        <Suspense fallback={<div>{text.slice(start, end)}</div>}>
-          <ConversationText text={text.slice(start, end) + (end < text.length ? "…" : "")} />
-        </Suspense>
-      ) : (
-        <div>
-          {start > 0 && "…"}
-          {text.slice(start, index)}
-          <mark>{text.slice(index, index + search.length)}</mark>
-          {text.slice(index + search.length, end)}
-          {end < text.length && "…"}
-        </div>
-      )}
-      {(text.includes("`") || text.includes("<") || text.includes("](")) && (
-        <button className="mt-step-jump" aria-pressed={original} onClick={() => setOriginal(!original)}>
-          {t(original ? "sessions.archive.formatted" : "sessions.archive.original")}
-        </button>
-      )}
-      {!original && text.length > 1200 && (
-        <button className="mt-step-jump" onClick={() => setExpanded(!expanded)}>
-          {t(expanded ? "sessions.archive.less" : "sessions.archive.expand")}
-        </button>
-      )}
-    </div>
-  );
-}
-
 function LinkTurn({
   id,
   turn,
@@ -392,6 +333,10 @@ export const ConversationArchive = memo(function ConversationArchive(
     onRecovered: OverviewProps["onSession"];
     reading?: { ref: string; revision: string };
     onBackToReading: () => void;
+    onBackToMatter?: () => void;
+    sessionOrigin?: "home" | "review" | "usage" | "activity";
+    runView?: boolean;
+    onOpenReviewDetail: (id: string, destination: number | "run") => void;
     onChooseTurn: (id: string, turn?: number) => void;
   },
 ) {
@@ -411,11 +356,14 @@ export const ConversationArchive = memo(function ConversationArchive(
   );
   const [results, setResults] = useState<Results | null>(bootResults);
   const skipInitialListRef = useRef(Boolean(bootResults));
-  const [selected, setSelected] = useState(props.sessionFilter ?? "");
-  const [turn, setTurn] = useState(props.turnFilter ?? 1);
+  const selected = props.sessionFilter ?? "";
+  const turn = props.turnFilter ?? 1;
   const [thread, setThread] = useState<Thread | null>(null);
+  const [inspection, setInspection] = useState<InspectionTarget | null>(null);
   const [linkTurn, setLinkTurn] = useState<number | null>(null);
   const [reloadThread, setReloadThread] = useState(0);
+  const [reviewRevision, setReviewRevision] = useState(0);
+  const reloadReview = useCallback(() => setReviewRevision((n) => n + 1), []);
   const [refresh, setRefresh] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -428,6 +376,25 @@ export const ConversationArchive = memo(function ConversationArchive(
   }, []);
   const reader = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const beforeInspection = useRef<{ scroll: number; trigger: HTMLElement | null } | null>(null);
+  function inspectReview(target: InspectionTarget | null) {
+    if (target !== null && inspection === null) {
+      beforeInspection.current = {
+        scroll: reader.current?.scrollTop ?? 0,
+        trigger: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      };
+    }
+    if (!isCompaction(target) && isCompaction(inspection)) updateCompactionLink(null);
+    setInspection(target);
+  }
+  useLayoutEffect(() => {
+    if (inspection !== null || !beforeInspection.current) return;
+    const position = beforeInspection.current;
+    beforeInspection.current = null;
+    if (!position.trigger?.isConnected || !reader.current) return;
+    reader.current.scrollTop = position.scroll;
+    if (!document.activeElement?.closest(".review-tools")) position.trigger.focus({ preventScroll: true });
+  }, [inspection]);
   const legacy = !props.attentionId && Boolean(unsupported || props.mockState);
   const directInspector = Boolean(diagnostics && props.diagnose && !props.reading && !props.attentionId);
   const needsWorkspace = legacy || diagnostics;
@@ -436,7 +403,7 @@ export const ConversationArchive = memo(function ConversationArchive(
     error: workspaceChunkError,
     retry: retryWorkspaceChunk,
   } = useRouteChunkState(needsWorkspace ? "sessions-workspace" : null);
-  const { bySession, replayLinks } = useSessionLinks(props.mockState, refresh, reloadThread);
+  const { bySession, replayLinks, linkedMatters } = useSessionLinks(props.mockState, refresh, reloadThread);
   // Searching can show a match in the list without opening a conversation.
   // Read one matching page only, initially the first hit, then the focused row.
   const [focusedHit, setFocusedHit] = useState("");
@@ -451,16 +418,61 @@ export const ConversationArchive = memo(function ConversationArchive(
   const lastSelection = useRef("");
   const verifiedJump = useRef<Thread | null>(null);
   const focusJump = useRef<Thread | null>(null);
-  const [textOnly, setTextOnly] = useState("");
   const [transcript, setTranscript] = useState<{ id: string; open: boolean; target?: number }>();
-  const directed = Boolean(citation || props.turnFilter || props.latestTurn || props.attentionId || search);
-  const shortTextOnly =
-    thread?.item.id === textOnly &&
-    thread.item.turns === 1 &&
-    thread.messages.reduce((n, m) => n + m.body.length, 0) <= 360;
-  const showTranscript =
-    transcript?.id === selected ? transcript.open : directed || shortTextOnly || !!thread?.item.summaries;
+  const attentionId = selected ? props.attentionId : null;
+  const inspectable = !!thread && selected === thread.item.id && !thread.item.summaries &&
+    !citation && !thread.intervention && !attentionId;
+  // An ordinary selection asks for a review. A citation, search hit, or
+  // numbered/latest link is a request to read a particular original instead.
+  const listed = results?.items.find(row => row.id === selected);
+  const reviewEntry = !!selected && !props.turnFilter && !props.latestTurn && !citation &&
+    !attentionId && !props.runView && !props.diagnose && !props.onBackToMatter && !search &&
+    !listed?.system && !listed?.summaries;
+  const reviewing = reviewEntry && inspectable && !thread.item.system && thread.item.turns > 0;
+  const showTranscript = !inspectable || (transcript?.id === selected ? transcript.open : !props.runView);
   const jump = transcript?.id === selected ? transcript.target : undefined;
+  const textScroll = useRef(0);
+  const switchingView = useRef(false);
+  const selectView = (view: "text" | "run") => {
+    if (showTranscript === (view === "text")) return;
+    if (showTranscript) textScroll.current = reader.current?.scrollTop ?? 0;
+    switchingView.current = true;
+    setTranscript((state) => ({ id: selected, open: view === "text", target: state?.target }));
+  };
+  useLayoutEffect(() => {
+    if (!switchingView.current || !reader.current) return;
+    switchingView.current = false;
+    reader.current.scrollTop = showTranscript ? textScroll.current : 0;
+  }, [showTranscript]);
+  const viewTabs = useRovingTabs({
+    tabs: ["text", "run"] as const,
+    activeTab: showTranscript ? "text" : "run",
+    onSelect: selectView,
+  });
+  const inCompactions = isCompaction(inspection);
+  const reviewTab = inspection === null || inCompactions ? "review" : isRun(inspection) ? "run" : "text";
+  const selectReview = (tab: "review" | "run" | "text") => {
+    if (tab === reviewTab && !inCompactions) return;
+    inspectReview(tab === "review" ? null : tab === "run" ? "run" : 1);
+  };
+  const reviewTabs = useRovingTabs({
+    tabs: ["review", "run", "text"] as const,
+    activeTab: reviewTab,
+    onSelect: selectReview,
+  });
+  const diagnosticBack = useRef<HTMLButtonElement>(null);
+  const diagnosticTrigger = useRef<HTMLButtonElement | null>(null);
+  const inspect = (event: React.MouseEvent<HTMLButtonElement>) => {
+    diagnosticTrigger.current = event.currentTarget;
+    setDiagnostics(true);
+  };
+  useLayoutEffect(() => {
+    if (diagnostics) diagnosticBack.current?.focus({ preventScroll: true });
+    else if (diagnosticTrigger.current) {
+      diagnosticTrigger.current.focus({ preventScroll: true });
+      diagnosticTrigger.current = null;
+    }
+  }, [diagnostics]);
   useEffect(() => {
     if (!showTranscript || !jump) return;
     const el = reader.current?.querySelector<HTMLElement>(`[data-turn-index="${jump}"]`);
@@ -488,16 +500,17 @@ export const ConversationArchive = memo(function ConversationArchive(
     }
     if (selected) lastSelection.current = selected;
   }, [selected, thread]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setTranscript(undefined);
-    setSelected(props.sessionFilter ?? "");
-    setTurn(props.turnFilter ?? 1);
-  }, [props.sessionFilter, props.turnFilter]);
+    beforeInspection.current = null;
+    setInspection(reviewEntry ? linkedCompaction(selected) : null);
+    textScroll.current = 0;
+  }, [selected, props.turnFilter, props.latestTurn, props.runView]);
   useEffect(() => {
     const timer = window.setTimeout(() => setSearch(query.trim()), 220);
     return () => window.clearTimeout(timer);
   }, [query]);
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     if (legacy || citation) return;
     // A direct inspector link does not need the search index or a page of messages.
     if (directInspector) {
@@ -547,17 +560,14 @@ export const ConversationArchive = memo(function ConversationArchive(
     return () => controller.abort();
   }, [search, app, offset, system, refresh, legacy, directInspector, Boolean(citation)]);
 
-  const attentionId = selected && selected === props.sessionFilter ? props.attentionId : null;
   const clearingId = attentionId ? props.clearingId : null;
-  const latest = !attentionId && props.latestTurn && !citation && Boolean(selected) && selected === props.sessionFilter;
-  const requestedTurn = hit?.hit || (latest ? "latest" : turn);
+  const latest = !attentionId && props.latestTurn && !citation && !!selected;
+  const requestedTurn = hit?.hit || (latest || reviewEntry ? "latest" : turn);
   const start = requestedTurn === "latest" ? (thread?.first ?? 1) : requestedTurn;
-  useEffect(() => {
+  useReadEffect(() => {
     if (directInspector) return;
     const page = verifiedJump.current;
     if (page && !legacy && !citation && !attentionId && page.item.id === current && props.turnFilter === page.first) {
-      // The router updates the requested turn one render after the URL.
-      if (requestedTurn !== page.first) return;
       verifiedJump.current = null;
       focusJump.current = page;
       setLinkTurn(null);
@@ -569,7 +579,7 @@ export const ConversationArchive = memo(function ConversationArchive(
     verifiedJump.current = null;
     setThread((previous) =>
       previous && !attentionId && !previous.intervention && previous.item.id === current &&
-        (requestedTurn === "latest" || previous.first === requestedTurn)
+        previous.first === (requestedTurn === "latest" ? Math.max(1, previous.item.turns) : requestedTurn)
         ? previous
         : null,
     );
@@ -578,6 +588,7 @@ export const ConversationArchive = memo(function ConversationArchive(
     if (!current || legacy) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ id: current, turn: String(requestedTurn) });
+    if (reviewEntry) params.set("view", "review");
     if (citation) {
       params.set("ref", citation.ref);
       params.set("revision", citation.revision);
@@ -622,7 +633,7 @@ export const ConversationArchive = memo(function ConversationArchive(
         if (!controller.signal.aborted) setMissing(attentionId ? "unavailable" : true);
       });
     return () => controller.abort();
-  }, [current, requestedTurn, attentionId, clearingId, props.turnFilter, refresh, reloadThread, legacy, directInspector, citation?.ref, citation?.revision, onTurnLost]);
+  }, [current, requestedTurn, reviewEntry, attentionId, clearingId, props.turnFilter, refresh, reloadThread, reviewRevision, legacy, directInspector, citation?.ref, citation?.revision, onTurnLost]);
   const related = useMemo(() => {
     const byCode = new Map<string, Link>();
     for (const link of thread?.links ?? []) {
@@ -680,17 +691,23 @@ export const ConversationArchive = memo(function ConversationArchive(
   function resetSelection(resetPage = true) {
     if (resetPage) setOffset(0);
     setTranscript(undefined);
-    setSelected("");
-    setTurn(1);
     if (props.sessionFilter) props.onClearFilter?.();
   }
   function open(id: string, index?: number) {
+    if (reader.current) reader.current.scrollTop = 0;
     setTranscript(undefined);
-    setSelected(id);
-    setTurn(index ?? 1);
     props.onChooseTurn(id, index);
     setNotice("");
   }
+  const returnToOrigin = citation ? props.onBackToReading : props.onBackToMatter ??
+    (props.sessionOrigin ? () => window.history.back() : () => resetSelection(false));
+  const returnLabel = citation ? (zh ? "返回工作回顾" : "Back to recent work")
+    : props.onBackToMatter ? (zh ? "返回事项" : "Back to matters")
+    : props.sessionOrigin === "review" ? (zh ? "返回会话复盘" : "Back to review")
+    : props.sessionOrigin === "usage" ? (zh ? "返回用量" : "Back to usage")
+    : props.sessionOrigin === "activity" ? (zh ? "返回运行动态" : "Back to activity")
+    : props.sessionOrigin === "home" ? (zh ? "返回工作台" : "Back to overview")
+    : (zh ? "全部会话" : "All sessions");
   if (legacy) {
     if (!LazySessionsWorkspace) {
       return workspaceChunkError ? (
@@ -715,10 +732,14 @@ export const ConversationArchive = memo(function ConversationArchive(
   const diagnosticView = diagnostics ? (
     <div className="chat-diagnostics">
       <button
+        ref={diagnosticBack}
         className="mt-btn mt-btn-quiet"
         onClick={() => {
           setDiagnostics(false);
-          if (props.diagnose && selected) props.onChooseTurn(selected, props.turnFilter ?? undefined);
+          if (props.diagnose) {
+            if (selected) props.onChooseTurn(selected, props.turnFilter ?? undefined);
+            else props.onClearFilter?.();
+          }
         }}
       >
         <ChevronLeft size={16} />
@@ -767,12 +788,12 @@ export const ConversationArchive = memo(function ConversationArchive(
             <h1 className="mt-section-heading">{t("sessions.archive.title")}</h1>
             <div className="chat-tools">
               <button
-                className="mt-btn mt-btn-quiet"
+                className="mt-btn"
                 onPointerOver={() => void loadRouteChunk("sessions-workspace").catch(() => undefined)}
                 onFocus={() => void loadRouteChunk("sessions-workspace").catch(() => undefined)}
-                onClick={() => setDiagnostics(true)}
+                onClick={inspect}
               >
-                {t("sessions.archive.details")}
+                <Activity size={14} aria-hidden="true" /> {t("sessions.archive.details")}
               </button>
               <button
                 className="mt-circle-btn"
@@ -875,7 +896,7 @@ export const ConversationArchive = memo(function ConversationArchive(
                     </span>
                   )}
                   <span className="chat-row-meta">
-                    {row.app} · {countOf(row)}
+                    {row.app}{row.summaries ? " · " + countOf(row) : ""}
                     {search && !!row.hit && (
                       <span>
                         {t(row.summaries ? "sessions.archive.summaryNumber" : "sessions.wake.turnLabel", {
@@ -911,24 +932,42 @@ export const ConversationArchive = memo(function ConversationArchive(
         </div>
       </aside>
       <div className="mt-workspace" data-slot="session-board" hidden={!selected}>
-        <div className="mt-detail-topbar">
-          <button
-            className="mt-btn mt-btn-quiet"
-            onClick={() => (citation ? props.onBackToReading() : resetSelection(false))}
-          >
+        <div className="mt-detail-topbar" data-review={reviewing || undefined}>
+          <button type="button" className="mt-btn mt-btn-quiet"
+            onClick={reviewing && inCompactions ? () => inspectReview(null) : returnToOrigin}>
             <ChevronLeft size={16} />
-            {citation ? (zh ? "返回近期工作" : "Back to recent work") : zh ? "全部会话" : "All sessions"}
+            {reviewing && inCompactions ? zh ? "返回复盘" : "Back to review" : returnLabel}
           </button>
-          <strong>{thread?.item.app}</strong>
-          {thread && <span>{countOf(thread.item)}</span>}
-          {citation && (
+          {reviewing ? (
+            <div className="review-tools" role="tablist" aria-label={zh ? "会话内容" : "Session view"}
+              onKeyDown={e => {
+                if (e.key === "Escape" && inspection !== null) {
+                  e.preventDefault();
+                  inspectReview(null);
+                  document.getElementById(reviewTabs.tabId("review"))?.focus({ preventScroll: true });
+                }
+              }}>
+              <button type="button" data-action="read-review" {...reviewTabs.getTabProps("review")}
+                onClick={() => selectReview("review")}>{zh ? "复盘" : "Review"}</button>
+              <button type="button" data-action="open-run" {...reviewTabs.getTabProps("run")}
+                onClick={() => selectReview("run")}>{zh ? "运行明细" : "Run details"}</button>
+              <button type="button" data-action="read-transcript" {...reviewTabs.getTabProps("text")}
+                onClick={() => selectReview("text")}>{zh ? "对话原文" : "Transcript"}</button>
+            </div>
+          ) : inspectable && props.sessionOrigin === "activity" && !thread?.item.system ? (
+            <button type="button" className="mt-btn mt-btn-quiet" onClick={() => open(selected)}>
+              {zh ? "会话复盘" : "Review session"} <ChevronRight size={14} />
+            </button>
+          ) : <strong>{thread?.item.app}</strong>}
+          {thread && (thread.item.summaries || citation || thread.intervention) && <span>{countOf(thread.item)}</span>}
+          {(citation || props.onBackToMatter) && (
             <button className="mt-btn mt-btn-quiet" onClick={() => resetSelection(false)}>
               {zh ? "全部会话" : "All sessions"}
             </button>
           )}
-          {thread && !citation && (
-            <button className="mt-btn mt-btn-quiet" onClick={() => setDiagnostics(true)}>
-              {t("sessions.archive.details")}
+          {thread && !citation && !inspectable && (
+            <button className="mt-btn" onClick={inspect}>
+              <Activity size={14} aria-hidden="true" /> {t("sessions.archive.details")}
             </button>
           )}
         </div>
@@ -939,7 +978,7 @@ export const ConversationArchive = memo(function ConversationArchive(
                 ? "原会话已变化或无法读取，无法确认这条引用。"
                 : "The original conversation changed or is unavailable. This citation could not be verified."}
               <button className="mt-btn" onClick={props.onBackToReading}>
-                {zh ? "返回近期工作" : "Back to recent work"}
+                {zh ? "返回工作回顾" : "Back to recent work"}
               </button>
             </div>
           ) : typeof missing === "object" && attentionId ? (
@@ -957,7 +996,7 @@ export const ConversationArchive = memo(function ConversationArchive(
                 {zh ? "重新核对" : "Check again"}
               </button>
               <a className="mt-btn" href={"/?view=activity&" + (clearingId ? "panel=cleared&" : "") + "lang=" + locale}>
-                {clearingId ? t("attention.cleared.back", undefined, locale) : zh ? "查看活动记录" : "View activity"}
+                {clearingId ? t("attention.cleared.back", undefined, locale) : zh ? "查看运行动态" : "View activity"}
               </a>
             </div>
           ) : missing ? (
@@ -968,29 +1007,82 @@ export const ConversationArchive = memo(function ConversationArchive(
                 {t(syncing ? "common.action.syncing" : "sessions.archive.sync")}
               </button>
               {notice && <span role="status">{notice}</span>}
-              <button className="mt-btn" onClick={() => setDiagnostics(true)}>
-                {t("sessions.archive.details")}
+              <button className="mt-btn" onClick={inspect}>
+                <Activity size={14} aria-hidden="true" /> {t("sessions.archive.details")}
               </button>
             </div>
-          ) : !thread ? (
+          ) : !thread || thread.item.id !== selected ? (
             <p className="mt-calm-empty">
               {t(current || loading ? "common.status.loading" : "sessions.archive.none")}
             </p>
+          ) : reviewing ? (
+            <div className="mt-detail-canvas review-canvas" {...reviewTabs.getPanelProps(reviewTab)}>
+              <h1 tabIndex={-1} ref={focusTitle} className="mt-hero-title">{titleOf(thread.item, locale)}</h1>
+              <SessionReview key={selected} item={thread.item} messages={thread.messages}
+                reviewTurns={thread.reviewTurns} recapMode={thread.recapMode} usage={thread.usage} malformed={thread.malformed}
+                links={thread.links} linksUnavailable={thread.linksUnavailable}
+                matters={bySession.get(selected) ?? []} replay={replayLinks[selected] ?? []}
+                candidates={props.mockState || hasUrlMockStateParam() ? [] : linkedMatters}
+                inspection={inspection} onInspect={inspectReview} onDismiss={() => inspectReview(null)} onReviewChanged={reloadReview}
+                onOpen={destination => props.onOpenReviewDetail(selected, destination)}
+                onMatter={props.onJumpToMatter} onRefresh={() => setReloadThread(v => v + 1)} />
+            </div>
           ) : (
-            <div className="mt-detail-canvas">
+            <div className="mt-detail-canvas" data-run={(!showTranscript && inspectable) || undefined}>
               <h1 tabIndex={-1} ref={focusTitle} className="mt-hero-title">
                 {(citation ? undefined : focusedTitle) || titleOf(thread.item, locale)}
               </h1>
-              {selected === thread.item.id &&
-                !thread.item.summaries &&
-                !citation &&
-                !thread.intervention &&
-                (!directed || !showTranscript) && (
+              {inspectable && (
+                <div className="chat-reader-bar">
+                  <div className="mt-dot-tabs" role="tablist" aria-label={zh ? "会话内容" : "Session view"}>
+                    <button type="button" {...viewTabs.getTabProps("text")} className="mt-dot-tab"
+                      onClick={() => selectView("text")} data-reader-tab="text">
+                      {zh ? "对话原文" : "Conversation"}
+                      <span className="mt-dot-tab-num">{countOf(thread.item)}</span>
+                    </button>
+                    <button type="button" {...viewTabs.getTabProps("run")} className="mt-dot-tab"
+                      onClick={() => selectView("run")} data-reader-tab="run">
+                      <Activity size={14} aria-hidden="true" />
+                      {zh ? "运行记录" : "Run details"}
+                    </button>
+                  </div>
+                  {!showTranscript ? (
+                    <button type="button" className="mt-btn mt-btn-quiet" onClick={inspect}>
+                      {zh ? "详细诊断" : "Full diagnostics"} <ChevronRight size={14} aria-hidden="true" />
+                    </button>
+                  ) : thread.item.turns > 1 && (
+                    <div className="chat-turn-nav">
+                    {thread.item.turns > 5 && (
+                      <form className="chat-turn-jump" onSubmit={(event) => {
+                        event.preventDefault();
+                        const input = event.currentTarget.elements.namedItem("turn") as HTMLInputElement;
+                        const n = input.valueAsNumber;
+                        if (!Number.isInteger(n) || n < 1 || n > thread.item.turns) return;
+                        input.value = "";
+                        open(selected, n);
+                      }}>
+                        <input type="number" min={1} max={thread.item.turns} name="turn" required
+                          aria-label={zh ? "跳到指定轮次" : "Jump to turn"}
+                          placeholder={zh ? "输入轮次" : "Turn no."} />
+                        <button type="submit">{zh ? "跳转" : "Go"}</button>
+                      </form>
+                    )}
+                    <button type="button" className="mt-btn mt-btn-quiet" data-action="reader-end"
+                      onClick={() => open(selected, thread.first === thread.item.turns ? 1 : thread.item.turns)}>
+                      {thread.first === thread.item.turns ? (zh ? "回到开头" : "First turn") : (zh ? "最新一轮" : "Latest turn")}
+                      <ChevronRight size={14} aria-hidden="true" />
+                    </button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {!showTranscript && (
+                <div {...viewTabs.getPanelProps("run")} className="chat-run-panel">
                   <SessionRunSummary
                     key={selected}
                     id={selected}
                     updated={thread.item.updated}
-                    onTextOnly={setTextOnly}
+                    conversationTurns={thread.item.turns}
                     onLocate={async (target, signal) => {
                       const index = target.turnIndex;
                       if (index < 1 || index > thread.item.turns || attentionId || clearingId || citation)
@@ -1015,7 +1107,9 @@ export const ConversationArchive = memo(function ConversationArchive(
                       return true;
                     }}
                   />
-                )}
+                </div>
+              )}
+              <div {...(inspectable ? viewTabs.getPanelProps("text") : {})} className="chat-reading" hidden={!showTranscript}>
               {thread.intervention && ("clearing" in thread.intervention ? (
                 <ClearedTurnNotice key={thread.intervention.clearing.id} row={thread.intervention}
                   onRecovered={props.onRecovered} onTurnLost={onTurnLost} />
@@ -1082,27 +1176,6 @@ export const ConversationArchive = memo(function ConversationArchive(
               ) : (
                 start > thread.item.turns && <p role="status">{t("matters.drawer.noTurn")}</p>
               )}
-              {thread.item.turns > 0 && !thread.intervention && !citation && !thread.item.summaries && (
-                <button
-                  type="button"
-                  className="chat-transcript-toggle"
-                  data-action="toggle-transcript"
-                  aria-expanded={!!showTranscript}
-                  onClick={() => setTranscript({ id: selected, open: !showTranscript })}
-                >
-                  {showTranscript
-                    ? zh
-                      ? "收起对话"
-                      : "Hide conversation"
-                    : zh
-                      ? "查看对话"
-                      : "View conversation"}
-                  <span>{countOf(thread.item)}</span>
-                  <ChevronRight size={15} aria-hidden="true" />
-                </button>
-              )}
-              {showTranscript && (
-                <>
                   {thread.first > 1 && (
                     <button
                       className="mt-btn"
@@ -1188,7 +1261,8 @@ export const ConversationArchive = memo(function ConversationArchive(
                           ))}
                         </details>
                       ) : (
-                        messages.map((msg, i) => <MessageText key={i} message={msg} search={search} />)
+                        <TurnMessages messages={messages} search={search}
+                          complete={!!(citation || thread.intervention || thread.item.summaries || jump)} />
                       )}
                     </article>
                   ))}
@@ -1198,8 +1272,7 @@ export const ConversationArchive = memo(function ConversationArchive(
                       <ChevronRight size={16} />
                     </button>
                   )}
-                </>
-              )}
+              </div>
             </div>
           )}
         </div>

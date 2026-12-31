@@ -7,6 +7,13 @@ import type {
   RegressionReview,
 } from "../types/checkup";
 import { appendMockStateParam, parseErrorFields, readUrlMockState } from "./client";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+  trackAction,
+} from "../utils/observability";
 
 export class CheckupApiError extends Error {
   status: number;
@@ -29,23 +36,51 @@ async function requestUncached<T>(
   url: string,
   opts: { method: "GET" | "POST"; body?: Record<string, unknown>; signal?: AbortSignal },
 ): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const baseHeaders: Record<string, string> = { Accept: "application/json" };
   let payload: string | undefined;
   if (opts.method === "POST") {
-    headers["Content-Type"] = "application/json";
+    baseHeaders["Content-Type"] = "application/json";
     payload = JSON.stringify(opts.body ?? {});
   }
-  const res = await fetch(url, {
-    method: opts.method,
-    cache: "no-store",
-    headers,
-    body: payload,
-    signal: opts.signal,
-  });
+  const corr = buildCorrelationHeaders(baseHeaders);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: opts.method,
+      cache: "no-store",
+      headers: corr.headers,
+      body: payload,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(res, corr);
   let parsed: unknown = null;
   try {
     parsed = await res.json();
   } catch (err) {
+    recordApiError({
+      url,
+      status: res.status,
+      code: res.ok ? "invalid_json" : "http_error",
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     if (!res.ok) {
       throw new CheckupApiError(`Request failed (HTTP ${res.status})`, res.status);
     }
@@ -57,6 +92,14 @@ async function requestUncached<T>(
   }
   if (!res.ok) {
     const { code, serverMessage } = parseErrorFields(parsed);
+    recordApiError({
+      url,
+      status: res.status,
+      code,
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     throw new CheckupApiError(
       serverMessage || code || `Request failed (HTTP ${res.status})`,
       res.status,
@@ -91,12 +134,15 @@ export const fetchBoundHistory = (mockState?: string | null, signal?: AbortSigna
     withMock("/api/checkup?view=bound-history", mockState), { method: "GET", signal },
   );
 
-export const runCheckupScan = (opts?: { days?: number; mockState?: string | null; signal?: AbortSignal }) =>
-  requestUncached<CheckupViewResponse>(withMock("/api/checkup/run", opts?.mockState), {
+export const runCheckupScan = async (opts?: { days?: number; mockState?: string | null; signal?: AbortSignal }) => {
+  const res = await requestUncached<CheckupViewResponse>(withMock("/api/checkup/run", opts?.mockState), {
     method: "POST",
     body: opts?.days ? { days: opts.days } : {},
     signal: opts?.signal,
   });
+  trackAction("checkup_run");
+  return res;
+};
 
 export const suppressCheckupItem = (
   findingKey: string,

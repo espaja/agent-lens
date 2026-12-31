@@ -1,3 +1,4 @@
+import { useReadEffect } from "../api/useReadEffect";
 import "../i18n/registerAttention";
 import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, ChevronRight, CircleAlert, Clock3, Pin, Search, SlidersHorizontal } from "lucide-react";
@@ -12,7 +13,7 @@ import {
 } from "../api/bootFetch";
 import { fetchMatters } from "../api/mattersClient";
 import { useLocale } from "../i18n/locale";
-import { notifyRouteSettled } from "../routeRegistry";
+import { notifyRouteSettled, type ActivityFilter } from "../routeRegistry";
 import type { AttentionProjectionResponse, BridgeCapabilitiesResponse, Intervention } from "../types/attention";
 import type { MatterProfileItem, MattersListResponse } from "../types/matters";
 import { queueEntries, requestStatus } from "../utils/attention";
@@ -35,6 +36,22 @@ import {
   type OverviewProps,
 } from "./ToolTrace";
 
+export type ActivityPlace = {
+  id: string;
+  event?: string;
+  filter: "all" | ActivityFilter;
+  query: string;
+  source: string;
+  limit: number;
+  filtersOpen: boolean;
+  top?: number;
+};
+
+export interface ActivityVisit {
+  saved?: ActivityPlace;
+  onOpen: (place: ActivityPlace, turn?: number) => void;
+}
+
 export interface OverviewActivityProps {
   mockState: string | null;
   tick: number;
@@ -43,6 +60,7 @@ export interface OverviewActivityProps {
   onMatter: OverviewProps["onMatter"];
   onSession: OverviewProps["onSession"];
   onSessionContext?: OverviewProps["onSessionContext"];
+  activityVisit: ActivityVisit;
 }
 
 export const OverviewActivity = memo(function OverviewActivity({
@@ -53,6 +71,7 @@ export const OverviewActivity = memo(function OverviewActivity({
   onMatter,
   onSession,
   onSessionContext,
+  activityVisit,
 }: OverviewActivityProps) {
   const locale = useLocale();
   const zh = locale === "zh-CN";
@@ -89,20 +108,38 @@ export const OverviewActivity = memo(function OverviewActivity({
   const initialAttnDoneRef = useRef(Boolean(initialStaged.attention));
   const initialMattersDoneRef = useRef(Boolean(initialStaged.matters));
   const initialBridgeDoneRef = useRef(Boolean(initialStaged.bridge));
-  const [selected, setSelected] = useState("");
+  const [origin] = useState(() => {
+    if (activityVisit.saved) return activityVisit.saved;
+    const params = new URLSearchParams(window.location.search);
+    const id = params.getAll("session").length === 1 && params.get("session");
+    return id ? { id, event: params.get("event") ?? undefined } : undefined;
+  });
+  const initialPosition = useRef(origin);
+  const activeRow = useRef<HTMLButtonElement>(null);
+  const [selected, setSelected] = useState(origin?.id ?? "");
   const [selection, setSelection] = useState<QueueSelection | null>(null);
   const [wsFilter, setWsFilter] = useState<AttentionProjectionResponse["workspaces"][number] | null>(null);
   const [triageAgentFilter, setTriageAgentFilter] = useState("");
-  const [query, setQuery] = useState("");
-  const [source, setSource] = useState("");
-  const [filter, setFilter] = useState<"all" | "issues" | "history">("all");
-  const [limit, setLimit] = useState(6);
-  const [sessionFiltersOpen, setSessionFiltersOpen] = useState(false);
+  const [query, setQuery] = useState(activityVisit.saved?.query ?? "");
+  const [source, setSource] = useState(activityVisit.saved?.source ?? "");
+  const [filter, setFilter] = useState<"all" | ActivityFilter>(() => {
+    const choice = activityVisit.saved?.filter ?? new URLSearchParams(window.location.search).get("filter");
+    return choice === "issues" || choice === "history" ? choice : "all";
+  });
+  const changeFilter = (next: typeof filter) => {
+    setFilter(next);
+    const url = new URL(window.location.href);
+    if (next === "all") url.searchParams.delete("filter");
+    else url.searchParams.set("filter", next);
+    window.history.replaceState(window.history.state, "", url);
+  };
+  const [limit, setLimit] = useState(activityVisit.saved?.limit ?? 6);
+  const [sessionFiltersOpen, setSessionFiltersOpen] = useState(activityVisit.saved?.filtersOpen ?? false);
   const sessionFilterId = useId();
   const refreshAttention = useRef<() => void>(() => {});
   const ignore = useRequestIgnore(() => refreshAttention.current());
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number | undefined;
@@ -352,6 +389,18 @@ export const OverviewActivity = memo(function OverviewActivity({
     () => results.find((s) => s.id === selected),
     [results, selected],
   );
+  const visibleLimit = Math.max(limit, active ? results.indexOf(active) + 1 : 0);
+  useLayoutEffect(() => {
+    if (!initialPosition.current || !feed || (!attention && !attentionError) || (!matters && !ledgerError)) return;
+    initialPosition.current = undefined;
+    const row = activeRow.current;
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    const scroller = row.closest(".bh-stage");
+    if (scroller && activityVisit.saved?.top != null)
+      scroller.scrollTop += row.getBoundingClientRect().top - activityVisit.saved.top;
+    else row.scrollIntoView({ block: "center" });
+  }, [feed, attention, attentionError, matters, ledgerError, activityVisit.saved]);
   useEffect(() => {
     onSessionContext?.(active?.id ?? null);
     return () => onSessionContext?.(null);
@@ -503,7 +552,7 @@ export const OverviewActivity = memo(function OverviewActivity({
               <button type="button" className="br-session-filter" aria-expanded={sessionFiltersOpen || sessionFiltered}
                 aria-controls={sessionFilterId}
                 onClick={() => {
-                  if (sessionFiltered) { setSource(""); setFilter("all"); reset(); }
+                  if (sessionFiltered) { setSource(""); changeFilter("all"); reset(); }
                   setSessionFiltersOpen(!sessionFiltered && !sessionFiltersOpen);
                 }}>
                 <SlidersHorizontal size={15} aria-hidden="true" />
@@ -522,7 +571,7 @@ export const OverviewActivity = memo(function OverviewActivity({
               <button type="button" onClick={() => {
                 const first = issues[0] || history[0];
                 if (!first) return;
-                setFilter(issues.length ? "issues" : "history");
+                changeFilter(issues.length ? "issues" : "history");
                 setLimit(6);
                 setSelected(first.id);
                 window.requestAnimationFrame(() => {
@@ -540,7 +589,7 @@ export const OverviewActivity = memo(function OverviewActivity({
                   key={key}
                   aria-pressed={filter === key}
                   onClick={() => {
-                    setFilter(key);
+                    changeFilter(key);
                     reset();
                   }}
                 >
@@ -569,10 +618,13 @@ export const OverviewActivity = memo(function OverviewActivity({
             </div>
           </div>
           <div className="br-rows">
-            {results.slice(0, limit).map((s) => (
+            {results.slice(0, visibleLimit).map((s) => (
               <Fragment key={s.id}>
                 <button
-                  type="button" className="br-row" title={zh ? "展开或收起调用追踪" : "Toggle tool trace"}
+                  ref={s.id === active?.id ? activeRow : undefined}
+                  type="button" className="br-row" title={s.activity?.failures
+                    ? zh ? "查看报错原因和后续结果" : "Review errors and subsequent results"
+                    : zh ? "展开或收起调用追踪" : "Toggle tool trace"}
                   aria-expanded={s.id === active?.id}
                   onClick={() => setSelected(s.id === active?.id ? "" : s.id)}
                 >
@@ -581,10 +633,13 @@ export const OverviewActivity = memo(function OverviewActivity({
                   <span title={s.workspaceLabel}>{workspace(s, zh)}</span>
                   <span className={needsReview(s) ? "br-alert" : ""}>
                     {needsReview(s) && <CircleAlert size={14} />}
-                    {stateLabel(s, zh)}
+                    {s.activity?.failures && !needsReview(s)
+                      ? zh ? s.activity.failures + " 次报错" : s.activity.failures + (s.activity.failures === 1 ? " error" : " errors")
+                      : stateLabel(s, zh)}
                   </span>
                   <span>
-                    {s.activity?.latest?.tool === "agent"
+                    {s.activity?.failures && !needsReview(s) ? stateLabel(s, zh)
+                      : s.activity?.latest?.tool === "agent"
                       ? zh
                         ? "接口请求"
                         : "API request"
@@ -595,7 +650,13 @@ export const OverviewActivity = memo(function OverviewActivity({
                 </button>
                 {s.id === active?.id && (
                   <section className="br-session-trace" aria-label={zh ? "调用追踪" : "Tool trace"}>
-                    <TracePanel session={s} links={activeLinks} onMatter={onMatter} onSession={onSession} />
+                    <TracePanel session={s} links={activeLinks} onMatter={onMatter} onSession={onSession}
+                      preferErrors={filter === "history"}
+                      focus={origin?.id === s.id ? origin.event : undefined} stale={activityError} refresh={tick}
+                      onReadFailure={(turn, event) => activityVisit.onOpen({
+                        id: s.id, event, query, source, filter, limit: visibleLimit,
+                        filtersOpen: sessionFiltersOpen, top: activeRow.current?.getBoundingClientRect().top,
+                      }, turn)} />
                   </section>
                 )}
               </Fragment>
@@ -605,8 +666,8 @@ export const OverviewActivity = memo(function OverviewActivity({
               ? zh ? "没有符合条件的会话" : "No matching sessions"
               : zh ? "暂无最近会话" : "No recent sessions"}</p>}
           </div>
-          {results.length > limit && (
-            <button className="br-more" onClick={() => setLimit((n) => n + 12)}>
+          {results.length > visibleLimit && (
+            <button className="br-more" onClick={() => setLimit(visibleLimit + 12)}>
               {zh ? "显示更多" : "Show more"}
             </button>
           )}

@@ -105,6 +105,7 @@ export interface UsageTrendAgentSlice {
 }
 
 export interface UsageTrendBucket {
+  unpricedTokens?: number;
   bucket: string;
   label: string;
   requests: number;
@@ -137,6 +138,7 @@ export interface UsageModelRow {
 }
 
 export interface UsageAgentRow {
+  unpricedTokens?: number;
   agent: string;
   label: string;
   requests: number;
@@ -156,6 +158,7 @@ export interface UsageAgentRow {
 }
 
 export interface UsageWorkspaceRow {
+  unpricedTokens?: number;
   workspaceId: string;
   workspaceLabel: string;
   requests: number;

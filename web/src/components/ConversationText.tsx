@@ -21,7 +21,7 @@ export default function ConversationText({ text }: { text: string }) {
             ),
           pre: ({ children }) => (
             <details className="mt-original">
-              <summary>{t("matters.drawer.original")}</summary>
+              <summary>{t("sessions.archive.original")}</summary>
               <pre>{children}</pre>
             </details>
           ),

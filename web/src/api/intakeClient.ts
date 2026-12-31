@@ -9,6 +9,12 @@ import type {
   IntakeWakeupItem,
 } from "../types/intake";
 import { appendMockStateParam, parseErrorFields, readUrlMockState } from "./client";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+} from "../utils/observability";
 
 export class IntakeApiError extends Error {
   status: number;
@@ -26,11 +32,22 @@ function withMock(base: string, mockState?: string | null): string {
   return appendMockStateParam(base, active);
 }
 
-async function parseJson<T>(res: Response): Promise<T> {
+async function parseJson<T>(
+  res: Response,
+  meta: { url: string; elapsedMs: number; requestId: string; traceId: string },
+): Promise<T> {
   let parsed: unknown = null;
   try {
     parsed = await res.json();
   } catch (err) {
+    recordApiError({
+      url: meta.url,
+      status: res.status,
+      code: res.ok ? "invalid_json" : "http_error",
+      durationMs: meta.elapsedMs,
+      requestId: meta.requestId,
+      traceId: meta.traceId,
+    });
     if (!res.ok) {
       throw new IntakeApiError(`Request failed (HTTP ${res.status})`, res.status);
     }
@@ -42,6 +59,14 @@ async function parseJson<T>(res: Response): Promise<T> {
   }
   if (!res.ok) {
     const { code, serverMessage } = parseErrorFields(parsed);
+    recordApiError({
+      url: meta.url,
+      status: res.status,
+      code,
+      durationMs: meta.elapsedMs,
+      requestId: meta.requestId,
+      traceId: meta.traceId,
+    });
     throw new IntakeApiError(
       serverMessage || code || `Request failed (HTTP ${res.status})`,
       res.status,
@@ -53,24 +78,64 @@ async function parseJson<T>(res: Response): Promise<T> {
 
 /** Direct uncached GET (`cache: "no-store"`) — live profile hashes and wakeups never use client cache. */
 async function getNoStore<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, {
-    method: "GET",
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-    signal,
-  });
-  return parseJson<T>(res);
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({ Accept: "application/json" });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "GET",
+      cache: "no-store",
+      headers: corr.headers,
+      signal,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(res, corr);
+  return parseJson<T>(res, { url, elapsedMs, ...resolvedCorr });
 }
 
 async function postNoStore<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, {
-    method: "POST",
-    cache: "no-store",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
-  return parseJson<T>(res);
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({ Accept: "application/json", "Content-Type": "application/json" });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      cache: "no-store",
+      headers: corr.headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(res, corr);
+  return parseJson<T>(res, { url, elapsedMs, ...resolvedCorr });
 }
 
 export const fetchIntakeProjects = (opts?: { mockState?: string | null; signal?: AbortSignal }) =>

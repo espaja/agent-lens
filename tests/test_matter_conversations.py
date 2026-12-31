@@ -368,7 +368,12 @@ class ConversationTest(unittest.TestCase):
                     page.locator('[data-action="add-external-chat"]').click()
                     draft = page.locator(".mt-customize-form input[required]")
                     draft.fill("Saved locally")
-                    page.get_by_role("button", name="中文" if lang == "en" else "EN", exact=True).click()
+                    self.assertFalse(page.locator("[data-locale-btn]").count())
+                    page.get_by_role("button", name="Settings" if lang == "en" else "设置", exact=True).click()
+                    next_locale = "zh-CN" if lang == "en" else "en"
+                    page.locator(f'[data-locale-btn="{next_locale}"]').click()
+                    page.locator(f'html[lang="{next_locale}"]').wait_for()
+                    self.assertFalse(page.locator("[data-locale-btn]").count())
                     self.assertEqual(draft.input_value(), "Saved locally")
                     self.assertEqual(page.evaluate(layout), [], (width, lang))
                     if width == 390 and lang == "zh-CN":
@@ -703,17 +708,32 @@ class ConversationTest(unittest.TestCase):
                     errors = []
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     page.goto(f"{base}/sessions?session={live_sid}&lang={lang}")
-                    page.locator('[data-turn-index="1"] .chat-prose').first.wait_for()
+                    exchange = page.locator('.review-exchange[data-turn-index="1"]')
+                    # This isolated home has no model. Keep the original accessible
+                    # without presenting its first paragraph as a summary.
+                    exchange.locator(".review-exchange-head").wait_for()
                     body_text = page.locator(".mt-detail-canvas").inner_text()
-                    self.assertIn("Live conversation opened without prior archive sync.", body_text)
+                    self.assertNotIn("Live conversation opened without prior archive sync.", body_text)
+                    self.assertIn("本机摘要模型不可用" if lang == "zh-CN" else "On-device model unavailable", body_text)
                     self.assertNotIn("找不到这条对话", body_text)
                     self.assertNotIn("This conversation is unavailable", body_text)
                     self.assertEqual(page.evaluate(layout), [], (width, lang, "live"))
 
                     # Switch language and confirm live session stays rendered without losing state.
-                    page.get_by_role("button", name="中文" if lang == "en" else "EN", exact=True).click()
-                    page.locator('[data-turn-index="1"] .chat-prose').first.wait_for()
+                    self.assertFalse(page.locator("[data-locale-btn]").count())
+                    page.get_by_role("button", name="Settings" if lang == "en" else "设置", exact=True).click()
+                    next_locale = "zh-CN" if lang == "en" else "en"
+                    page.locator(f'[data-locale-btn="{next_locale}"]').click()
+                    page.locator(f'html[lang="{next_locale}"]').wait_for()
+                    self.assertFalse(page.locator("[data-locale-btn]").count())
+                    self.assertNotIn("Live conversation opened without prior archive sync.", exchange.inner_text())
+                    self.assertIn("查看本轮原文" if next_locale == "zh-CN" else "Read the full turn", exchange.inner_text())
                     self.assertEqual(page.evaluate(layout), [], (width, lang, "live-toggled"))
+                    exchange.locator(".review-exchange-head").click()
+                    original = page.locator('.review-source[data-turn-index="1"]')
+                    original.locator(".chat-prose").first.wait_for()
+                    self.assertIn("Live conversation opened without prior archive sync.", original.inner_text())
+                    self.assertEqual(page.evaluate(layout), [], (width, lang, "original"))
 
                     # Verify 0-turn live session renders clear empty-turns notice rather than "not found".
                     page.goto(f"{base}/sessions?session={empty_sid}&lang={lang}")

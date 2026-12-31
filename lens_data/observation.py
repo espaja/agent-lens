@@ -126,6 +126,7 @@ def normalize_observation(
     payload: Mapping[str, Any],
     *,
     received_ts: Optional[float] = None,
+    lifecycle_only: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Validate, scrub, and normalize an incoming ObservationV1 payload.
 
@@ -193,7 +194,11 @@ def normalize_observation(
     tool_name = _clean_short(payload.get("tool") or payload.get("toolName") or "", 80)
     summary = _clean_short(payload.get("summary") or "", MAX_SUMMARY_CHARS)
 
-    raw_cmd = str(payload.get("command") or "").strip()
+    # Historical tool completions used solely to correlate prompts need IDs,
+    # tool name and timestamps. Never materialize their command in that path.
+    # The whole payload (including command text) was checked for invalid Unicode.
+    omit_command = lifecycle_only and event_type in ("tool_end", "tool_failure")
+    raw_cmd = "" if omit_command else str(payload.get("command") or "").strip()
     scrubbed_cmd = scrub_sensitive_text(raw_cmd) if raw_cmd else ""
     cmd_truncated = bool(
         payload.get("commandTruncated") is True

@@ -687,7 +687,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
             </div>
           )}
 
-          <form className="intake-composer" onSubmit={handleSubmitForm}>
+          {activeProject && <form className="intake-composer" onSubmit={handleSubmitForm}>
             <div className="intake-field">
               <label className="intake-field-label" htmlFor="intake-url-input">
                 {t("intake.form.urlLabel", undefined, locale)}
@@ -769,7 +769,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 </button>
               </div>
             </div>
-          </form>
+          </form>}
 
           {wakeups.length > 0 && (
             <div className="intake-wakeup-box" data-slot="intake-wakeups">
@@ -821,7 +821,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
             </div>
           )}
 
-          <div className="intake-filter-bar">
+          {activeProject && <div className="intake-filter-bar">
             <div className="intake-tabs" role="tablist" aria-label={t("intake.tabs.aria", undefined, locale)}>
               {FILTER_TABS.map((tab) => (
                 <button
@@ -847,10 +847,10 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 aria-label={t("intake.search.placeholder", undefined, locale)}
               />
             </div>
-          </div>
+          </div>}
         </div>
 
-        <div className="intake-ledger-list" data-slot="intake-ledger-list">
+        <div className="intake-ledger-list" data-slot="intake-ledger-list" hidden={!activeProject}>
           {!loadingList && evaluations.length === 0 ? (
             <div className="intake-empty-list">
               <p className="intake-empty-title">{t("intake.list.empty", undefined, locale)}</p>
@@ -945,6 +945,16 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
           </article>
         ) : !selectedEvaluation ? (
           <div className="intake-empty-stage">
+            {!loadingProjects && !activeProject ? (
+              <>
+                <h2 className="intake-detail-title">{zh ? "先选定项目，再评估做法" : "Choose a project to start a review"}</h2>
+                <ol className="intake-steps">
+                  <li>{zh ? "登记目标项目。读取 .backread.yaml 或 AGENTS.md 中的项目说明。" : "Register a target project. Its profile comes from .backread.yaml or AGENTS.md."}</li>
+                  <li>{zh ? "添加来源链接或粘贴原文，再预览将要评估的内容。" : "Add a link or paste the source, then preview what will be evaluated."}</li>
+                  <li>{zh ? "对照项目约束，查看哪些做法值得采用、哪些需要调整。评估不会改动项目文件。" : "Review what fits and what needs adapting. Evaluation leaves project files unchanged."}</li>
+                </ol>
+              </>
+            ) : <>
             <h2 className="intake-detail-title">{t("intake.detail.emptyTitle", undefined, locale)}</h2>
             <p className="intake-prose">{t("intake.detail.emptyBody", undefined, locale)}</p>
             {activeProject?.profile ? <div className="intake-action-row">
@@ -958,7 +968,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 : "Registration reads the profile from .backread.yaml or AGENTS.md and leaves the target repo unchanged."}
             </p>}
             {activeProject?.profile && (
-              <details className="intake-profile-details" open>
+              <details className="intake-profile-details">
                 <summary>
                   {t(
                     "intake.profile.summary",
@@ -972,6 +982,7 @@ export function IntakeView({ mockState, onExitToMatters }: IntakeViewProps) {
                 <ProfileSummaryBlock profile={activeProject.profile} locale={locale} />
               </details>
             )}
+            </>}
           </div>
         ) : (
           <article className="intake-detail">

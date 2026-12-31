@@ -1,5 +1,6 @@
+import { useReadEffect } from "../api/useReadEffect";
 import "../i18n/registerAttention";
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { ArrowUpRight, ChevronRight, RefreshCw } from "lucide-react";
 import { fetchObserverHealth } from "../api/attentionClient";
 import { t, useLocale } from "../i18n/locale";
@@ -144,7 +145,7 @@ export function ObserverHealth({ attention, onSession }: Props) {
 
   // Keep checking independently if Activity fails. A visibility change or
   // an ignore/restore also invalidates any in-flight diagnostic immediately.
-  useEffect(() => {
+  useReadEffect(() => {
     let timer: number | undefined;
     let controller: AbortController | undefined;
     const reload = async () => {
@@ -190,7 +191,7 @@ export function ObserverHealth({ attention, onSession }: Props) {
         <h3 id={titleId}>{t("attention.health.title", undefined, locale)}</h3>
         <div className="br-health-actions">
           {attention && (
-            <a href={"/manage?section=hooks&lang=" + locale}>
+            <a href={"/manage?section=observers&lang=" + locale}>
               {t("attention.health.settings", undefined, locale)} <ArrowUpRight size={12} aria-hidden="true" />
             </a>
           )}

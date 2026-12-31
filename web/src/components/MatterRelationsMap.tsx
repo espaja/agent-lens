@@ -19,6 +19,8 @@ interface SvgEdgePath {
 
 export interface MatterRelationsMapProps {
   matters: MatterProfileItem[];
+  includeResolved: boolean;
+  setIncludeResolved: (value: boolean) => void;
   onSelectMatter: (code: string) => void;
 }
 
@@ -34,9 +36,8 @@ function statusPillLabel(m: MatterProfileItem, locale: Locale): string {
   return t("matters.status.inProgress", undefined, locale);
 }
 
-export function MatterRelationsMap({ matters, onSelectMatter }: MatterRelationsMapProps) {
+export function MatterRelationsMap({ matters, includeResolved, setIncludeResolved, onSelectMatter }: MatterRelationsMapProps) {
   const locale = useLocale();
-  const [includeResolved, setIncludeResolved] = useState(true);
   const [hoveredCode, setHoveredCode] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<string, HTMLButtonElement>>(new Map());

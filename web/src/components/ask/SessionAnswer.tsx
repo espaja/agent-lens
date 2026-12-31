@@ -9,6 +9,7 @@ import { RunOverview } from "../RunOverview";
 import { formatElapsed, RunCoverage, RunGaps } from "../RunEvidence";
 import { CallList } from "./CallList";
 import {
+  actionName,
   concise,
   headline,
   count,
@@ -159,8 +160,10 @@ function Workspace({
     !plan.sessionUsage &&
       !plan.countOnly &&
       (plan.showTrace ||
-        plan.narrative ||
-        (plan.turns.length < 2 && plan.focus !== "resources" && plan.focus !== "reply")),
+        (plan.focus === "overview"
+          ? plan.turns.length === 1
+          : plan.narrative ||
+            (plan.turns.length < 2 && plan.focus !== "resources" && plan.focus !== "reply"))),
   );
   const [picked, pick] = useState<number>();
   const [resource, inspect] = useState<RunUsageRow | null>(null);
@@ -361,6 +364,12 @@ function Workspace({
   const compare = selected.length === 2 && !unscoped;
   const detailMode = showDetails || picked != null;
   const overview = mode === "overview" && !plan.sessionUsage && !numbers.length && !plan.countOnly;
+  const recap = overview && plan.narrative && !plan.showTrace;
+  const updates = recap ? stages.filter((t) => t !== last) : stages;
+  const lastActions =
+    recap && last && !last.reported && !last.progress
+      ? [...new Set((last.toolUsage ?? []).map((row) => actionName(row.name, zh)))].slice(0, 3)
+      : [];
   const see = (r: RunUsageRow) => {
     inspect(r);
     toggleDetails(true);
@@ -370,6 +379,37 @@ function Workspace({
 
   return (
     <div className="ask-session-result">
+      {recap && last && (
+        <section className="ask-recap">
+          <h2>
+            {zh ? `第 ${last.turnIndex} 轮` : `Turn ${last.turnIndex}`} ·{" "}
+            {last.reported
+              ? zh
+                ? "答复摘录"
+                : "Reply excerpt"
+              : last.progress
+                ? zh
+                  ? "进度摘录"
+                  : "Progress excerpt"
+                : zh
+                  ? "运行记录"
+                  : "Run record"}
+          </h2>
+          {last.reported || last.progress ? (
+            <p>{concise(last.reported || last.progress || "", 240)}</p>
+          ) : (
+            <>
+              {!!lastActions.length && <p>{lastActions.join(" · ")}</p>}
+              <small>
+                {zh
+                  ? "运行记录里没有这轮的答复，请核对原文。"
+                  : "No reply for this turn in the run record. Check the source."}
+              </small>
+            </>
+          )}
+          {!detailMode && <TurnSource sid={data.id} turn={last} />}
+        </section>
+      )}
       {overview ? (
         <RunOverview
           data={data}
@@ -412,11 +452,19 @@ function Workspace({
         !compare &&
         !plan.original &&
         (!precise || plan.narrative) &&
-        stages.length > 0 && (
+        updates.length > 0 && (
           <details className="run-replies" open={mode === "reply" || undefined}>
-            <summary>{zh ? "阶段答复与进度" : "Replies and updates"}</summary>
+            <summary>
+              {recap
+                ? zh
+                  ? "之前的答复"
+                  : "Earlier replies"
+                : zh
+                  ? "阶段答复与进度"
+                  : "Replies and updates"}
+            </summary>
             <div className="ask-stages">
-              {stages.map((t) => (
+              {updates.map((t) => (
                 <button type="button" key={t.id} onClick={() => drill(t.turnIndex)}>
                   <span>
                     {zh ? `第 ${t.turnIndex} 轮` : `Turn ${t.turnIndex}`} ·{" "}
@@ -507,28 +555,49 @@ function Workspace({
         </div>
       )}
       {mode === "resources" && <ResourceEvidence rows={usage} inspect={see} />}
-      {!detailMode && (
-        <button type="button" className="ask-link ask-open-trace" onClick={() => toggleDetails(true)}>
-          {zh ? "展开时间轴和调用明细" : "Inspect timeline and calls"}
+      {!resource && !!actions.length && (
+        <div
+          className="ask-controls ask-facets"
+          role="group"
+          aria-label={zh ? "根据当前记录继续问" : "Follow-ups for these records"}
+        >
+          {actions.map(([label, q]) => (
+            <button type="button" key={q} onClick={() => follow(q)}>
+              {label}
+              <ArrowRight size={13} />
+            </button>
+          ))}
+        </div>
+      )}
+      {(!detailMode || overview) && (
+        <button
+          type="button"
+          className="ask-link ask-open-trace"
+          aria-expanded={detailMode}
+          onClick={() => {
+            if (detailMode) {
+              pick(undefined);
+              inspect(null);
+            }
+            toggleDetails(!detailMode);
+          }}
+        >
+          {detailMode
+            ? zh
+              ? "收起调用明细"
+              : "Hide call details"
+            : showTurns.length === 1
+              ? zh
+                ? "查看调用明细"
+                : "Inspect calls"
+              : zh
+                ? "展开时间轴和调用明细"
+                : "Inspect timeline and calls"}
           <ChevronDown size={15} />
         </button>
       )}
       {detailMode && (
         <>
-          {!resource && !!actions.length && (
-            <div
-              className="ask-controls ask-facets"
-              role="group"
-              aria-label={zh ? "根据当前记录继续问" : "Follow-ups for these records"}
-            >
-              {actions.map(([label, q]) => (
-                <button type="button" key={q} onClick={() => follow(q)}>
-                  {label}
-                  <ArrowRight size={13} />
-                </button>
-              ))}
-            </div>
-          )}
           {resource && (
             <button
               type="button"
@@ -685,7 +754,7 @@ export function SessionAnswer({ session, plan, choose, adjust, follow }: Props) 
       <div className="ask-between ask-scope">
         <span>
           {(data?.sourceApp || session.sourceApp || session.id.split(":")[0]).replace(/^codex$/i, "Codex")} ·{" "}
-          {concise((data?.title || session.title || session.id).replace(/^\[[^\]]{1,25}\]\s*/, ""), 60)}
+          {concise((session.title || data?.title || session.id).replace(/^\[[^\]]{1,25}\]\s*/, ""), 60)}
         </span>
         <div>
           <button className="ask-link" type="button" onClick={choose}>

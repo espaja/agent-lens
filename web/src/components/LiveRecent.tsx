@@ -1,4 +1,5 @@
-import { memo, useLayoutEffect, useRef, useState } from "react";
+import { useReadEffect } from "../api/useReadEffect";
+import { memo, useRef, useState } from "react";
 import { consumeBootOrNav, consumeBootOrNavSync, getNavToken, hasUrlMockStateParam } from "../api/bootFetch";
 import { useLocale } from "../i18n/locale";
 import { notifyRouteSettled } from "../routeRegistry";
@@ -28,7 +29,7 @@ export const LiveRecent = memo(function LiveRecent({
   const [reading, setReading] = useState(() => !bootData);
   const skipInitialRef = useRef(Boolean(bootData));
 
-  useLayoutEffect(() => {
+  useReadEffect(() => {
     if (skipInitialRef.current) {
       skipInitialRef.current = false;
       onBusy(false);
@@ -81,7 +82,7 @@ export const LiveRecent = memo(function LiveRecent({
       {error && (
         <p role="alert" className="rw-caution">
           {zh
-            ? "近期工作读取失败。可以重试或查看活动记录。"
+            ? "工作回顾读取失败。可以重试或查看运行动态。"
             : "Could not read recent work. Retry or see activity."}
         </p>
       )}

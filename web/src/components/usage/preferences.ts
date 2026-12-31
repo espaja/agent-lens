@@ -36,7 +36,9 @@ export function readUsagePreferences(): Preferences {
     ?? RANGE_OPTIONS.find((key) => key === saved.range) ?? "7d";
   const currency = CURRENCIES.find((key) => key === params.get("currency"))
     ?? CURRENCIES.find((key) => key === saved.currency);
-  return { ...saved, range, currency };
+  const tab = saved.tab && ["logs", "live", "calendar", "blocks", "pricing"].includes(saved.tab) ? saved.tab : "logs";
+  const metric = saved.metric && ["cost", "tokens", "requests"].includes(saved.metric) ? saved.metric : "cost";
+  return { ...saved, range, currency, tab, metric };
 }
 
 // Opening a menu bar link is temporary. Persist only explicit changes in this tab.

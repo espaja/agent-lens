@@ -31,7 +31,9 @@ If an observer misses an end signal, Backread can still clear the reminder from 
 
 In **Overview → Activity**, each waiting request has its own **View turn** button. Select the title to check the evidence. Activity keeps pending requests and important warnings visible even if they fall outside your filters. Expand **Needs verification** or **For review** for lower-priority records. If these are the only reminders, you see the first one immediately. **Other activity** (**Other** on narrow screens) contains routine updates.
 
-Matters with a blocker or a follow-up due appear before recent sessions. Other suggestions appear under **Pick up where you left off** below the sessions. Use **Filter** beside recent sessions to narrow them by agent or error history. Select a session to open its tool trace.
+Matters with a blocker or a follow-up due appear before recent sessions. Other suggestions appear under **Pick up where you left off** below the sessions. Use **Filter** beside recent sessions to narrow them by agent or error history. Select a session with errors to see the cause, exit code and any matching retry. **Recent calls** opens the call strip.
+
+A successful retry applies to that command alone. If the outcome is unclear, open **View turn** to check what the agent delivered. **Back to activity** restores the filters and selected error. If something is missing, **Copy follow-up** prepares a question to paste into the original session. It sends nothing and runs no commands.
 
 If the agent still needs you, open **History & health → Recently auto-cleared** (**Cleared** on narrow screens). The list covers the past 24 hours across workspaces, measured from the matching log entry. Expand a record to check the request time, clearance time and reason. Choose **Restore for review** there or on the original turn to return just this reminder to **Needs verification** without a badge.
 
@@ -70,9 +72,19 @@ Open **Overview → Activity → History & health → Observer health** or **Con
 
 ## First visit
 
-Open a session to see time, turns and calls. The span includes the gaps between turns. A dash means the evidence is unavailable. A ≥ marks a lower bound. Expand **Skills**, **Rules**, **MCP** or **Plugins** and pick a turn to check individual records when available. A single command can request a skill script more than once.
+Use the gear in the top bar for language and appearance. On Overview, select a recent session to open its review. To ask about a session, enter a question before choosing it. The actions below the question open recent work, activity and usage.
 
-**Run details** compares turns by start time, duration, calls and issues. Open **Diagnostics** for extra tools or **View conversation** for the text. On the timeline, **Find original turn** opens just the matching turn. Search hits and direct links to a turn still go to the text.
+The review summarizes each request and how the assistant responded. Select a period on the timeline to see only the replies recorded in it. Replies that continued after midnight stay with the original request. Select a summary for its **Transcript** or a call count for **Run details**. Switch back to **Review** to keep your place. **Continuous reading** opens the full conversation. Search results and citations go directly to their original turn.
+
+On a Mac with the [local model](architecture.md) installed, summaries appear as you scroll and are saved on your computer. The first turn can take a few seconds. A summary can miss details. Open the original to verify it, even while generation is pending or unavailable.
+
+When a session records context compactions, the total appears beside the session dates. Select the count to see the affected turns and times. Select a day for its own count. A missing count does not establish that the agent never compacted its context.
+
+Select the count on a turn or a specific time to compare each compaction. For Codex, the compaction request input, the first context estimate afterward and the next model input are three separate token readings. Search for a request by keyword or turn number to check its original wording across those events. You can copy the request and read matching local replies. An encrypted summary may contain decisions that have no visible copy. A text match alone cannot establish whether the agent followed a request.
+
+Session span includes gaps between turns. Recorded time may include pauses during a turn. Model requests are deduplicated usage records. One user request can trigger many of them. A dash means data is missing, and ≥ marks a lower bound. Estimated costs use local prices. A reply does not establish that a tool succeeded.
+
+Hover over a skill, focus it with the keyboard or tap it for a description. Backread can suggest an active matter with a matching project or title. Choose **Link** to associate the session. Opening or dismissing the suggestion leaves the matter unchanged.
 
 ### Ask about a session
 
@@ -86,7 +98,9 @@ English and Simplified Chinese questions select a limited set of local views. Th
 
 ### Browse the records
 
-Open **Recent work** at `/?view=recent`. Switch to **Overview → Activity** (`/?view=activity`) to inspect attention triage, select a recent session, and use the arrow buttons or drag the trace to check a call. Open Sessions and choose Sync to populate the searchable archive. Link a useful turn to a matter. In Matters, optionally enable a Goal Contract (or bind an existing repo `.md` read-only) to copy a structured prompt for your external agent and passively observe worktree, session, usage and verification side-effects. In Config, check the selected project before editing. Click `?` in the top bar for the in-app Guide (`/guide`).
+Open **Recent work** at `/?view=recent`. In **Activity** (`/?view=activity`), inspect requests that need attention or select a session to check a call. In **Usage**, pick cost, requests or tokens to change the chart and ranking together. Choose a model, workspace or agent to narrow the records. Select a request to see details in its row. Back to usage restores your filters and page, and selects the same request if it is still on that page.
+
+Use **Sync** in Sessions to update the searchable archive. In Matters, read the current findings, check the history or open a source under **Sessions**. **Back to matters** restores your place. An optional Goal Contract lets you prepare a handoff and observe worktree changes. In Config, check the project before editing and use the source selector to distinguish active skills from cached files. Open `?` in the top bar for the Guide (`/guide`).
 
 ## Find existing work and check the evidence
 
@@ -94,7 +108,7 @@ Open `?` and look up a feature or function such as `record_practice`. Inspect th
 
 In **Config → Checkup**, choose **Evaluate practice** to bring the regression proposal into Matters. Select a registered target or register its project profile. Review the input locally. Opening the draft never sends it to a model.
 
-In Sessions, Codex groups events by input, so a long task can have several follow-ups. Keep outer calls separate from inner actions. Commands belong to the turn that started them, with exits reported separately. Rule context, skill reads and script requests have separate counts. A recorded plugin ID takes precedence over today's catalog. The latter only establishes a link. Filter by an exit, wrapper or resource, then select a turn to verify its original text. Codex diagnostics stream up to 64 MiB per log after decompression. Missing receipts, transformed results and truncation can leave counts incomplete.
+In Sessions, Codex groups events by input, so a long task can have several follow-ups. Keep outer calls separate from inner actions. Commands belong to the turn that started them, with exits reported separately. Rule context, skill reads and script requests have separate counts. A recorded plugin ID takes precedence over today's catalog. The latter only establishes a link. Filter by an exit, wrapper or resource, then select a turn to verify its original text. Opening a Codex session for review reads up to 512 MiB of the decompressed log. Standard diagnostics read up to 64 MiB. Missing receipts, transformed results and truncation can leave counts incomplete.
 
 ## Start learning from a work question
 

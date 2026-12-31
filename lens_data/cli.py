@@ -26,6 +26,13 @@ _MATTER_LEDGER_COMMANDS = frozenset({
 })
 
 
+def _parse_cli_log_level(raw: str) -> str:
+    up = str(raw).strip().upper()
+    if up not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+        raise argparse.ArgumentTypeError(f"invalid log level: {raw!r} (choose from DEBUG, INFO, WARNING, ERROR)")
+    return up
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="backread",
@@ -51,6 +58,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     ps.add_argument("--port", type=int, default=None)
     ps.add_argument("--no-menubar", action="store_true", help="Skip the macOS menu bar for this launch")
     ps.add_argument("--mock-only", action="store_true", default=False)
+    ps.add_argument("--log-level", type=_parse_cli_log_level, default=None)
+    ps.add_argument("--no-log-file", action="store_true", default=False)
+    ps.add_argument("--telemetry", dest="telemetry", action="store_true", default=None)
+    ps.add_argument("--no-telemetry", dest="telemetry", action="store_false", default=None)
     ps.add_argument("--gemini-dir", "--antigravity-dir", dest="gemini_dir", default=None)
 
     pp = _add("profile")
@@ -111,6 +122,14 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> int:
             srv_argv.append("--no-menubar")
         if args.mock_only:
             srv_argv.append("--mock-only")
+        if getattr(args, "log_level", None) is not None:
+            srv_argv.extend(["--log-level", str(args.log_level)])
+        if getattr(args, "no_log_file", False):
+            srv_argv.append("--no-log-file")
+        if getattr(args, "telemetry", None) is True:
+            srv_argv.append("--telemetry")
+        elif getattr(args, "telemetry", None) is False:
+            srv_argv.append("--no-telemetry")
         return server_main(srv_argv)
 
     if command == "profile":

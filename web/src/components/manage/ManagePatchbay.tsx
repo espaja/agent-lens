@@ -1,5 +1,5 @@
 import { HookEditor } from "./HookEditor";
-import { ObserverSettings, type ObserverInitialData } from "./ObserverSettings";
+import { ObserverSettings } from "./ObserverSettings";
 import { ObserverHealth } from "../ObserverHealth";
 import { formatGroupedInt } from "../../utils/timeLabels";
 import {
@@ -33,7 +33,6 @@ import {
   Search,
   Sparkles,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -103,11 +102,10 @@ export interface ManagePatchbayProps {
   checkupActiveCount?: number;
   checkupOverdue?: boolean;
   checkupUnavailable?: boolean;
-  observerData?: ObserverInitialData;
 }
 
 type ScopeSocketState = "mounted" | "inherited" | "drifted" | "empty";
-type GlobalLibraryFilter = "all" | "mounted" | "unmounted";
+type SkillSource = "active" | "all" | "mounted" | "unmounted" | "bundled" | "system" | "cache";
 
 const fmtInt = (n?: number) =>
   typeof n === "number" && Number.isFinite(n)
@@ -219,7 +217,9 @@ function SocketDot({ state }: { state: ScopeSocketState }) {
   return <span className={`pb-socket is-${state}`} aria-hidden="true" />;
 }
 
+type RuleEdit = { base: string; text: string; revision?: string };
 interface InlineRuleEditorProps {
+  edits: MutableRefObject<Map<string, RuleEdit>>;
   rule: ManagedRule;
   copiedKey: string | null;
   panelKeyHandlerRef: MutableRefObject<ActivePanelKeyHandler | null>;
@@ -229,6 +229,7 @@ interface InlineRuleEditorProps {
 }
 
 function InlineRuleEditor({
+  edits,
   rule,
   copiedKey,
   panelKeyHandlerRef,
@@ -238,18 +239,26 @@ function InlineRuleEditor({
 }: InlineRuleEditorProps) {
   const locale = useLocale();
   const tx = (k: string, vars?: Record<string, string | number>) => t(k, vars, locale);
-  const [draft, setDraft] = useState(rule.content);
+  const [edit, showEdit] = useState(() => edits.current.get(rule.path));
+  const draft = edit?.text ?? rule.content;
+  const setDraft = (text: string) => {
+    if (text === rule.content) {
+      edits.current.delete(rule.path);
+      showEdit(undefined);
+    } else {
+      const next = { base: edit?.base ?? rule.content, revision: edit?.revision ?? rule.revision, text };
+      edits.current.set(rule.path, next);
+      showEdit(next);
+    }
+  };
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackState | null>(null);
 
-  useEffect(() => {
-    setDraft(rule.content);
-  }, [rule.id, rule.content]);
-
   const isDirty = draft !== rule.content;
+  const conflict = !!edit && isDirty && (edit.base !== rule.content || edit.revision !== rule.revision);
 
   const handleSave = useCallback(async () => {
-    if (rule.readOnlyOnDisk || !isDirty || saving) return;
+    if (rule.readOnlyOnDisk || !isDirty || saving || conflict) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -260,6 +269,10 @@ function InlineRuleEditor({
           text: sanitizeServerMessage(res.error, t("manage.rule.saveFailed")),
         });
       } else {
+        if (edits.current.get(rule.path) === edit) {
+          edits.current.delete(rule.path);
+          showEdit(undefined);
+        }
         setFeedback({
           kind: "success",
           text: t("manage.rule.saved", { lines: res.lines }),
@@ -278,7 +291,7 @@ function InlineRuleEditor({
     } finally {
       setSaving(false);
     }
-  }, [locale, rule.readOnlyOnDisk, rule.path, rule.revision, isDirty, saving, draft, onReloadInventory, onMutated]);
+  }, [locale, edit, edits, conflict, rule.readOnlyOnDisk, rule.path, rule.revision, isDirty, saving, draft, onReloadInventory, onMutated]);
 
   useEffect(() => {
     const h: ActivePanelKeyHandler = {
@@ -346,7 +359,7 @@ function InlineRuleEditor({
             <button
               type="button"
               className="wb-btn-primary"
-              disabled={!isDirty || saving}
+              disabled={!isDirty || saving || conflict}
               title={tx("manage.rule.saveShortcut")}
               onClick={() => void handleSave()}
             >
@@ -377,6 +390,10 @@ function InlineRuleEditor({
         />
       )}
 
+      {conflict && <p role="alert" className="manage-feedback-banner">
+        {locale === "zh-CN" ? "磁盘文件已更新。已保留草稿，请复制需要的内容后重置，再核对新版本。" :
+          "The file changed on disk. Copy edits you want to keep, then reset to review the new version."}
+      </p>}
       {rule.readOnlyOnDisk ? (
         <pre className="manage-doc-pre">{rule.content}</pre>
       ) : (
@@ -650,7 +667,7 @@ function InlineSkillDetail({
         <div className="wb-expand-actions">
           <span className="wb-mono-stat">
             {formatSkillSourceSemantics(skill)} · {skill.lines}L ·{" "}
-            {tx("manage.wb.tokSplit", { pre: fmtInt(preTok), body: fmtInt(bodyTok) })}
+            {locale === "zh-CN" ? "预加载 " : "Preload "}{fmtInt(preTok)} · {locale === "zh-CN" ? "正文 " : "Body "}{fmtInt(bodyTok)} tokens
           </span>
           <button
             type="button"
@@ -1091,7 +1108,6 @@ export function ManagePatchbay({
   checkupActiveCount = 0,
   checkupOverdue = false,
   checkupUnavailable = false,
-  observerData,
 }: ManagePatchbayProps) {
   const locale = useLocale();
   const tx = (k: string, vars?: Record<string, string | number>) => t(k, vars, locale);
@@ -1100,9 +1116,8 @@ export function ManagePatchbay({
   const [scopeQuery, setScopeQuery] = useState("");
   const [mountSkillOpen, setMountSkillOpen] = useState(false);
   const [mountSkillQuery, setMountSkillQuery] = useState("");
-  const [skillFilter, setSkillFilter] = useState<"active" | "all">("active");
-  const [globalLibFilter, setGlobalLibFilter] = useState<GlobalLibraryFilter>("all");
-  const [bundledOpen, setBundledOpen] = useState(false);
+  const [skillSource, setSkillSource] = useState<SkillSource>("active");
+  const edits = useRef(new Map<string, RuleEdit>());
   const [checkingAll, setCheckingAll] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [bannerErr, setBannerErr] = useState<string | null>(null);
@@ -1122,9 +1137,6 @@ export function ManagePatchbay({
     };
   }, []);
 
-  useEffect(() => {
-    setBundledOpen(false);
-  }, [activeScopeId]);
 
   useEffect(() => {
     if (!scopeOpen) return;
@@ -1227,9 +1239,13 @@ export function ManagePatchbay({
 
   const q = search.trim().toLowerCase();
   const zh = locale === "zh-CN";
-  const [section, setSection] = useState<"all" | "rules" | "skills" | "hooks" | "plugins">(
-    () => new URLSearchParams(window.location.search).get("section") === "hooks" ? "hooks" : "all",
-  );
+  type Section = "rules" | "skills" | "hooks" | "plugins" | "context" | "observers";
+  const [category, selectCategory] = useState<Section>(() => {
+    const initial = new URLSearchParams(window.location.search).get("section");
+    return initial === "hooks" || initial === "observers" || initial === "skills" || initial === "plugins" || initial === "context" ? initial : "rules";
+  });
+  const [searchSection, filterSection] = useState<Section | "all">("all");
+  const section = q ? searchSection : category;
   const [everyProject, setEveryProject] = useState(false);
   const crossProject = everyProject && (section === "rules" || section === "hooks");
   const showRules = section === "all" || section === "rules";
@@ -1326,16 +1342,48 @@ export function ManagePatchbay({
     };
   }, [userSkills, wsById]);
 
-  const effectiveProjectSkillMode: "active" | "all" =
-    q || activeUserSkillsInProject.length === 0 ? "all" : skillFilter;
+  const sourceOptions: [SkillSource, string, number][] = isGlobalMode
+    ? [
+        ["all", zh ? "全部自管技能" : "All managed skills", libraryStats.total],
+        ["mounted", zh ? "已挂载" : "Mounted", libraryStats.mountedTotal],
+        ["unmounted", zh ? "未挂载" : "Unmounted", libraryStats.unmountedCount],
+      ]
+    : [
+        ["active", zh ? "项目生效" : "Active for this project", activeUserSkillsInProject.length],
+        ["all", zh ? "全部自管技能" : "All managed skills", userSkills.length],
+      ];
+  const cachedSkills = inventory.codexCatalog || [];
+  const systemCount = cachedSkills.filter(entry => entry.kind === "system").length;
+  sourceOptions.push(
+    ["bundled", zh ? "插件附带" : "Bundled with plugins", hostBundledSkills.length],
+    ["system", zh ? "Codex 内置" : "Built into Codex", systemCount],
+    ["cache", zh ? "插件缓存" : "Plugin cache", cachedSkills.length - systemCount],
+  );
+  const sources = sourceOptions.filter(([, , count]) => count > 0);
+  const origin = sources.find(([id]) => id === skillSource)?.[0] ?? sources[0]?.[0] ?? "all";
+  const managed = q || !["bundled", "system", "cache"].includes(origin);
+  const bundled = q || origin === "bundled";
+
+  // Links into configuration retain the matching source even when it is outside the default group.
+  useEffect(() => {
+    if (!expandedKey) return;
+    const kind = expandedKey.split(":")[0];
+    const next = kind === "rule" ? "rules" : kind === "skill" ? "skills" : kind === "hook" ? "hooks" : "plugins";
+    selectCategory(next);
+    if (next !== "skills") return;
+    const selected = allSkills.find(sk => expandedKey === "skill:" + sk.id);
+    if (!selected) return;
+    if (isHostBundledSkill(selected)) setSkillSource("bundled");
+    else if (q || !managed || (origin === "active" && !activeUserSkillsInProject.includes(selected))) setSkillSource("all");
+  }, [expandedKey]);
 
   const displayedUserSkills = useMemo(() => {
     if (isGlobalMode) {
       const byLib = userSkills.filter((sk) => {
         if (q) return true;
         const sum = resolveSkillMountSummary(sk, wsById);
-        if (globalLibFilter === "mounted") return sum.isMountedAnywhere;
-        if (globalLibFilter === "unmounted") return !sum.isMountedAnywhere;
+        if (origin === "mounted") return sum.isMountedAnywhere;
+        if (origin === "unmounted") return !sum.isMountedAnywhere;
         return true;
       });
       const filtered = !q
@@ -1357,7 +1405,7 @@ export function ManagePatchbay({
     }
 
     const base =
-      effectiveProjectSkillMode === "active" ? activeUserSkillsInProject : userSkills;
+      !q && origin === "active" ? activeUserSkillsInProject : userSkills;
     const filtered = !q
       ? base
       : base.filter((s) =>
@@ -1382,9 +1430,8 @@ export function ManagePatchbay({
     isGlobalMode,
     userSkills,
     wsById,
-    globalLibFilter,
+    origin,
     q,
-    effectiveProjectSkillMode,
     activeUserSkillsInProject,
     effectiveScopeId,
   ]);
@@ -1661,27 +1708,31 @@ export function ManagePatchbay({
   const toggleExpand = (key: string) =>
     onExpandedKeyChange(expandedKey === key ? null : key);
 
-  const catalog = (inventory.codexCatalog || []).filter(entry =>
-    !q || [entry.name, entry.path, entry.plugin, entry.description].some(v => v.toLowerCase().includes(q))
+  const catalog = cachedSkills.filter(entry => q
+    ? [entry.name, entry.path, entry.plugin, entry.description].some(v => v.toLowerCase().includes(q))
+    : origin === (entry.kind === "system" ? "system" : "cache")
   );
-  const systemCount = catalog.filter(entry => entry.kind === "system").length;
-  const skillCount = displayedUserSkills.length + matchingHostBundledSkills.length + catalog.length;
+  const skillCount = q
+    ? displayedUserSkills.length + matchingHostBundledSkills.length + catalog.length
+    : allSkills.length + cachedSkills.length;
   const pluginCount = mcpServers.length + plugins.length;
   const mcpPluginHookCount = (showPlugins ? pluginCount : 0) + (showHooks ? scopeHooks.length : 0);
   const filteredTotal = (showRules ? scopeRules.length : 0) + (showSkills ? skillCount : 0) + mcpPluginHookCount;
   const categories = [
-    ["all", zh ? "全部" : "All", null],
+    ["all", zh ? "全部结果" : "All results", scopeRules.length + skillCount + scopeHooks.length + pluginCount],
     ["rules", zh ? "规则" : "Rules", scopeRules.length],
     ["skills", zh ? "技能" : "Skills", skillCount],
     ["hooks", "Hooks", scopeHooks.length],
     ["plugins", zh ? "插件与 MCP" : "Plugins & MCP", pluginCount],
+    ["context", zh ? "上下文估算" : "Context", null],
+    ["observers", zh ? "观察器" : "Observers", null],
   ] as const;
 
   const renderProjectSkillUsage = (
     usage: EntityUsageStats | undefined,
     st: ScopeSocketState,
   ) => {
-    if (!inventory.usageTelemetry) return <span className="wb-usage-muted">—</span>;
+    if (!inventory.usageTelemetry) return null;
     if (scopeSessions <= 0) {
       return <span className="wb-usage-muted">{tx("manage.wb.noSessionsYet")}</span>;
     }
@@ -1698,7 +1749,7 @@ export function ManagePatchbay({
             <span className="wb-freq-fill" style={{ width: `${pct}%` }} />
           </span>
           <span className="wb-usage-text">
-            {tx("manage.wb.hitRate", { hits, total: scopeSessions, pct })}
+            {fmtInt(hits)}/{fmtInt(scopeSessions)} {zh ? "个会话有记录" : "sessions matched"}
           </span>
         </span>
       );
@@ -1713,7 +1764,7 @@ export function ManagePatchbay({
     if (st === "inherited") {
       return (
         <span className="wb-usage-muted">
-          {tx("manage.wb.inheritedQuietZero", { total: scopeSessions })}
+          {zh ? "暂无关联记录" : "No matching records"}
         </span>
       );
     }
@@ -1721,9 +1772,9 @@ export function ManagePatchbay({
   };
 
   const renderRecords = (usage: EntityUsageStats | undefined, skill: boolean) => {
-    if (!inventory.usageTelemetry || !usage) return <span className="wb-usage-muted">—</span>;
+    if (!inventory.usageTelemetry || !usage) return null;
     const { calls, sessions } = resolveUsageForScope(usage, effectiveScopeId);
-    if (!calls && !sessions) return <span className="wb-usage-muted">—</span>;
+    if (!calls && !sessions) return null;
     const action = skill ? zh ? "条关联" : "matches" : zh ? "次调用" : "calls";
     return <span className="wb-usage-text">
       {fmtInt(calls)} {action} · {fmtInt(sessions)} {zh ? "会话" : "sessions"}
@@ -1732,8 +1783,6 @@ export function ManagePatchbay({
 
   const globalRulesCount = (inventory.rules || []).filter((r) => r.scope === "global").length;
   const globalHooksCount = (inventory.hooks || []).filter((h) => h.scope === "global").length;
-  const showBundledList = Boolean(q) || bundledOpen;
-
   return (
     <section
       className="wb-stage"
@@ -1768,11 +1817,11 @@ export function ManagePatchbay({
               {activeWorkspace && isCurrentBoundWorkspace(activeWorkspace) && (
                 <span className="wb-repo-badge">{tx("manage.wb.currentRepoBadge")}</span>
               )}
-              <span className="wb-scope-btn-sub">
-                {activeWorkspace
-                  ? activeWorkspace.relPath
-                  : tx("manage.wb.globalLibrarySub")}
-              </span>
+              {(!activeWorkspace || activeWorkspace.relPath !== activeWorkspace.label) && (
+                <span className="wb-scope-btn-sub">
+                  {activeWorkspace ? activeWorkspace.relPath : tx("manage.wb.globalLibrarySub")}
+                </span>
+              )}
               <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
             </button>
 
@@ -1901,7 +1950,7 @@ export function ManagePatchbay({
                 type="text"
                 className="pb-search-input"
                 value={search}
-                onChange={(e) => onSearchChange(e.target.value)}
+                onChange={e => { filterSection("all"); onSearchChange(e.target.value); }}
                 onKeyDown={(e) => {
                   if (e.key === "Escape" && search) {
                     e.preventDefault();
@@ -1958,28 +2007,37 @@ export function ManagePatchbay({
               <span>{tx("manage.patchbay.bundleBtn")}</span>
             </button>
 
-            <button type="button" className="pb-action-btn is-primary" onClick={onOpenInstall}>
+            <button type="button" className="pb-action-btn" onClick={onOpenInstall}>
               <Plus size={13} aria-hidden="true" />
               <span>{tx("manage.patchbay.installBtn")}</span>
             </button>
           </div>
         </header>
 
-        <div className="br-config-tabs">
-          {categories.map(([id, label, count]) => <button key={id} aria-pressed={section === id}
-            data-config-section={id} onClick={() => {setSection(id); setEveryProject(false);}}>
-            {label}{count !== null && <span>{count}</span>}
-          </button>)}
+        <div className="br-config-nav">
+          <div className="br-config-tabs" role="group" aria-label={zh ? "配置类别" : "Configuration category"}>
+            {categories.filter(([id]) => q ? id !== "context" && id !== "observers" : id !== "all")
+              .map(([id, label, count]) => (
+                <button type="button" key={id} aria-pressed={section === id} data-config-section={id}
+                  onClick={() => {
+                    if (section === id) return;
+                    if (q) filterSection(id);
+                    if (id !== "all") selectCategory(id);
+                    onExpandedKeyChange(null);
+                    setEveryProject(false);
+                  }}>
+                  {label}{count !== null && <span>{count}</span>}
+                </button>
+              ))}
+          </div>
+          {(section === "rules" || section === "hooks") && (
+            <label className="br-every">
+              <input type="checkbox" checked={everyProject} onChange={e => setEveryProject(e.target.checked)} />
+              {zh ? "包括其他项目" : "Include other projects"}
+            </label>
+          )}
         </div>
-        {(section === "rules" || section === "hooks") && <label className="br-every">
-          <input type="checkbox" checked={everyProject} onChange={e => setEveryProject(e.target.checked)} />
-          {zh ? "包括其他项目" : "Include other projects"}
-        </label>}
-        <details className="br-usage">
-          <summary>{zh ? "上下文估算与使用记录" : "Context estimates and usage"}</summary>
-          {inventory.usageTelemetry && <p>{zh
-            ? "展开 Skill 或 MCP 可按项目查看使用记录。Skill 关联包含读取或提及。没有记录时，无法据此判断是否使用过。"
-            : "Open a skill or MCP server to see workspace records. Skill matches include reads or mentions. Missing records leave usage unknown."}</p>}
+        {section === "context" && <section className="br-usage" aria-label={zh ? "上下文估算" : "Context estimates"}>
         {!inventory.usageTelemetry ? <p>{zh ? "暂无使用统计" : "No usage data yet"}</p> : isGlobalMode ? (
           <div className="wb-telemetry-strip" data-slot="scope-telemetry-strip">
             <div className="wb-telemetry-metrics is-global-grid">
@@ -2152,7 +2210,7 @@ export function ManagePatchbay({
           </div>
         )}
 
-        </details>
+        </section>}
 
         {bannerErr && (
           <div className="manage-feedback-banner" role="alert">
@@ -2168,14 +2226,14 @@ export function ManagePatchbay({
           </div>
         )}
 
-        {section === "hooks" && (
+        {section === "observers" && (
           <>
             {!readUrlMockState() && <ObserverHealth />}
-            <ObserverSettings onMutated={onMutated} externalData={observerData} />
+            <ObserverSettings onMutated={onMutated} />
           </>
         )}
 
-        {q && filteredTotal === 0 ? (
+        {section === "context" || section === "observers" ? null : q && filteredTotal === 0 ? (
           <div className="pb-empty-state" role="status">
             <strong className="pb-empty-title">{tx("manage.patchbay.emptySearchTitle")}</strong>
             <p className="pb-empty-desc">
@@ -2194,7 +2252,7 @@ export function ManagePatchbay({
           <div className="wb-sections">
             {showRules && (scopeRules.length > 0 || !q) && (
               <section className="wb-section" data-slot="wb-rules-section">
-                <div className="wb-section-head">
+                {section === "all" && <div className="wb-section-head">
                   <span className="pb-group-kicker">
                     <FileText size={11} aria-hidden="true" />{" "}
                     {tx(
@@ -2204,8 +2262,8 @@ export function ManagePatchbay({
                       { count: scopeRules.length },
                     )}
                   </span>
-                </div>
-
+                </div>}
+                {!scopeRules.length && <p className="wb-empty-note">{zh ? "此范围没有配置规则" : "No rules in this scope"}</p>}
                 <div className="wb-list">
                   {scopeRules.map((r) => {
                     const rowKey = `rule:${r.id}`;
@@ -2231,7 +2289,7 @@ export function ManagePatchbay({
                               <SocketDot state={isInherited ? "inherited" : "mounted"} />
                               <span className="wb-row-title">{extractRuleFileName(r)}</span>
                               <span className="wb-tag">
-                                {tx(
+                                {r.scope !== "global" && r.workspaceId !== effectiveScopeId ? r.workspaceLabel : tx(
                                   isInherited
                                     ? "manage.wb.tagInherited"
                                     : r.scope === "global"
@@ -2242,39 +2300,23 @@ export function ManagePatchbay({
                               {identical.length > 0 && <span className="wb-tag" title={identical.map(rule => rule.displayPath).join("\n")}>
                                 {zh ? `${identical.length + 1} 份内容相同` : `${identical.length + 1} identical`}
                               </span>}
+                              {r.readOnlyOnDisk && <span className="wb-tag">{zh ? "只读" : "Read only"}</span>}
+                              {edits.current.has(r.path) && !isOpen && <span className="wb-tag is-attention">{zh ? "有草稿" : "Draft"}</span>}
                               <span className="wb-row-subpath">{r.displayPath}</span>
                             </span>
                             <span className="wb-row-metrics">
                               <span className="wb-tok-col">
-                                {tx("manage.wb.tokSingle", { tokens: fmtInt(r.tokens) })} · {r.lines}L
+                                {fmtInt(r.tokens)} tokens · {r.lines}{zh ? " 行" : " lines"}
                               </span>
                             </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className="wb-row-action"
-                            onClick={() => toggleExpand(rowKey)}
-                          >
-                            <span>
-                              {tx(
-                                isOpen
-                                  ? "manage.wb.actionCollapse"
-                                  : r.readOnlyOnDisk
-                                    ? "manage.wb.actionInspect"
-                                    : "manage.common.edit",
-                              )}
+                          <span className="wb-open-cue" aria-hidden="true">
+                              {!r.readOnlyOnDisk && !isOpen && tx("manage.common.edit")}{isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
                             </span>
-                            {isOpen ? (
-                              <ChevronUp size={12} aria-hidden="true" />
-                            ) : (
-                              <ChevronDown size={12} aria-hidden="true" />
-                            )}
                           </button>
                         </div>
 
                         {isOpen && (
-                          <InlineRuleEditor
+                          <InlineRuleEditor key={r.path} edits={edits}
                             rule={r}
                             copiedKey={copiedKey}
                             panelKeyHandlerRef={panelKeyHandlerRef}
@@ -2290,20 +2332,28 @@ export function ManagePatchbay({
               </section>
             )}
 
-            {showSkills && <section className="wb-section" data-slot="wb-skills-section">
-              <div className="wb-section-head">
-                <span className="pb-group-kicker">
-                  <Sparkles size={11} aria-hidden="true" />{" "}
-                  {tx(
-                    isGlobalMode
-                      ? "manage.wb.sectionSkillLibrary"
-                      : "manage.wb.sectionProjectSkills",
-                    { count: displayedUserSkills.length },
+            {showSkills && (!q || skillCount > 0) && <section className="wb-section" data-slot="wb-skills-section">
+              {(!q || displayedUserSkills.length > 0) && (
+                <div className="wb-section-head">
+                  {q ? (
+                    <span className="pb-group-kicker">
+                      <Sparkles size={13} aria-hidden="true" />
+                      {tx(isGlobalMode ? "manage.wb.sectionSkillLibrary" : "manage.wb.sectionProjectSkills", {
+                        count: displayedUserSkills.length,
+                      })}
+                    </span>
+                  ) : sources.length > 0 && (
+                    <select className="wb-origin" aria-label={zh ? "技能来源" : "Skill source"}
+                      value={origin} onChange={e => {
+                        setSkillSource(e.target.value as SkillSource);
+                        onExpandedKeyChange(null);
+                      }}>
+                      {sources.map(([id, label, count]) =>
+                        <option key={id} value={id}>{label} · {count}</option>)}
+                    </select>
                   )}
-                </span>
-
-                <div className="wb-section-controls">
-                  {!isGlobalMode && (
+                  <div className="wb-section-controls">
+                    {!isGlobalMode && managed && !q && (
                     <div className="wb-mount-picker" ref={mountSkillRef}>
                       <button
                         type="button"
@@ -2380,60 +2430,11 @@ export function ManagePatchbay({
                     </div>
                   )}
 
-                  {!q && isGlobalMode && userSkills.length > 0 && (
-                    <div className="wb-filter-seg" role="group">
-                      <button
-                        type="button"
-                        className={`wb-filter-pill${globalLibFilter === "all" ? " is-active" : ""}`}
-                        onClick={() => setGlobalLibFilter("all")}
-                      >
-                        {tx("manage.wb.libFilterAll", { count: libraryStats.total })}
-                      </button>
-                      <button
-                        type="button"
-                        className={`wb-filter-pill${globalLibFilter === "mounted" ? " is-active" : ""}`}
-                        onClick={() => setGlobalLibFilter("mounted")}
-                      >
-                        {tx("manage.wb.libFilterMounted", {
-                          count: libraryStats.mountedTotal,
-                        })}
-                      </button>
-                      <button
-                        type="button"
-                        className={`wb-filter-pill${globalLibFilter === "unmounted" ? " is-active" : ""}`}
-                        onClick={() => setGlobalLibFilter("unmounted")}
-                      >
-                        {tx("manage.wb.libFilterUnmounted", {
-                          count: libraryStats.unmountedCount,
-                        })}
-                      </button>
-                    </div>
-                  )}
-
-                  {!q && !isGlobalMode && activeUserSkillsInProject.length > 0 && (
-                    <div className="wb-filter-seg" role="group">
-                      <button
-                        type="button"
-                        className={`wb-filter-pill${effectiveProjectSkillMode === "active" ? " is-active" : ""}`}
-                        onClick={() => setSkillFilter("active")}
-                      >
-                        {tx("manage.wb.filterActive", {
-                          count: activeUserSkillsInProject.length,
-                        })}
-                      </button>
-                      <button
-                        type="button"
-                        className={`wb-filter-pill${effectiveProjectSkillMode === "all" ? " is-active" : ""}`}
-                        onClick={() => setSkillFilter("all")}
-                      >
-                        {tx("manage.wb.filterAll", { count: userSkills.length })}
-                      </button>
-                    </div>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              {displayedUserSkills.length === 0 ? (
+              {!managed ? null : displayedUserSkills.length === 0 ? (
                 q && skillCount > 0 ? null : <p className="wb-empty-note">
                   {tx(
                     isGlobalMode
@@ -2447,8 +2448,6 @@ export function ManagePatchbay({
                     const rowKey = `skill:${sk.id}`;
                     const isOpen = expandedKey === rowKey;
                     const st = resolveSkillScopeState(sk, effectiveScopeId);
-                    const preTok = sk.preloadTokens ?? Math.min(48, sk.tokens ?? 24);
-                    const bodyTok = sk.bodyTokens ?? sk.tokens ?? 0;
                     const hasUpdate = updateMap[sk.slug]?.status === "update_available";
 
                     if (isGlobalMode) {
@@ -2514,39 +2513,18 @@ export function ManagePatchbay({
                                     {tx("manage.patchbay.legendDrifted")}
                                   </span>
                                 )}
+                              {sk.description && !isOpen && <span className="wb-row-description" title={sk.description}>{sk.description}</span>}
                               </span>
 
                               <span className="wb-row-metrics">
-                                <span className="wb-tok-col">
-                                  {tx("manage.wb.tokSplit", {
-                                    pre: fmtInt(preTok),
-                                    body: fmtInt(bodyTok),
-                                  })}
-                                </span>
                                 <span className="wb-usage-col">
                                   {renderRecords(sk.usage, true)}
                                 </span>
                               </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="wb-row-action"
-                              onClick={() => toggleExpand(rowKey)}
-                            >
-                              <span>
-                                {tx(
-                                  isOpen
-                                    ? "manage.wb.actionCollapse"
-                                    : "manage.wb.actionManageMounts",
-                                )}
-                              </span>
-                              {isOpen ? (
-                                <ChevronUp size={12} aria-hidden="true" />
-                              ) : (
-                                <ChevronDown size={12} aria-hidden="true" />
-                              )}
-                            </button>
+                            <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
+                          </button>
                           </div>
 
                           {isOpen && (
@@ -2575,8 +2553,6 @@ export function ManagePatchbay({
                       );
                     }
 
-                    const canOneClickToggle =
-                      sk.storeManaged && (st === "mounted" || st === "empty");
 
                     return (
                       <div
@@ -2619,80 +2595,19 @@ export function ManagePatchbay({
                                   {tx("manage.patchbay.legendDrifted")}
                                 </span>
                               )}
-                            </span>
+                            {sk.description && !isOpen && <span className="wb-row-description" title={sk.description}>{sk.description}</span>}
+                              </span>
 
                             <span className="wb-row-metrics">
-                              <span className="wb-tok-col">
-                                {tx("manage.wb.tokSplit", {
-                                  pre: fmtInt(preTok),
-                                  body: fmtInt(bodyTok),
-                                })}
-                              </span>
                               <span className="wb-usage-col">
                                 {renderProjectSkillUsage(sk.usage, st)}
                               </span>
                             </span>
+                          <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
                           </button>
 
-                          {st === "drifted" ? (
-                            <button
-                              type="button"
-                              className="wb-row-action is-attention"
-                              disabled={busyKey !== null}
-                              onClick={() => {
-                                if ((sk.localModifiedCopyCount ?? 0) > 0) {
-                                  onExpandedKeyChange(rowKey);
-                                } else {
-                                  void handleSyncCopies(sk);
-                                }
-                              }}
-                            >
-                              <RefreshCw size={11} aria-hidden="true" />
-                              <span>{tx("manage.wb.actionSync")}</span>
-                            </button>
-                          ) : canOneClickToggle ? (
-                            <button
-                              type="button"
-                              data-socket-state={st}
-                              data-socket-scope={effectiveScopeId}
-                              className={`wb-row-action${st === "empty" ? " is-mount" : ""}`}
-                              disabled={busyKey !== null}
-                              onClick={() => {
-                                void handleToggleWorkspaceMount(
-                                  sk,
-                                  effectiveScopeId,
-                                  st === "empty",
-                                );
-                              }}
-                            >
-                              <span>
-                                {tx(
-                                  st === "empty"
-                                    ? "manage.wb.actionMount"
-                                    : "manage.wb.actionUnmount",
-                                )}
-                              </span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="wb-row-action"
-                              onClick={() => toggleExpand(rowKey)}
-                            >
-                              <span>
-                                {tx(
-                                  isOpen
-                                    ? "manage.wb.actionCollapse"
-                                    : "manage.wb.actionInspect",
-                                )}
-                              </span>
-                              {isOpen ? (
-                                <ChevronUp size={12} aria-hidden="true" />
-                              ) : (
-                                <ChevronDown size={12} aria-hidden="true" />
-                              )}
-                            </button>
-                          )}
                         </div>
 
                         {isOpen && (
@@ -2723,45 +2638,19 @@ export function ManagePatchbay({
                 </div>
               )}
 
-              {matchingHostBundledSkills.length > 0 && (
+              {bundled && matchingHostBundledSkills.length > 0 && (
                 <div className="wb-bundled-group" data-slot="wb-bundled-skills">
-                  <button
-                    type="button"
-                    className="wb-bundled-toggle"
-                    aria-expanded={showBundledList}
-                    onClick={() => setBundledOpen((p) => !p)}
-                  >
-                    <span className="wb-bundled-toggle-main">
-                      {showBundledList ? (
-                        <ChevronDown size={13} className="icon-shrink" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight size={13} className="icon-shrink" aria-hidden="true" />
-                      )}
-                      <span>
-                        {isGlobalMode
-                          ? tx("manage.wb.bundledGlobalSummary", {
-                              total: matchingHostBundledSkills.length,
-                            })
-                          : tx("manage.wb.bundledProjectSummary", {
-                              total: matchingHostBundledSkills.length,
-                              used: bundledAwakenedInProject,
-                            })}
-                      </span>
-                    </span>
-                    <span className="wb-bundled-toggle-meta">
-                      {tx("manage.wb.bundledRightMeta", {
-                        tokens: fmtInt(bundledPreTokTotal),
-                      })}
-                    </span>
-                  </button>
-
-                  {showBundledList && (
+                  <div className="wb-section-head">
+                    <h3 className="pb-group-kicker">
+                      {isGlobalMode ? tx("manage.wb.bundledGlobalSummary", { total: matchingHostBundledSkills.length })
+                        : tx("manage.wb.bundledProjectSummary", {total: matchingHostBundledSkills.length, used: bundledAwakenedInProject})}
+                    </h3>
+                    {!q && <small>{zh ? "预加载 " : "Preload · "}{fmtInt(bundledPreTokTotal)} tokens</small>}
+                  </div>
                     <div className="wb-list is-bundled-list">
                       {matchingHostBundledSkills.map((sk) => {
                         const rowKey = `skill:${sk.id}`;
                         const isOpen = expandedKey === rowKey;
-                        const preTok = sk.preloadTokens ?? Math.min(48, sk.tokens ?? 24);
-                        const bodyTok = sk.bodyTokens ?? sk.tokens ?? 0;
                         return (
                           <div
                             key={sk.id}
@@ -2785,38 +2674,17 @@ export function ManagePatchbay({
                                       {tx("manage.patchbay.tagPlugin")}
                                     </span>
                                   )}
-                                </span>
+                                {sk.description && !isOpen && <span className="wb-row-description" title={sk.description}>{sk.description}</span>}
+                              </span>
                                 <span className="wb-row-metrics">
-                                  <span className="wb-tok-col">
-                                    {tx("manage.wb.tokSplit", {
-                                      pre: fmtInt(preTok),
-                                      body: fmtInt(bodyTok),
-                                    })}
-                                  </span>
                                   <span className="wb-usage-col">
                                     {renderRecords(sk.usage, true)}
                                   </span>
                                 </span>
-                              </button>
-
-                              <button
-                                type="button"
-                                className="wb-row-action"
-                                onClick={() => toggleExpand(rowKey)}
-                              >
-                                <span>
-                                  {tx(
-                                    isOpen
-                                      ? "manage.wb.actionCollapse"
-                                      : "manage.wb.actionInspect",
-                                  )}
-                                </span>
-                                {isOpen ? (
-                                  <ChevronUp size={12} aria-hidden="true" />
-                                ) : (
-                                  <ChevronDown size={12} aria-hidden="true" />
-                                )}
-                              </button>
+                              <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
+                          </button>
                             </div>
 
                             {isOpen && (
@@ -2845,35 +2713,38 @@ export function ManagePatchbay({
                         );
                       })}
                     </div>
-                  )}
                 </div>
               )}
-              {catalog.length > 0 && <details className="br-catalog" open={q ? true : undefined}>
-                <summary>
-                  {zh ? `Codex 内置 ${systemCount} · 插件缓存 ${catalog.length - systemCount}`
-                      : `Codex built-ins ${systemCount} · Plugin cache ${catalog.length - systemCount}`}
-                </summary>
-                <p>{zh ? "仅显示本机文件。缓存不代表已启用，修改请到所属插件。"
-                       : "Read-only files. Cached skills may be inactive. Manage them in the owning plugin."}</p>
-                {catalog.map(entry => <details key={entry.path}>
-                  <summary>{entry.name} <span>{entry.plugin ? entry.plugin + " · " + entry.version : "Codex"}</span></summary>
-                  <p>{entry.description}</p>
-                  <code>{entry.path}</code>
-                  <button className="wb-btn-ghost" onClick={() => onCopy(entry.path, entry.path)}>
+              {catalog.length > 0 && <section className="br-catalog">
+                {q && <h3 className="pb-group-kicker">
+                  {zh ? "Codex 内置与插件缓存" : "Codex built-ins and plugin cache"} · {catalog.length}
+                </h3>}
+                <p>{!q && origin === "system"
+                  ? (zh ? "Codex 内置技能只读" : "Built-in Codex skills are read-only")
+                  : (zh ? "这些文件只读。缓存中的技能不一定已启用。" : "Read-only files. Cached skills may be inactive.")}</p>
+                {catalog.map(entry => <article key={entry.path}>
+                  <div>
+                    <strong>{entry.name}</strong>
+                    <span>{entry.plugin ? entry.plugin + " · " + entry.version : "Codex"}</span>
+                    <p>{entry.description}</p>
+                    <code title={entry.path}>{entry.path}</code>
+                  </div>
+                  <button type="button" className="wb-btn-ghost" onClick={() => onCopy(entry.path, entry.path)}>
+                    {copiedKey === entry.path ? <Check size={14} /> : <Copy size={14} />}
                     {tx(copiedKey === entry.path ? "manage.common.copied" : "manage.common.copyPath")}
                   </button>
-                </details>)}
-              </details>}
+                </article>)}
+              </section>}
             </section>}
 
             {(showHooks || showPlugins) && (mcpPluginHookCount > 0 || !q) && (
               <section className="wb-section" data-slot="wb-mcp-hooks-section">
-                <div className="wb-section-head">
+                {section === "all" && <div className="wb-section-head">
                   <span className="pb-group-kicker">
-                    <Plug size={11} aria-hidden="true" />{" "}
-                    {section === "hooks" ? "Hooks" : section === "plugins" ? (zh ? "插件与 MCP" : "Plugins & MCP") : tx("manage.wb.sectionMcpHooks", { count: mcpPluginHookCount })}
+                    <Plug size={13} aria-hidden="true" />
+                    {tx("manage.wb.sectionMcpHooks", { count: mcpPluginHookCount })}
                   </span>
-                </div>
+                </div>}
 
                 {mcpPluginHookCount === 0 ? (
                   <p className="wb-empty-note">{section === "hooks" ? (zh ? "此范围未找到 Hook" : "No hooks in this scope") : tx("manage.wb.emptyScopeMcp")}</p>
@@ -2902,7 +2773,7 @@ export function ManagePatchbay({
                                 <SocketDot state={isGlobalMode ? "mounted" : "inherited"} />
                                 <span className="wb-row-title">{name}</span>
                                 <span className="wb-tag">{tx("manage.patchbay.tagMcp")}</span>
-                                {m.pluginName && (
+                                {m.pluginName && m.pluginName !== name && (
                                   <span className="wb-tag">{m.pluginName}</span>
                                 )}
                               </span>
@@ -2916,26 +2787,10 @@ export function ManagePatchbay({
                                   {renderRecords(m.usage, false)}
                                 </span>
                               </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="wb-row-action"
-                              onClick={() => toggleExpand(rowKey)}
-                            >
-                              <span>
-                                {tx(
-                                  isOpen
-                                    ? "manage.wb.actionCollapse"
-                                    : "manage.wb.actionInspect",
-                                )}
-                              </span>
-                              {isOpen ? (
-                                <ChevronUp size={12} aria-hidden="true" />
-                              ) : (
-                                <ChevronDown size={12} aria-hidden="true" />
-                              )}
-                            </button>
+                            <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
+                          </button>
                           </div>
 
                           {isOpen && (
@@ -3019,26 +2874,10 @@ export function ManagePatchbay({
                                   {localizeBackendText(p.subtitle, locale)}
                                 </span>
                               </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="wb-row-action"
-                              onClick={() => toggleExpand(rowKey)}
-                            >
-                              <span>
-                                {tx(
-                                  isOpen
-                                    ? "manage.wb.actionCollapse"
-                                    : "manage.wb.actionInspect",
-                                )}
-                              </span>
-                              {isOpen ? (
-                                <ChevronUp size={12} aria-hidden="true" />
-                              ) : (
-                                <ChevronDown size={12} aria-hidden="true" />
-                              )}
-                            </button>
+                            <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
+                          </button>
                           </div>
 
                           {isOpen && (
@@ -3104,26 +2943,14 @@ export function ManagePatchbay({
                                 <SocketDot state={isInherited ? "inherited" : "mounted"} />
                                 <span className="wb-row-title">{hk.name}</span>
                                 <span className="wb-tag">
-                                  {hk.agent} · {hk.eventName}
+                                  {hk.agent}{hk.name !== hk.eventName && " · " + hk.eventName}
                                 </span>
                                 <span className="wb-row-subpath">{hk.displayPath}</span>
                               </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className="wb-row-action"
-                              onClick={() => toggleExpand(rowKey)}
-                            >
-                              <Wrench size={11} aria-hidden="true" />
-                              <span>
-                                {tx(
-                                  isOpen
-                                    ? "manage.wb.actionCollapse"
-                                    : "manage.wb.actionInspect",
-                                )}
-                              </span>
-                            </button>
+                            <span className="wb-open-cue" aria-hidden="true">
+                              {isOpen ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+                            </span>
+                          </button>
                           </div>
 
                           {isOpen && (
@@ -3184,7 +3011,6 @@ export function ManagePatchbay({
                     })}
                   </div>
                 )}
-                {section === "all" && <ObserverSettings onMutated={onMutated} externalData={observerData} />}
               </section>
             )}
           </div>

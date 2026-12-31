@@ -11,8 +11,7 @@ import {
   type FocusEvent,
   type PointerEvent,
 } from "react";
-import { Download, RefreshCw, ShieldAlert, X } from "lucide-react";
-import { fetchBridgeCapabilities, fetchObserverStatus } from "../api/attentionClient";
+import { ChevronLeft, Download, RefreshCw, ShieldAlert } from "lucide-react";
 import {
   consumeBootOrNavSync,
   consumeNavHandoff,
@@ -34,7 +33,6 @@ import {
 import { fetchCheckup, fetchCheckupSummary } from "../api/checkupClient";
 import { t, useLocale } from "../i18n/locale";
 import { clearRouteChunkError, loadRouteChunk, notifyRouteSettled, useRouteChunkState } from "../routeRegistry";
-import type { BridgeCapabilitiesResponse, ObserverStatusResponse } from "../types/attention";
 import type { CheckupSummary, CheckupViewResponse } from "../types/checkup";
 import type {
   ManageIntent,
@@ -48,7 +46,6 @@ import type { HealthTabId } from "./manage/ManageModals";
 import { ManagePatchbay } from "./manage/ManagePatchbay";
 import type { ActivePanelKeyHandler, InventoryReloadOptions } from "./manage/types";
 import { useClipboardCopy } from "./manage/useClipboardCopy";
-import { useDialogSurface } from "./ui/useDialogSurface";
 
 export interface ManageViewProps {
   active: boolean;
@@ -122,17 +119,6 @@ export const ManageView = memo(function ManageView({
     const delta = consumeNavHandoffSync<ManageUsageTelemetryDelta>("/api/manage/usage-telemetry", tok);
     return delta && !base.usageTelemetry ? mergeManageUsageTelemetry(base, delta) : base;
   });
-  const [bootObserver] = useState<{
-    obs: ObserverStatusResponse | null;
-    br: BridgeCapabilitiesResponse | null;
-  }>(() => {
-    if (hasUrlMockStateParam()) return { obs: null, br: null };
-    const tok = mountNavTokenRef.current;
-    return {
-      obs: consumeNavHandoffSync<ObserverStatusResponse>("/api/observer/status", tok),
-      br: consumeNavHandoffSync<BridgeCapabilitiesResponse>("/api/bridge/capabilities", tok),
-    };
-  });
   const [badge, setBadge] = useState<CheckupSummary | null>(() =>
     !hasUrlMockStateParam()
       ? consumeNavHandoffSync<CheckupSummary>("/api/checkup?view=summary", mountNavTokenRef.current)
@@ -148,11 +134,6 @@ export const ManageView = memo(function ManageView({
   const [inventory, setInventory] = useState<ManageInventoryResponse | null>(initInv);
   const [loading, setLoading] = useState(() => !initInv);
   const [error, setError] = useState<string | null>(null);
-  const [observerStatus, setObserverStatus] = useState<ObserverStatusResponse | null>(bootObserver.obs);
-  const [bridgeCaps, setBridgeCaps] = useState<BridgeCapabilitiesResponse | null>(bootObserver.br);
-  const [observerError, setObserverError] = useState<string | null>(null);
-  const [observerLoaded, setObserverLoaded] = useState(() => Boolean(bootObserver.obs && bootObserver.br));
-
   const [activeScopeId, setActiveScopeId] = useState<string>(() =>
     resolveDefaultScopeId(initInv),
   );
@@ -193,57 +174,14 @@ export const ManageView = memo(function ManageView({
   const { copiedKey, handleCopyText } = useClipboardCopy();
   const prevTickRef = useRef(refreshTick);
   const panelKeyHandlerRef = useRef<ActivePanelKeyHandler | null>(null);
+  const taskKeyHandlerRef = useRef<ActivePanelKeyHandler | null>(null);
+  const taskBack = useRef<HTMLButtonElement>(null);
+  const taskOrigin = useRef<HTMLElement | null>(null);
   const mountedRef = useRef(true);
   const inventoryReqSeqRef = useRef(0);
-  const observerReqSeqRef = useRef(0);
   const initialBootInvRef = useRef<ManageInventoryResponse | null>(bootInv);
-  const initialBootObsRef = useRef<{
-    obs: ObserverStatusResponse | null;
-    br: BridgeCapabilitiesResponse | null;
-  } | null>(bootObserver);
-  const skipInitialObserverRef = useRef<boolean>(Boolean(bootObserver.obs && bootObserver.br));
   const started = useRef(false);
   const checkupSeq = useRef(0);
-
-  const loadObserver = useCallback(async (useInitialHandoff?: boolean) => {
-    if (!mountedRef.current) return;
-    const isInitial = useInitialHandoff === true;
-    const seq = ++observerReqSeqRef.current;
-    const effectiveMock = readUrlMockState();
-    const staged = isInitial ? initialBootObsRef.current : null;
-    initialBootObsRef.current = null;
-    const allowHandoff = isInitial && !hasUrlMockStateParam();
-    const tok = mountNavTokenRef.current;
-    // Terminal discovery is independent. A slow or failed bridge is not an
-    // observer outage and must not prevent access to the hook settings.
-    const bridge = staged?.br
-      ? Promise.resolve(staged.br)
-      : allowHandoff
-        ? consumeNavHandoff<BridgeCapabilitiesResponse>("/api/bridge/capabilities", undefined, tok).then(
-            (d) => d ?? fetchBridgeCapabilities(effectiveMock),
-          )
-        : fetchBridgeCapabilities(effectiveMock);
-    void bridge.catch(() => null).then((br) => {
-      if (seq === observerReqSeqRef.current && mountedRef.current) setBridgeCaps(br);
-    });
-    try {
-      const initial = staged?.obs ?? (allowHandoff
-        ? await consumeNavHandoff<ObserverStatusResponse>("/api/observer/status", undefined, tok)
-        : null);
-      const obs = initial ?? await fetchObserverStatus(effectiveMock);
-      if (seq === observerReqSeqRef.current && mountedRef.current) {
-        setObserverStatus(obs);
-        setObserverError(null);
-        setObserverLoaded(true);
-      }
-    } catch (err: unknown) {
-      if (seq === observerReqSeqRef.current && mountedRef.current) {
-        setObserverStatus(null);
-        setObserverError(err instanceof Error && err.message ? err.message : "load_failed");
-        setObserverLoaded(true);
-      }
-    }
-  }, []);
 
   const loadInventory = useCallback(async (opts?: InventoryReloadOptions, useInitialHandoff?: boolean) => {
     if (!mountedRef.current) return;
@@ -376,7 +314,6 @@ export const ManageView = memo(function ManageView({
     if (!started.current) {
       started.current = true;
       void loadInventory(undefined, true);
-      if (!skipInitialObserverRef.current) void loadObserver(true);
       if (!initialBadge.current) {
         const handed = hasUrlMockStateParam() ? Promise.resolve(null) :
           consumeNavHandoff<CheckupSummary>("/api/checkup?view=summary", undefined, mountNavTokenRef.current);
@@ -388,7 +325,7 @@ export const ManageView = memo(function ManageView({
       }
     }
     return () => { mountedRef.current = false; };
-  }, [loadInventory, loadObserver, updateBadge]);
+  }, [loadInventory, updateBadge]);
 
   useLayoutEffect(() => {
     if (modalMode !== "health" || healthTab !== "checkup") return;
@@ -404,9 +341,8 @@ export const ManageView = memo(function ManageView({
     if (refreshTick !== prevTickRef.current) {
       prevTickRef.current = refreshTick;
       void loadInventory({ preserveRightMode: true });
-      void loadObserver();
     }
-  }, [refreshTick, loadInventory, loadObserver]);
+  }, [refreshTick, loadInventory]);
 
   useEffect(() => {
     if (!intent || !inventory) return;
@@ -499,10 +435,11 @@ export const ManageView = memo(function ManageView({
   useEffect(() => {
     if (!active || escapeSuppressed) return;
     const onKey = (e: KeyboardEvent) => {
+      const handler = modalMode === "none" ? panelKeyHandlerRef.current : taskKeyHandlerRef.current;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        if (panelKeyHandlerRef.current?.onSave?.()) e.preventDefault();
+        if (handler?.onSave?.()) e.preventDefault();
       } else if (e.key === "Escape" && !e.defaultPrevented) {
-        if (panelKeyHandlerRef.current?.onEscape?.()) {
+        if (handler?.onEscape?.()) {
           e.preventDefault();
           return;
         }
@@ -524,12 +461,17 @@ export const ManageView = memo(function ManageView({
     setBundleExportNote(null);
   }, []);
 
-  const dialog = useDialogSurface<HTMLDivElement>({
-    open: modalMode !== "none",
-    onClose: handleCloseModal,
-    escapeDisabled: !active || escapeSuppressed,
-    onBeforeEscape: () => Boolean(panelKeyHandlerRef.current?.onEscape?.()),
-  });
+  // Keep the original list, its scroll position and unsaved edits mounted while inspecting a task.
+  useLayoutEffect(() => {
+    if (modalMode !== "none") {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest(".manage-rail")) taskOrigin.current = active;
+      taskBack.current?.focus({ preventScroll: true });
+    } else {
+      if (!jumpFromSession.current) taskOrigin.current?.focus({ preventScroll: true });
+      taskOrigin.current = null;
+    }
+  }, [modalMode]);
 
   const handleUpdateCheckEntry = useCallback(
     (entry: SkillUpdateCheck) => setUpdateMap((p) => ({ ...p, [entry.slug]: entry })),
@@ -567,8 +509,10 @@ export const ManageView = memo(function ManageView({
   const openSkillInline = useCallback((idOrSlug: string) => {
     setModalMode("none");
     setSearch("");
-    setExpandedKey(`skill:${idOrSlug}`);
-  }, []);
+    jumpFromSession.current = true;
+    const skill = inventory?.skills.find(sk => sk.id === idOrSlug || sk.slug === idOrSlug);
+    setExpandedKey(`skill:${skill?.id ?? idOrSlug}`);
+  }, [inventory]);
 
   const prefetchTarget = useCallback(
     (target: EventTarget | null) => {
@@ -592,7 +536,7 @@ export const ManageView = memo(function ManageView({
   if (loading && !inventory) {
     return (
       <div data-slot="manage-view" className="manage-shell">
-        <div className="manage-rail">
+        <div className="manage-rail" hidden={modalMode !== "none"}>
           <div className="state-panel">
             <p className="text-muted">{tx("common.status.loading")}</p>
           </div>
@@ -604,7 +548,7 @@ export const ManageView = memo(function ManageView({
   if (error && !inventory) {
     return (
       <div data-slot="manage-view" className="manage-shell">
-        <div className="manage-rail">
+        <div className="manage-rail" hidden={modalMode !== "none"}>
           <div className="state-panel">
             <ShieldAlert size={18} aria-hidden="true" />
             <h1 className="text-heading">{tx("manage.rail.unableToLoadTitle")}</h1>
@@ -641,7 +585,7 @@ export const ManageView = memo(function ManageView({
       onPointerOver={(e: PointerEvent<HTMLDivElement>) => prefetchTarget(e.target)}
       onFocus={(e: FocusEvent<HTMLDivElement>) => prefetchTarget(e.target)}
     >
-      <div className="manage-rail">
+      <div className="manage-rail" hidden={modalMode !== "none"}>
         <ManagePatchbay
           inventory={inventory}
           activeScopeId={activeScopeId}
@@ -681,34 +625,17 @@ export const ManageView = memo(function ManageView({
           checkupActiveCount={badge?.summary?.totalActiveCount ?? 0}
           checkupOverdue={Boolean(badge?.overdue)}
           checkupUnavailable={badgeUnavailable}
-          observerData={{
-            status: observerStatus,
-            bridge: bridgeCaps,
-            error: observerError,
-            loaded: observerLoaded,
-            onReload: () => loadObserver(),
-          }}
         />
       </div>
 
       {modalMode !== "none" && (
-        <div
-          className="wb-modal-backdrop"
-          {...dialog.backdropProps}
-          role="presentation"
-        >
-          <div
-            ref={dialog.surfaceRef}
-            tabIndex={-1}
-            className="wb-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={modalTitle}
-            data-slot="config-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <section className="wb-task" aria-label={modalTitle} data-slot="config-task">
             <div className="manage-inspector-top">
-              <span className="manage-inspector-kicker">{modalTitle}</span>
+              <button ref={taskBack} type="button" className="wb-btn-ghost" onClick={handleCloseModal}>
+                <ChevronLeft size={15} aria-hidden="true" />
+                {tx("common.nav.manage")}
+              </button>
+              <h1 className="manage-inspector-kicker">{modalTitle}</h1>
               <div className="wb-expand-actions">
                 {modalMode === "bundle" && (
                   <button
@@ -721,14 +648,6 @@ export const ManageView = memo(function ManageView({
                     <span>{tx("manage.rail.exportBundle")}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  aria-label={tx("common.action.close")}
-                  className="bh-keycap-quiet bh-icon-keycap"
-                  onClick={handleCloseModal}
-                >
-                  <X size={13} aria-hidden="true" />
-                </button>
               </div>
             </div>
 
@@ -751,7 +670,7 @@ export const ManageView = memo(function ManageView({
                   findings={findings}
                   selectedFinding={selectedFinding}
                   backupDisplayPath={backupDisplayPath}
-                  panelKeyHandlerRef={panelKeyHandlerRef}
+                  panelKeyHandlerRef={taskKeyHandlerRef}
                   onCopy={handleCopyText}
                   onClose={handleCloseModal}
                   onSelectHealthTab={setHealthTab}
@@ -783,8 +702,7 @@ export const ManageView = memo(function ManageView({
                 </div>
               )}
             </div>
-          </div>
-        </div>
+        </section>
       )}
     </div>
   );

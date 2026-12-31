@@ -198,7 +198,7 @@ def _compile_adaptive_block(
             checks.append({
                 "id": f"{item['code']}:src:{idx}",
                 "label": {"en": str(disp.get("en") or src.get("label") or ""), "zh-CN": str(disp.get("zh-CN") or src.get("label") or "")},
-                "sub": {"en": str(src.get("updatedDate") or src.get("kind") or ""), "zh-CN": str(src.get("updatedDate") or src.get("note") or "")},
+                "sub": {"en": str(src.get("updatedDate") or src.get("note") or ""), "zh-CN": str(src.get("updatedDate") or src.get("note") or "")},
                 "status": st_raw,
                 "rawRef": None,
                 "path": src.get("path") if src.get("previewable") else None,
@@ -579,21 +579,28 @@ def get_matter_detail_api_payload(
     *,
     home_dir: Optional[os.PathLike[str] | str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
-    store, _policy, db_path = _open_store_and_policy(home_dir)
-    if not os.path.isfile(db_path):
-        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": "Ledger is empty."}
+    store, _policy, db_path = _open_store_and_policy(home_dir, keep_open=True)
     try:
-        profs = store.query_profile(code_or_id)
+        if not os.path.isfile(db_path):
+            return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": "Ledger is empty."}
+        with store.read_snapshot():
+            profs = store.query_profile(code_or_id)
+            if not profs:
+                return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code_or_id}"}
+            prof = profs[0]
+            traces = store.list_traces(matter_id=prof.id, limit=None)
+            copies = store.read_copy(prof.id)
+            raw_links = store.list_links_for_matter(prof.id)
+            peer_ids = [mid for link in raw_links for mid in (link.from_matter_id, link.to_matter_id)]
+            stubs = store.get_matter_stubs_by_ids(peer_ids) if raw_links else {}
     except LedgerError as exc:
         st = HTTPStatus.NOT_FOUND if exc.code == "ERR_MATTER_NOT_FOUND" else HTTPStatus.BAD_REQUEST
         return int(st), {"ok": False, "error": exc.code, "message": exc.message}
-    if not profs:
-        return int(HTTPStatus.NOT_FOUND), {"ok": False, "error": "ERR_MATTER_NOT_FOUND", "message": f"Matter not found: {code_or_id}"}
+    finally:
+        # Filesystem and Git lookups must not hold a ledger read transaction.
+        store.close()
 
-    prof = profs[0]
     now_ts = int(time.time())
-    traces = store.list_traces(matter_id=prof.id, limit=None)
-    copies = store.read_copy(prof.id)
     folded_id = prof.folded_trace_id
     unfolded_count = sum(1 for t in traces if not folded_id or t.id > folded_id)
     camel_traces = [_trace_to_camel(t, copies) for t in traces]
@@ -612,15 +619,7 @@ def get_matter_detail_api_payload(
         repos_json=prof.repos_json,
     )
     linked_sessions = hydrate_linked_sessions(traces, prof.resume_point, home_dir=home_dir)
-    raw_links = store.list_links_for_matter(prof.id)
-    detail_links: List[Dict[str, Any]] = []
-    if raw_links:
-        peer_ids = [prof.id]
-        for lnk in raw_links:
-            peer_ids.append(lnk.from_matter_id)
-            peer_ids.append(lnk.to_matter_id)
-        stubs = store.get_matter_stubs_by_ids(peer_ids)
-        detail_links = _build_links_index(raw_links, stubs).get(prof.id, [])
+    detail_links = _build_links_index(raw_links, stubs).get(prof.id, [])
 
     return int(HTTPStatus.OK), {
         "ok": True,

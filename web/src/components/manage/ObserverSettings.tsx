@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useReadEffect } from "../../api/useReadEffect";
+import { useCallback, useRef, useState } from "react";
 import { Radio, RefreshCw, Terminal } from "lucide-react";
 import {
   consumeLiveInbox,
@@ -18,18 +19,9 @@ import type {
 
 const observerOrder = { codex: 0, claude: 1, pi: 2 };
 
-export interface ObserverInitialData {
-  status: ObserverStatusResponse | null;
-  bridge: BridgeCapabilitiesResponse | null;
-  error: string | null;
-  loaded: boolean;
-  onReload: () => Promise<void>;
-}
-
 export interface ObserverSettingsProps {
   mockState?: string | null;
   onMutated?: () => void;
-  externalData?: ObserverInitialData;
 }
 
 type ObserverNoticeState =
@@ -43,28 +35,19 @@ type ObserverErrorState =
   | { kind: "key"; key: "loadFailed" | "previewFailed" | "installFailed" | "uninstallFailed" | "drainFailed" }
   | null;
 
-export function ObserverSettings({ mockState, onMutated, externalData }: ObserverSettingsProps) {
+export function ObserverSettings({ mockState, onMutated }: ObserverSettingsProps) {
   const locale = useLocale();
   const effectiveMock = mockState === undefined ? readUrlMockState() : mockState;
-  const [localStatus, setLocalStatus] = useState<ObserverStatusResponse | null>(null);
-  const [localBridge, setLocalBridge] = useState<BridgeCapabilitiesResponse | null>(null);
+  const [status, setLocalStatus] = useState<ObserverStatusResponse | null>(null);
+  const [bridge, setLocalBridge] = useState<BridgeCapabilitiesResponse | null>(null);
   const [busyAgent, setBusyAgent] = useState<string | null>(null);
   const [preview, setPreview] = useState<ObserverInstallResponse | null>(null);
   const [confirmUninstall, setConfirmUninstall] = useState<ObserverAgentStatus | null>(null);
   const [notice, setNotice] = useState<ObserverNoticeState>(null);
-  const [localError, setLocalError] = useState<ObserverErrorState>(null);
+  const [error, setLocalError] = useState<ObserverErrorState>(null);
   const readSeq = useRef(0);
 
-  const status = externalData ? externalData.status : localStatus;
-  const bridge = externalData ? externalData.bridge : localBridge;
-  const error: ObserverErrorState = localError ?? (externalData?.error ? { kind: "raw", message: externalData.error } : null);
-
   const load = useCallback(async () => {
-    if (externalData) {
-      setLocalError(null);
-      await externalData.onReload();
-      return;
-    }
     const seq = ++readSeq.current;
     void fetchBridgeCapabilities(effectiveMock).catch(() => null).then((br) => {
       if (seq === readSeq.current) setLocalBridge(br);
@@ -79,13 +62,16 @@ export function ObserverSettings({ mockState, onMutated, externalData }: Observe
       setLocalStatus(null);
       setLocalError(err instanceof Error && err.message ? { kind: "raw", message: err.message } : { kind: "key", key: "loadFailed" });
     }
-  }, [effectiveMock, externalData]);
+  }, [effectiveMock]);
 
-  useEffect(() => {
-    if (externalData) return;
+  // Keep observer and terminal discovery local to this category. Re-entering
+  // it always rechecks both sources, and either one can fail independently.
+  useReadEffect(() => {
     void load();
-    return () => { readSeq.current += 1; };
-  }, [load, externalData]);
+    return () => {
+      readSeq.current += 1;
+    };
+  }, [load]);
 
   const handlePreviewInstall = async (ag: ObserverAgentStatus) => {
     if (effectiveMock) return;

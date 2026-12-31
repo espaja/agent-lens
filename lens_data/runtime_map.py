@@ -18,6 +18,18 @@ _GROUPS = {
 _CATEGORY = {name: group for group, names in _GROUPS.items() for name in names}
 
 
+API_GROUPS = ("overview", "sessions", "matters", "config", "service")
+
+
+def classify_api_group(path: str) -> tuple[str, str]:
+    """Return canonical (group, area) for an API path without retaining dynamic segments."""
+    raw = str(path or "")
+    parts = raw.split("/", 3)
+    area = parts[2] if len(parts) > 2 else ""
+    group = _CATEGORY.get(area, "service")
+    return group, area if area in _CATEGORY else "other"
+
+
 class RuntimeMap:
     """Access under LensHTTPServer's activity lock. One instance per listener."""
 
@@ -30,10 +42,9 @@ class RuntimeMap:
     def begin(self, path):
         # Emit only fixed names. Parameters and unknown path segments can
         # contain session identifiers or user input and must stay out.
-        area = path.split("/", 3)[2]
-        group = _CATEGORY.get(area, "service")
+        group, area = classify_api_group(path)
         self.active[group] += 1
-        return group, area if area in _CATEGORY else "other", time.monotonic()
+        return group, area, time.monotonic()
 
     def end(self, ticket, status):
         group, area, start = ticket

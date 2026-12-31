@@ -32,7 +32,7 @@ export function PostmortemPreviewModal({
   const [error, setError] = useState("");
   const reqSeqRef = useRef(0);
   const { copiedKey, handleCopyText } = useClipboardCopy();
-  const { surfaceRef, backdropProps } = useDialogSurface<HTMLElement>({
+  const { surfaceRef } = useDialogSurface<HTMLElement>({
     open,
     onClose,
   });
@@ -76,14 +76,13 @@ export function PostmortemPreviewModal({
   );
 
   const modalNode = (
-    <div className="tp-sheet-backdrop bh-drawer-backdrop br-pm-backdrop" {...backdropProps}>
-      <aside
+      <section
         ref={surfaceRef}
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="br-pm-title"
-        className="tp-sheet br-pm-sheet"
+        className="tp-reader br-pm-sheet"
         data-slot="postmortem-preview-modal"
       >
         <div className="tp-sheet-head">
@@ -170,8 +169,7 @@ export function PostmortemPreviewModal({
             </>
           )}
         </div>
-      </aside>
-    </div>
+      </section>
   );
 
   return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;

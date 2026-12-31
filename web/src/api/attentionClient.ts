@@ -11,6 +11,12 @@ import type {
   PostmortemDraftResponse,
 } from "../types/attention";
 import { appendMockStateParam, createJsonHttpClient, parseErrorFields, readUrlMockState } from "./client";
+import {
+  buildCorrelationHeaders,
+  extractResponseCorrelation,
+  isAbortLikeError,
+  recordApiError,
+} from "../utils/observability";
 
 export class AttentionApiError extends Error {
   status: number;
@@ -39,16 +45,44 @@ function withMock(base: string, mockState?: string | null): string {
 
 /** Direct uncached fetch for transient/sensitive payloads so nothing enters application caches. */
 async function fetchUncachedJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, {
-    method: "GET",
-    cache: "no-store",
-    headers: { Accept: "application/json" },
-    signal,
-  });
+  const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+  const corr = buildCorrelationHeaders({ Accept: "application/json" });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "GET",
+      cache: "no-store",
+      headers: corr.headers,
+      signal,
+    });
+  } catch (err) {
+    if (!isAbortLikeError(err)) {
+      const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+      recordApiError({
+        url,
+        status: 0,
+        code: "network_error",
+        durationMs: elapsedMs,
+        requestId: corr.requestId,
+        traceId: corr.traceId,
+      });
+    }
+    throw err;
+  }
+  const elapsedMs = typeof performance !== "undefined" ? performance.now() - startedAt : 0;
+  const resolvedCorr = extractResponseCorrelation(res, corr);
   let parsed: unknown = null;
   try {
     parsed = await res.json();
   } catch (err) {
+    recordApiError({
+      url,
+      status: res.status,
+      code: res.ok ? "invalid_json" : "http_error",
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     if (!res.ok) {
       throw new AttentionApiError(`Request failed (HTTP ${res.status})`, res.status);
     }
@@ -60,6 +94,14 @@ async function fetchUncachedJson<T>(url: string, signal?: AbortSignal): Promise<
   }
   if (!res.ok) {
     const { code, serverMessage } = parseErrorFields(parsed);
+    recordApiError({
+      url,
+      status: res.status,
+      code,
+      durationMs: elapsedMs,
+      requestId: resolvedCorr.requestId,
+      traceId: resolvedCorr.traceId,
+    });
     throw new AttentionApiError(serverMessage || code || `Request failed (HTTP ${res.status})`, res.status, code);
   }
   return parsed as T;
